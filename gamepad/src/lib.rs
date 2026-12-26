@@ -1,9 +1,11 @@
 mod actions;
 mod bridge;
 mod config;
+mod controller;
 mod drivers;
 mod gui;
 mod hid;
+mod motors;
 
 pub use bridge::{BridgePhase, SharedState};
 pub use gui::{Gamepad, Shortcut};

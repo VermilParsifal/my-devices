@@ -43,7 +43,31 @@ impl Default for StatusSnapshot {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Capture {
+    pub until: Option<Instant>,
+    baseline: [u8; 6],
+    pub changes: [u8; 6],
+}
+
+impl Capture {
+    pub fn begin(buttons: [u8; 6]) -> Self {
+        Self {
+            until: Some(Instant::now() + Duration::from_secs(4)),
+            baseline: buttons,
+            changes: [0; 6],
+        }
+    }
+    fn observe(&mut self, now: Instant, buttons: [u8; 6]) {
+        if self.until.is_some_and(|end| now < end) {
+            for (i, b) in buttons.into_iter().enumerate() {
+                self.changes[i] |= b ^ self.baseline[i];
+            }
+        }
+    }
+}
 pub struct SharedState {
+    pub(crate) capture: Mutex<Capture>,
     pub config: Mutex<Config>,
     pub status: Mutex<StatusSnapshot>,
     pub live_raw: Mutex<Option<RawState>>,
@@ -51,7 +75,7 @@ pub struct SharedState {
     pub paused: AtomicBool,
     pub autostart: AtomicBool,
     pub quit: AtomicBool,
-    pub test_rumble: AtomicBool,
+    pub(crate) test_rumble: Mutex<Option<crate::motors::Pulse>>,
 }
 
 impl SharedState {
@@ -65,7 +89,8 @@ impl SharedState {
             paused: AtomicBool::new(false),
             autostart: AtomicBool::new(autostart),
             quit: AtomicBool::new(false),
-            test_rumble: AtomicBool::new(false),
+            test_rumble: Mutex::new(None),
+            capture: Mutex::default(),
         })
     }
 
@@ -275,6 +300,8 @@ pub fn spawn_bridge(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
                 // Cleanly stop rumble; `pad` drops and unplugs the virtual Xbox 360 automatically
                 *shared.live_raw.lock().unwrap() = None;
                 *shared.live_hz.lock().unwrap() = 0.0;
+                *shared.test_rumble.lock().unwrap() = None;
+                *shared.capture.lock().unwrap() = Capture::default();
                 dev.send_rumble(0, 0);
                 let _ = pad.update(&X360Report::default());
                 shared.update_status(|s| {
@@ -414,10 +441,6 @@ fn run_session(
             last_cfg_poll = Instant::now();
         }
 
-        if shared.test_rumble.swap(false, Ordering::Relaxed) {
-            haptic_until = Some(Instant::now() + Duration::from_millis(220));
-        }
-
         // Drain incoming game rumble notifications, keeping the latest state
         while let Ok(r) = rumble_rx.try_recv() {
             game_rumble = r;
@@ -432,7 +455,14 @@ fn run_session(
         last_tick = now;
 
         // Apply haptic tick or game rumble (deduplicated)
-        let desired_rumble = if let Some(until) = haptic_until {
+        let test = shared
+            .test_rumble
+            .lock()
+            .unwrap()
+            .and_then(|pulse| pulse.output(now));
+        let desired_rumble = if let Some(levels) = test {
+            levels
+        } else if let Some(until) = haptic_until {
             if now < until {
                 (90, 60)
             } else {
@@ -504,6 +534,11 @@ fn run_session(
 
         // Keep live telemetry fresh for the settings GUI (cheap mutex write)
         hz_count += 1;
+        shared
+            .capture
+            .lock()
+            .unwrap()
+            .observe(now, state.button_bytes);
         *shared.live_raw.lock().unwrap() = Some(state);
         let hz_dt = hz_t0.elapsed().as_secs_f32();
         if hz_dt >= 0.4 {
@@ -782,6 +817,14 @@ fn to_x360_report(s: &RawState, cfg: &Config) -> X360Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn captures_short_button_edges_only_inside_window() {
+        let mut c = Capture::begin([0; 6]);
+        c.observe(Instant::now(), [0, 1, 0, 0, 0, 0]);
+        c.observe(Instant::now(), [0; 6]);
+        c.observe(c.until.unwrap(), [255; 6]);
+        assert_eq!(c.changes, [0, 1, 0, 0, 0, 0]);
+    }
     #[test]
     fn extra_buttons_are_local_and_triggers_remain_analog() {
         let mut report = [0u8; 34];

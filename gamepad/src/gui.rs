@@ -2,6 +2,15 @@ use crate::bridge::{BridgePhase, StatusSnapshot};
 use crate::config::{self, Action, Config};
 use crate::drivers::{self, DriverStatus};
 use crate::hid::RawState;
+use crate::motors::{Motor, Pulse, Xbox};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Bindings,
+    Settings,
+    Drivers,
+}
+
 use crate::{actions, Session, SharedState};
 use egui::{self, Color32, CornerRadius, Key, Pos2, RichText, Stroke, Vec2};
 use std::sync::atomic::Ordering;
@@ -9,16 +18,15 @@ use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 const BG_DARK: Color32 = Color32::from_rgb(16, 23, 32);
 const PANEL_BG: Color32 = Color32::from_rgb(24, 35, 47);
-const CARD_BG: Color32 = Color32::from_rgb(31, 35, 43);
-const BORDER: Color32 = Color32::from_rgb(47, 53, 65);
+const CARD_BG: Color32 = Color32::from_rgb(19, 29, 41);
+const BORDER: Color32 = Color32::from_rgb(51, 68, 86);
 const TEXT_MAIN: Color32 = Color32::from_rgb(232, 236, 242);
-const TEXT_DIM: Color32 = Color32::from_rgb(142, 151, 166);
+const TEXT_DIM: Color32 = Color32::from_rgb(166, 183, 201);
 const ACCENT_GREEN: Color32 = Color32::from_rgb(141, 210, 173);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(6, 182, 212);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(234, 179, 8);
+const ACCENT_AMBER: Color32 = Color32::from_rgb(255, 201, 119);
 const ACCENT_RED: Color32 = Color32::from_rgb(239, 68, 68);
 const ACCENT_SLATE: Color32 = Color32::from_rgb(100, 116, 139);
-const BTN_ACTIVE: Color32 = Color32::from_rgb(34, 197, 94);
 const EXTRA_ACTIVE: Color32 = Color32::from_rgb(56, 189, 248);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -32,10 +40,10 @@ enum ExtraBtn {
 impl ExtraBtn {
     fn label(self) -> &'static str {
         match self {
-            ExtraBtn::L4 => "L4 (верх. лев.)",
-            ExtraBtn::R4 => "R4 (верх. прав.)",
-            ExtraBtn::Pl => "PL (лепесток лев.)",
-            ExtraBtn::Pr => "PR (лепесток прав.)",
+            ExtraBtn::L4 => "L4  ·  Слева сверху",
+            ExtraBtn::R4 => "R4  ·  Справа сверху",
+            ExtraBtn::Pl => "PL  ·  Левый лепесток",
+            ExtraBtn::Pr => "PR  ·  Правый лепесток",
         }
     }
 }
@@ -54,6 +62,11 @@ pub enum Shortcut {
 }
 
 pub struct Gamepad {
+    tab: Tab,
+    strength: u8,
+    pulse: Option<Pulse>,
+    xbox: Xbox,
+    using_xbox: bool,
     pub shared: Arc<SharedState>,
     session: Option<Session>,
     retry_at: Instant,
@@ -92,6 +105,11 @@ impl Gamepad {
     fn from_session(shared: Arc<SharedState>, session: Option<Session>) -> Self {
         let local_cfg = shared.config_clone();
         Self {
+            tab: Tab::Bindings,
+            strength: 60,
+            pulse: None,
+            xbox: Xbox::new(),
+            using_xbox: false,
             autostart: shared.autostart.load(Ordering::Relaxed),
             session,
             shared,
@@ -184,7 +202,13 @@ impl Gamepad {
                     shared.update_status(|s| s.last_note = Some(note));
                 });
             }
-            Shortcut::Rumble => self.shared.test_rumble.store(true, Ordering::Relaxed),
+            Shortcut::Rumble => {
+                if self.shared.live_telemetry().0.is_some() {
+                    self.test_motor(Motor::Both);
+                } else {
+                    self.set_toast("Для теста XInput открой страницу геймпада.");
+                }
+            }
             Shortcut::Autostart => match config::set_autostart(!self.autostart) {
                 Ok(()) => {
                     self.autostart = !self.autostart;
@@ -289,6 +313,16 @@ impl Gamepad {
     pub fn show(&mut self, ui: &mut egui::Ui, battery: Option<(u8, bool)>, xinput: bool) -> bool {
         self.status = self.shared.snapshot();
         (self.raw, self.hz) = self.shared.live_telemetry();
+        self.using_xbox = xinput && self.raw.is_none();
+        if self.using_xbox {
+            self.raw = self.xbox.sample();
+        }
+        if self
+            .pulse
+            .is_some_and(|pulse| pulse.until <= Instant::now())
+        {
+            self.pulse = None;
+        }
         self.poll_driver_probe();
         self.handle_hotkey_recording(ui.ctx());
         ui.ctx()
@@ -297,6 +331,14 @@ impl Gamepad {
             } else {
                 300
             }));
+        let style = ui.style_mut();
+        style.spacing.interact_size.y = 25.;
+        style.spacing.button_padding = egui::vec2(10., 5.);
+        style.spacing.item_spacing = egui::vec2(8., 6.);
+        style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(37, 53, 70);
+        style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(51, 72, 93);
+        style.visuals.extreme_bg_color = BG_DARK;
+        style.visuals.selection.bg_fill = Color32::from_rgb(44, 73, 87);
         let mut back = false;
         egui::Panel::top("gamepad-header")
             .frame(
@@ -357,7 +399,7 @@ impl Gamepad {
                             BridgePhase::Connected => (ACCENT_GREEN, "Подключён (Xbox 360)"),
                             BridgePhase::MouseMode => (ACCENT_CYAN, "Режим мыши Discord"),
                             BridgePhase::WaitingController => {
-                                (ACCENT_SLATE, "Ожидание 8BitDo (2DC8:6012)")
+                                (ACCENT_SLATE, "Ожидание подключения")
                             }
                             BridgePhase::Paused => (ACCENT_AMBER, "Мост на паузе"),
                             BridgePhase::VigemMissing => (ACCENT_RED, "Нет драйвера ViGEmBus"),
@@ -375,12 +417,6 @@ impl Gamepad {
                         .clicked()
                     {
                         self.shortcut(Shortcut::Pause)
-                    }
-                    if ui
-                        .add_enabled(self.raw.is_some(), egui::Button::new("Тест вибрации"))
-                        .clicked()
-                    {
-                        self.shortcut(Shortcut::Rumble)
                     }
                     if ui.button("Скриншот").clicked() {
                         self.shortcut(Shortcut::Screenshot)
@@ -414,8 +450,6 @@ impl Gamepad {
                         if ui.available_width() >= 990. {
                             ui.columns(2, |cols| {
                                 self.draw_live_panel(&mut cols[0]);
-                                cols[0].add_space(10.);
-                                self.draw_drivers_panel(&mut cols[0]);
                                 self.draw_settings_panel(&mut cols[1]);
                             });
                         } else {
@@ -423,136 +457,156 @@ impl Gamepad {
                             ui.add_space(10.);
                             self.draw_settings_panel(ui);
                             ui.add_space(10.);
-                            self.draw_drivers_panel(ui);
                         }
                     });
             });
         back
     }
-    fn draw_live_panel(&self, ui: &mut egui::Ui) {
+    fn test_motor(&mut self, motor: Motor) {
+        let pulse = Pulse::new(motor, self.strength);
+        if self.shared.live_telemetry().0.is_some() && !self.paused {
+            *self.shared.test_rumble.lock().unwrap() = Some(pulse);
+        } else if !self.using_xbox || !self.xbox.play(pulse) {
+            self.set_toast("Не удалось запустить мотор. Проверь подключение геймпада.");
+            return;
+        }
+        self.pulse = Some(pulse);
+    }
+
+    fn draw_live_panel(&mut self, ui: &mut egui::Ui) {
+        let s = self.raw.unwrap_or(RawState {
+            lx: 128,
+            ly: 128,
+            rx: 128,
+            ry: 128,
+            hat: 8,
+            ..Default::default()
+        });
         card(ui, "Состояние геймпада", |ui| {
-            let s = self.raw.unwrap_or(RawState {
-                lx: 128,
-                ly: 128,
-                rx: 128,
-                ry: 128,
-                hat: 8,
-                ..Default::default()
-            });
-            let online = self.raw.is_some();
-            if !online && !self.paused {
+            let motor = self.pulse.map(|pulse| pulse.motor);
+            crate::controller::draw(ui, &s, motor);
+            if self.using_xbox && self.raw.is_none() {
+                ui.label(RichText::new("Для теста XInput подключи один геймпад.").color(TEXT_DIM));
+            } else if self.raw.is_none() || self.using_xbox {
                 ui.label(
-                    RichText::new("Переведи геймпад в D-Input (выключить → зажать B → включить).")
-                        .size(12.0)
+                    RichText::new("Для D-Input выключи геймпад, зажми B и включи кнопкой Home.")
+                        .size(12.)
                         .color(TEXT_DIM),
                 );
-                ui.add_space(6.0);
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!(
+                            "L  {:3} / {:3}     R  {:3} / {:3}",
+                            s.lx, s.ly, s.rx, s.ry
+                        ))
+                        .monospace()
+                        .color(TEXT_DIM),
+                    );
+                    ui.label(RichText::new(" ·  D-Input").color(ACCENT_GREEN));
+                });
             }
-
-            // Triggers LT / RT (custom crisp bar so 0/255 has no stub artifact)
-            draw_trigger_bar(ui, "LT", s.lt);
-            ui.add_space(5.0);
-            draw_trigger_bar(ui, "RT", s.rt);
-
-            ui.add_space(12.0);
-            // Sticks
-            let dz = self.draft_cfg.deadzone_percent as f32 / 100.0;
-            ui.horizontal(|ui| {
-                draw_stick(
-                    ui,
-                    "Левый стик",
-                    s.lx,
-                    s.ly,
-                    dz,
-                    s.l3,
-                    self.draft_cfg.invert_left_y,
-                );
-                ui.add_space(16.0);
-                draw_stick(
-                    ui,
-                    "Правый стик",
-                    s.rx,
-                    s.ry,
-                    dz,
-                    s.r3,
-                    self.draft_cfg.invert_right_y,
-                );
+            ui.collapsing("Диагностика кнопок", |ui| {
+                self.diagnostics(ui, &s)
             });
-
-            ui.add_space(12.0);
-            ui.label(RichText::new("Кнопки Xbox").size(12.0).color(TEXT_DIM));
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                btn_pill(ui, "A", s.a, BTN_ACTIVE);
-                btn_pill(ui, "B", s.b, BTN_ACTIVE);
-                btn_pill(ui, "X", s.x, BTN_ACTIVE);
-                btn_pill(ui, "Y", s.y, BTN_ACTIVE);
-                btn_pill(ui, "LB", s.lb, BTN_ACTIVE);
-                btn_pill(ui, "RB", s.rb, BTN_ACTIVE);
-                btn_pill(ui, "L3", s.l3, BTN_ACTIVE);
-                btn_pill(ui, "R3", s.r3, BTN_ACTIVE);
-                btn_pill(ui, "View", s.back, BTN_ACTIVE);
-                btn_pill(ui, "Menu", s.start, BTN_ACTIVE);
-                btn_pill(ui, "Home", s.guide, ACCENT_AMBER);
-            });
-
-            ui.add_space(8.0);
-            let dpad = if online {
-                match s.hat {
-                    0 => "Вверх",
-                    1 => "Вверх-вправо",
-                    2 => "Вправо",
-                    3 => "Вниз-вправо",
-                    4 => "Вниз",
-                    5 => "Вниз-влево",
-                    6 => "Влево",
-                    7 => "Вверх-влево",
-                    _ => "—",
+            ui.collapsing("Оси стиков и датчики", |ui| {
+                let dz = self.draft_cfg.deadzone_percent as f32 / 100.;
+                ui.horizontal(|ui| {
+                    draw_stick(
+                        ui,
+                        "Левый",
+                        s.lx,
+                        s.ly,
+                        dz,
+                        s.l3,
+                        self.draft_cfg.invert_left_y,
+                    );
+                    draw_stick(
+                        ui,
+                        "Правый",
+                        s.rx,
+                        s.ry,
+                        dz,
+                        s.r3,
+                        self.draft_cfg.invert_right_y,
+                    );
+                });
+                if let Some([x, y, z, gx, gy, gz]) = s.imu {
+                    ui.monospace(format!("ACC  {x:6} {y:6} {z:6}\nGYRO {gx:6} {gy:6} {gz:6}"));
+                } else {
+                    ui.weak("Нет данных IMU");
                 }
-            } else {
-                "—"
-            };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Крестовина:").size(12.0).color(TEXT_DIM));
-                ui.label(RichText::new(dpad).size(12.0).color(TEXT_MAIN));
             });
-
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new("Доп. кнопки (не идут в игру)")
-                    .size(12.0)
-                    .color(TEXT_DIM),
-            );
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                btn_pill(ui, "L4", s.l4, EXTRA_ACTIVE);
-                btn_pill(ui, "R4", s.r4, EXTRA_ACTIVE);
-                btn_pill(ui, "PL", s.pl, EXTRA_ACTIVE);
-                btn_pill(ui, "PR", s.pr, EXTRA_ACTIVE);
-            });
-
-            ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(6.0);
-            if let Some(imu) = s.imu {
-                ui.label(
-                    RichText::new(format!(
-                        "IMU  Acc: ({:6}, {:6}, {:6})   Gyro: ({:6}, {:6}, {:6})",
-                        imu[0], imu[1], imu[2], imu[3], imu[4], imu[5]
-                    ))
-                    .monospace()
-                    .size(11.0)
-                    .color(TEXT_DIM),
-                );
-            } else {
-                ui.label(RichText::new("IMU: нет данных").size(11.5).color(TEXT_DIM));
-            }
-
             if let Some(note) = &self.status.last_note {
-                ui.add_space(6.0);
-                ui.label(RichText::new(note).size(11.5).color(ACCENT_GREEN));
+                ui.small(note);
             }
         });
+        ui.add_space(8.);
+        card(ui, "Тест вибрации", |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Сила");
+                ui.add(egui::Slider::new(&mut self.strength, 1..=100).suffix("%"));
+                ui.label(RichText::new("0,5 с").color(TEXT_DIM));
+            });
+            ui.add_enabled_ui(
+                self.raw.is_some() && (self.using_xbox || !self.paused),
+                |ui| {
+                    ui.columns(3, |cols| {
+                        for (col, (motor, name)) in cols.iter_mut().zip([
+                            (Motor::Left, "Левый"),
+                            (Motor::Right, "Правый"),
+                            (Motor::Both, "Оба мотора"),
+                        ]) {
+                            let active = self.pulse.is_some_and(|pulse| pulse.motor == motor);
+                            let b = egui::Button::new(RichText::new(name).color(if active {
+                                BG_DARK
+                            } else {
+                                TEXT_MAIN
+                            }))
+                            .fill(if active {
+                                ACCENT_AMBER
+                            } else {
+                                Color32::from_rgb(39, 56, 73)
+                            });
+                            if col.add_sized([col.available_width(), 34.], b).clicked() {
+                                self.test_motor(motor);
+                            }
+                        }
+                    });
+                },
+            );
+        });
+    }
+
+    fn diagnostics(&self, ui: &mut egui::Ui, s: &RawState) {
+        if self.raw.is_none() || self.using_xbox {
+            ui.weak("Для проверки служебных кнопок нужен D-Input.");
+            return;
+        }
+        ui.label("Отпусти кнопки, начни проверку и нажми одну кнопку. Сначала проверь A, затем отдельно Profile, квадрат или звезду.");
+        let mut capture = *self.shared.capture.lock().unwrap();
+        if ui.button("Начать проверку · 4 с").clicked() {
+            capture = crate::bridge::Capture::begin(s.button_bytes);
+            *self.shared.capture.lock().unwrap() = capture;
+        }
+        if let Some(end) = capture.until {
+            let remaining = end.saturating_duration_since(Instant::now());
+            if !remaining.is_zero() {
+                ui.label(format!("Нажми кнопку  ·  {:.1} с", remaining.as_secs_f32()));
+            } else if capture.changes == [0; 6] {
+                ui.weak("В байтах 8–13 изменений нет.");
+            }
+            let bits: Vec<_> = capture
+                .changes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b != 0)
+                .map(|(i, b)| format!("{} → 0x{b:02X}", i + 8))
+                .collect();
+            if !bits.is_empty() {
+                ui.monospace(format!("Байт → маска    {}", bits.join("    ")));
+            }
+        }
     }
 
     fn draw_drivers_panel(&mut self, ui: &mut egui::Ui) {
@@ -662,14 +716,50 @@ impl Gamepad {
     }
 
     fn draw_settings_panel(&mut self, ui: &mut egui::Ui) {
-        card(ui, "Дополнительные кнопки", |ui| {
-            for btn in [ExtraBtn::L4, ExtraBtn::R4, ExtraBtn::Pl, ExtraBtn::Pr] {
-                self.draw_binding_row(ui, btn);
-                ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            for (tab, name) in [
+                (Tab::Bindings, "Назначения"),
+                (Tab::Settings, "Настройки"),
+                (Tab::Drivers, "Драйверы"),
+            ] {
+                let active = self.tab == tab;
+                let text = RichText::new(name).size(14.).color(if active {
+                    ACCENT_AMBER
+                } else {
+                    TEXT_DIM
+                });
+                let response = ui.add(
+                    egui::Button::new(text)
+                        .frame(false)
+                        .min_size(Vec2::new(98., 31.)),
+                );
+                if active {
+                    ui.painter().hline(
+                        response.rect.x_range(),
+                        response.rect.bottom(),
+                        Stroke::new(2., ACCENT_AMBER),
+                    );
+                }
+                if response.clicked() {
+                    self.tab = tab;
+                    self.recording = None;
+                }
             }
         });
+        ui.add_space(4.);
+        match self.tab {
+            Tab::Drivers => self.draw_drivers_panel(ui),
+            Tab::Settings => self.general(ui),
+            Tab::Bindings => card(ui, "Дополнительные кнопки", |ui| {
+                for btn in [ExtraBtn::L4, ExtraBtn::R4, ExtraBtn::Pl, ExtraBtn::Pr] {
+                    self.draw_binding_row(ui, btn);
+                    ui.add_space(6.0);
+                }
+            }),
+        }
+    }
 
-        ui.add_space(10.0);
+    fn general(&mut self, ui: &mut egui::Ui) {
         card(ui, "Общие настройки", |ui| {
             let mut dz = self.draft_cfg.deadzone_percent;
             ui.horizontal(|ui| {
@@ -829,7 +919,7 @@ impl Gamepad {
                     Action::None => {}
                     Action::Screenshot => {
                         ui.label(
-                            RichText::new("Прямой снимок активного монитора (PNG + буфер обмена, 0 клавиш в игру)")
+                            RichText::new("Снимок активного экрана в PNG и буфер обмена")
                                 .size(11.5)
                                 .color(TEXT_DIM),
                         );
@@ -875,10 +965,7 @@ impl Gamepad {
                                 .show_ui(ui, |ui| {
                                     for n in 13..=24 {
                                         let fk = format!("F{n}");
-                                        if ui
-                                            .selectable_label(keys == &fk, &fk)
-                                            .clicked()
-                                        {
+                                        if ui.selectable_label(keys == &fk, &fk).clicked() {
                                             *keys = fk;
                                             changed = true;
                                         }
@@ -886,14 +973,22 @@ impl Gamepad {
                                 });
                         });
                         if is_rec {
-                            ui.label(RichText::new("Нажми сочетание... (Esc — отмена)").size(11.0).color(EXTRA_ACTIVE));
+                            ui.label(
+                                RichText::new("Нажми сочетание... (Esc — отмена)")
+                                    .size(11.0)
+                                    .color(EXTRA_ACTIVE),
+                            );
                         }
                         ui.add_space(4.0);
                         egui::ComboBox::from_id_salt(("preset", btn.label()))
                             .width(ui.available_width().min(310.0))
                             .selected_text("Пресеты (NVIDIA / Game Bar)...")
                             .show_ui(ui, |ui| {
-                                ui.label(RichText::new("NVIDIA Overlay (из реестра)").size(11.0).color(TEXT_DIM));
+                                ui.label(
+                                    RichText::new("NVIDIA Overlay (из реестра)")
+                                        .size(11.0)
+                                        .color(TEXT_DIM),
+                                );
                                 for (label, combo) in &self.nvidia_presets {
                                     if ui.selectable_label(keys == combo, label).clicked() {
                                         *keys = combo.clone();
@@ -904,7 +999,10 @@ impl Gamepad {
                                 ui.label(RichText::new("Xbox Game Bar").size(11.0).color(TEXT_DIM));
                                 for (label, combo) in [
                                     ("Game Bar: Запись (Win+Alt+R)", "Win+Alt+R"),
-                                    ("Game Bar: Скриншот (Win+Alt+PrintScreen)", "Win+Alt+PrintScreen"),
+                                    (
+                                        "Game Bar: Скриншот (Win+Alt+PrintScreen)",
+                                        "Win+Alt+PrintScreen",
+                                    ),
                                     ("Game Bar: Клип 30с (Win+Alt+G)", "Win+Alt+G"),
                                 ] {
                                     if ui.selectable_label(keys == combo, label).clicked() {
@@ -916,9 +1014,7 @@ impl Gamepad {
                     }
                     Action::DiscordOverlayMouse { hotkey } => {
                         ui.add_space(4.0);
-                        let mut hk = hotkey
-                            .clone()
-                            .unwrap_or_else(|| default_overlay_hk.clone());
+                        let mut hk = hotkey.clone().unwrap_or_else(|| default_overlay_hk.clone());
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Хоткей оверлея:").size(12.0).color(TEXT_DIM));
                             if ui
@@ -937,9 +1033,11 @@ impl Gamepad {
                             }
                         });
                         ui.label(
-                            RichText::new("Правый стик — курсор, левый — скролл, A — клик, B — закрыть")
-                                .size(11.0)
-                                .color(TEXT_DIM),
+                            RichText::new(
+                                "Правый стик — курсор, левый — скролл, A — клик, B — закрыть",
+                            )
+                            .size(11.0)
+                            .color(TEXT_DIM),
                         );
                     }
                     Action::Command { program, args } => {
@@ -983,15 +1081,16 @@ impl Gamepad {
         ui.horizontal_wrapped(|ui| {
             let save_btn = egui::Button::new(
                 RichText::new(if self.dirty {
-                    "Сохранить и применить *"
+                    "Сохранить изменения"
                 } else {
-                    "Сохранить и применить"
+                    "Сохранено"
                 })
-                .strong(),
+                .strong()
+                .color(if self.dirty { BG_DARK } else { TEXT_DIM }),
             )
-            .fill(if self.dirty { ACCENT_GREEN } else { CARD_BG });
+            .fill(if self.dirty { ACCENT_AMBER } else { CARD_BG });
 
-            if ui.add(save_btn).clicked() {
+            if ui.add_enabled(self.dirty, save_btn).clicked() {
                 self.save_config();
             }
 
@@ -1019,67 +1118,15 @@ impl Gamepad {
 fn card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(PANEL_BG)
-        .corner_radius(CornerRadius::same(8))
+        .corner_radius(CornerRadius::same(12))
         .stroke(Stroke::new(1.0, BORDER))
         .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.label(RichText::new(title).strong().size(13.5).color(TEXT_MAIN));
+            ui.label(RichText::new(title).strong().size(16.).color(TEXT_MAIN));
             ui.add_space(8.0);
             add_contents(ui);
         });
-}
-
-fn btn_pill(ui: &mut egui::Ui, text: &str, active: bool, active_color: Color32) {
-    let fill = if active { active_color } else { CARD_BG };
-    let fg = if active {
-        Color32::from_rgb(10, 14, 18)
-    } else {
-        TEXT_DIM
-    };
-    let stroke = Stroke::new(1.0, if active { active_color } else { BORDER });
-    egui::Frame::new()
-        .fill(fill)
-        .corner_radius(CornerRadius::same(5))
-        .stroke(stroke)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).strong().size(12.0).color(fg));
-        });
-}
-
-fn draw_trigger_bar(ui: &mut egui::Ui, label: &str, value: u8) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).strong().color(TEXT_MAIN));
-        ui.add_space(4.0);
-        let width = (ui.available_width() - 8.0).max(80.0);
-        let height = 20.0;
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-        let p = ui.painter();
-        p.rect_filled(rect, CornerRadius::same(5), CARD_BG);
-        if value > 0 {
-            let fill_w = (rect.width() * (value as f32 / 255.0)).max(2.0);
-            let fill_rect = egui::Rect::from_min_size(rect.min, Vec2::new(fill_w, rect.height()));
-            p.rect_filled(fill_rect, CornerRadius::same(5), ACCENT_GREEN);
-        }
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(5),
-            Stroke::new(1.0, BORDER),
-            egui::StrokeKind::Inside,
-        );
-        p.text(
-            rect.center(),
-            egui::Align2::CENTER_CENTER,
-            format!("{value}/255"),
-            egui::FontId::proportional(12.0),
-            if value > 140 {
-                Color32::from_rgb(10, 14, 18)
-            } else {
-                TEXT_MAIN
-            },
-        );
-    });
 }
 
 fn draw_stick(
@@ -1098,7 +1145,7 @@ fn draw_stick(
                 .color(TEXT_DIM),
         );
         ui.add_space(3.0);
-        let side = 128.0;
+        let side = 124.0;
         let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), egui::Sense::hover());
         let p = ui.painter();
         p.rect_filled(rect, CornerRadius::same(6), CARD_BG);
@@ -1157,7 +1204,7 @@ fn action_kind(a: &Action) -> u8 {
 fn kind_label(kind: u8) -> &'static str {
     match kind {
         0 => "Отключено",
-        1 => "Скриншот (WinAPI)",
+        1 => "Скриншот",
         2 => "Горячие клавиши",
         3 => "Оверлей Discord + мышь",
         4 => "Команда / скрипт",
@@ -1263,26 +1310,35 @@ fn egui_key_to_token(key: Key) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+
     use super::*;
     #[test]
     fn settings_render_live_charge_and_frequency_at_both_widths() {
         let shared = SharedState::new(Config::default());
         shared.update_status(|s| s.battery_pct = Some(67));
         *shared.live_hz.lock().unwrap() = 978.;
-        *shared.live_raw.lock().unwrap() = Some(RawState::default());
+        *shared.live_raw.lock().unwrap() = Some(RawState {
+            hat: 8,
+            lx: 128,
+            ly: 128,
+            rx: 128,
+            ry: 128,
+            ..Default::default()
+        });
         let mut page = Gamepad::from_session(shared, None);
         for width in [600., 1120.] {
             let ctx = egui::Context::default();
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     Pos2::ZERO,
-                    Vec2::new(width, 820.),
+                    Vec2::new(width, if width < 800. { 1650. } else { 820. }),
                 )),
                 ..Default::default()
             };
             let mut output = ctx.run_ui(input, |ui| {
                 page.show(ui, None, false);
             });
+
             output.textures_delta.clear();
             let labels: Vec<_> = output
                 .shapes
@@ -1297,6 +1353,9 @@ mod tests {
                 "978 Гц",
                 "Дополнительные кнопки",
                 "Состояние геймпада",
+                "Левый",
+                "Правый",
+                "Оба мотора",
             ] {
                 assert!(labels.contains(&label), "{label}: {labels:?}");
             }
