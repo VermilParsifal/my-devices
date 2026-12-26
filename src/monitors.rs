@@ -1,0 +1,241 @@
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::Context;
+use windows_sys::Win32::Devices::Display::{
+    DestroyPhysicalMonitor, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, GetVCPFeatureAndVCPFeatureReply, PHYSICAL_MONITOR,
+    SetVCPFeature,
+};
+use windows_sys::Win32::Foundation::{BOOL, GetLastError, HANDLE, LPARAM, RECT};
+use windows_sys::Win32::Graphics::Gdi::{
+    DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
+    MONITORINFOEXW,
+};
+
+use crate::devices::{self, Presence};
+
+pub const WHEEL_STEP: i32 = 5;
+const BRIGHTNESS: u8 = 0x10;
+const DISPLAY_COUNT: usize = 4;
+const MODEL_NAMES: [&str; DISPLAY_COUNT] = ["DEL40F3", "LHCFFFF", "DEL40F3", "HRE0030"];
+pub const DISPLAY_NAMES: [&str; DISPLAY_COUNT] =
+    ["Dell P2317H", "2E Gaming G3024B", "Dell P2317H", "Haier TV"];
+pub const DISPLAY_LABELS: [&str; DISPLAY_COUNT] =
+    ["Dell 1", "Ультраширокий", "Dell 2", "Телевизор"];
+
+#[derive(Clone, Copy, Default)]
+pub struct Display {
+    pub connected: bool,
+    pub brightness: Option<u32>,
+    pub error: Option<u32>,
+}
+
+#[derive(Default)]
+pub struct Snapshot {
+    pub displays: [Display; DISPLAY_COUNT],
+    pub devices: Vec<Presence>,
+}
+
+pub enum Command {
+    Refresh,
+    Set { slot: usize, percent: u32 },
+    Step(i32),
+}
+
+pub fn start(context: Context) -> (Sender<Command>, Receiver<Snapshot>) {
+    let (command_tx, command_rx) = mpsc::channel();
+    let (update_tx, update_rx) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("display-controls".into())
+        .spawn(move || run(&context, &command_rx, &update_tx))
+        .expect("start the display worker");
+    let _ = command_tx.send(Command::Refresh);
+    (command_tx, update_rx)
+}
+
+fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapshot>) {
+    let mut displays = [(); DISPLAY_COUNT].map(|()| Screen::default());
+    let mut presence = Vec::new();
+    let mut last_scan = Instant::now();
+    while let Ok(first) = commands.recv() {
+        let mut batch = vec![first];
+        let deadline = Instant::now() + Duration::from_millis(45);
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match commands.recv_timeout(remaining) {
+                Ok(command) => batch.push(command),
+                Err(_) => break,
+            }
+        }
+
+        let refresh = batch
+            .iter()
+            .any(|command| matches!(command, Command::Refresh));
+        let wheel_on_old_snapshot = last_scan.elapsed() >= Duration::from_secs(20)
+            && batch
+                .iter()
+                .any(|command| matches!(command, Command::Step(_)));
+        if refresh || wheel_on_old_snapshot {
+            displays = discover();
+            presence = devices::scan();
+            last_scan = Instant::now();
+        }
+        let mut desired = displays.each_ref().map(Screen::percent);
+        for command in batch {
+            match command {
+                Command::Set { slot, percent } => {
+                    if let Some(value @ Some(_)) = desired.get_mut(slot) {
+                        *value = Some(percent.min(100));
+                    }
+                }
+                Command::Step(delta) => {
+                    for percent in desired.iter_mut().flatten() {
+                        *percent = (*percent as i32).saturating_add(delta).clamp(0, 100) as u32;
+                    }
+                }
+                Command::Refresh => {}
+            }
+        }
+        for (display, value) in displays.iter_mut().zip(desired) {
+            if let Some(percent) = value {
+                display.set(percent);
+            }
+        }
+        let update = Snapshot {
+            displays: displays.each_ref().map(Screen::snapshot),
+            devices: presence.clone(),
+        };
+        if updates.send(update).is_err() {
+            break;
+        }
+        context.request_repaint();
+    }
+}
+
+struct Physical(HANDLE);
+
+impl Drop for Physical {
+    fn drop(&mut self) {
+        unsafe { DestroyPhysicalMonitor(self.0) };
+    }
+}
+
+#[derive(Default)]
+struct Screen {
+    connected: bool,
+    physical: Option<Physical>,
+    raw: u32,
+    maximum: u32,
+    error: Option<u32>,
+}
+
+impl Screen {
+    fn read(&mut self, logical: HMONITOR) {
+        let mut count = 0;
+        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(logical, &mut count) } == 0
+            || count != 1
+        {
+            return;
+        }
+        let mut physical: PHYSICAL_MONITOR = unsafe { zeroed() };
+        if unsafe { GetPhysicalMonitorsFromHMONITOR(logical, 1, &mut physical) } == 0 {
+            return;
+        }
+        let physical = Physical(physical.hPhysicalMonitor);
+        let ok = unsafe {
+            GetVCPFeatureAndVCPFeatureReply(
+                physical.0,
+                BRIGHTNESS,
+                null_mut(),
+                &mut self.raw,
+                &mut self.maximum,
+            )
+        } != 0;
+        if ok && self.maximum != 0 {
+            self.physical = Some(physical);
+        } else {
+            self.error = Some(unsafe { GetLastError() });
+        }
+    }
+
+    fn percent(&self) -> Option<u32> {
+        self.physical.as_ref().map(|_| {
+            ((self.raw as u64 * 100 + self.maximum as u64 / 2) / self.maximum as u64).min(100)
+                as u32
+        })
+    }
+
+    fn set(&mut self, percent: u32) {
+        let Some(physical) = &self.physical else {
+            return;
+        };
+        let new_value = ((percent as u64 * self.maximum as u64 + 50) / 100) as u32;
+        if self.raw == new_value || self.percent() == Some(percent) {
+            return;
+        }
+        if unsafe { SetVCPFeature(physical.0, BRIGHTNESS, new_value) } != 0 {
+            self.raw = new_value;
+            self.error = None;
+        } else {
+            self.error = Some(unsafe { GetLastError() });
+        }
+    }
+
+    fn snapshot(&self) -> Display {
+        Display {
+            connected: self.connected,
+            brightness: self.percent(),
+            error: self.error,
+        }
+    }
+}
+
+struct DisplayPath {
+    handle: HMONITOR,
+    id: String,
+}
+
+fn discover() -> [Screen; DISPLAY_COUNT] {
+    let mut paths = Vec::<DisplayPath>::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(enumerate),
+            (&mut paths as *mut Vec<DisplayPath>) as LPARAM,
+        );
+    }
+    paths.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut screens = [(); DISPLAY_COUNT].map(|()| Screen::default());
+    for path in paths {
+        let candidates = MODEL_NAMES.iter().zip(&mut screens);
+        if let Some((model, display)) = candidates.into_iter().find(|(model, screen)| {
+            !screen.connected && path.id.split('\\').nth(1) == Some(**model)
+        }) {
+            display.connected = true;
+            if *model != "HRE0030" {
+                display.read(path.handle);
+            }
+        }
+    }
+    screens
+}
+
+unsafe extern "system" fn enumerate(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
+    let paths = unsafe { &mut *(data as *mut Vec<DisplayPath>) };
+    let mut monitor_info: MONITORINFOEXW = unsafe { zeroed() };
+    monitor_info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    if unsafe { GetMonitorInfoW(handle, &mut monitor_info.monitorInfo) } != 0 {
+        let mut device: DISPLAY_DEVICEW = unsafe { zeroed() };
+        device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+        if unsafe { EnumDisplayDevicesW(monitor_info.szDevice.as_ptr(), 0, &mut device, 0) } != 0 {
+            paths.push(DisplayPath {
+                handle,
+                id: devices::from_wide(&device.DeviceID),
+            });
+        }
+    }
+    1
+}

@@ -1,0 +1,612 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, Align, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin,
+    Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2,
+    vec2,
+};
+
+use crate::devices::{DEVICES, Device, Kind, Presence};
+use crate::monitors::{self, Command, DISPLAY_LABELS, DISPLAY_NAMES, Snapshot, WHEEL_STEP};
+use crate::tray::{Event, Tray};
+
+const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 32);
+const SURFACE: Color32 = Color32::from_rgb(24, 35, 47);
+const OUTLINE: Color32 = Color32::from_rgb(46, 61, 75);
+const TEXT: Color32 = Color32::from_rgb(238, 242, 246);
+const MUTED: Color32 = Color32::from_rgb(163, 179, 194);
+const SUN: Color32 = Color32::from_rgb(255, 201, 119);
+const READY: Color32 = Color32::from_rgb(141, 210, 173);
+const GUTTER: f32 = 12.0;
+const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
+
+pub struct Dashboard {
+    monitor_tx: Sender<Command>,
+    updates: Receiver<Snapshot>,
+    snapshot: Snapshot,
+    loaded: bool,
+    next_refresh: Instant,
+    sliders: [Option<u32>; 4],
+    dragging: [bool; 4],
+    tray: Option<Tray>,
+    events: Receiver<Event>,
+    tray_requested: bool,
+    tray_visible: bool,
+    tray_wheel: bool,
+    hidden: bool,
+    quitting: bool,
+    preference_error: bool,
+}
+
+impl Dashboard {
+    pub fn new(context: &Context) -> Self {
+        configure_theme(context);
+        let (monitor_tx, updates) = monitors::start(context.clone());
+        let tray_requested = preference_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_none_or(|value| value.trim() != "0");
+        let (tray, events) = Tray::start(context.clone(), monitor_tx.clone(), tray_requested);
+        Self {
+            monitor_tx,
+            updates,
+            snapshot: Snapshot::default(),
+            loaded: false,
+            next_refresh: Instant::now() + REFRESH_INTERVAL,
+            sliders: [None; 4],
+            dragging: [false; 4],
+            tray,
+            events,
+            tray_requested,
+            tray_visible: false,
+            tray_wheel: false,
+            hidden: false,
+            quitting: false,
+            preference_error: false,
+        }
+    }
+
+    fn refresh(&mut self) {
+        let _ = self.monitor_tx.send(Command::Refresh);
+        self.next_refresh = Instant::now() + REFRESH_INTERVAL;
+    }
+
+    fn show(&mut self, context: &Context) {
+        self.hidden = false;
+        context.send_viewport_cmd(ViewportCommand::Visible(true));
+        context.send_viewport_cmd(ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(ViewportCommand::Focus);
+        self.refresh();
+    }
+
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 12.0, Color32::from_rgb(59, 47, 35));
+            sun(ui.painter(), rect.center(), 8.0, SUN);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.label(RichText::new("Устройства").size(32.0).strong().color(TEXT));
+                ui.label(RichText::new("my-devices").size(13.0).color(MUTED));
+            });
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(egui::Button::new("Обновить").min_size(vec2(100.0, 32.0)))
+                    .clicked()
+                {
+                    self.refresh();
+                }
+                if !self.loaded {
+                    ui.label(RichText::new("Определяем устройства…").color(MUTED));
+                }
+            });
+        });
+    }
+
+    fn monitor_section(&mut self, ui: &mut Ui) {
+        let adjustables = self
+            .snapshot
+            .displays
+            .iter()
+            .filter(|d| d.brightness.is_some())
+            .count();
+        ui.horizontal(|ui| {
+            title(ui, "Экраны");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                for (caption, delta) in [("+5", WHEEL_STEP), ("−5", -WHEEL_STEP)] {
+                    if ui
+                        .add_enabled(
+                            adjustables != 0,
+                            egui::Button::new(caption).min_size(vec2(44.0, 30.0)),
+                        )
+                        .on_hover_text("Изменить яркость трёх мониторов")
+                        .clicked()
+                    {
+                        let _ = self.monitor_tx.send(Command::Step(delta));
+                    }
+                }
+                ui.label(RichText::new("Яркость всех").color(MUTED));
+            });
+        });
+        ui.add_space(5.0);
+        let columns = if ui.available_width() >= 715.0 { 3 } else { 2 };
+        grid(ui, 3, columns, |ui, index, width| {
+            self.monitor_card(ui, index, width)
+        });
+
+        panel().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (glyph, _) = ui.allocate_exact_size(vec2(24.0, 24.0), Sense::hover());
+                draw_monitor(ui.painter(), glyph, MUTED, false, None);
+                ui.label(RichText::new("Haier TV").strong().color(TEXT));
+                ui.label(RichText::new("HDMI").size(12.0).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let display = self.snapshot.displays[3];
+                    status(ui, self.presence(display.connected));
+                });
+            });
+        });
+    }
+
+    fn monitor_card(&mut self, ui: &mut Ui, index: usize, width: f32) {
+        let display = self.snapshot.displays[index];
+        let value = self.sliders[index];
+        panel().show(ui, |ui| {
+            ui.set_width(width - 28.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(DISPLAY_LABELS[index]).size(12.0).color(MUTED));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    status(ui, self.presence(display.connected));
+                });
+            });
+            ui.label(
+                RichText::new(DISPLAY_NAMES[index])
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            let (illustration, _) =
+                ui.allocate_exact_size(vec2(ui.available_width(), 66.0), Sense::hover());
+            let is_wide = index == 1;
+            let device_color = if value.is_some() { SUN } else { MUTED };
+            draw_monitor(ui.painter(), illustration, device_color, is_wide, value);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Яркость").size(13.0).color(MUTED));
+                if let Some(error) = display.error {
+                    ui.label(RichText::new("Ошибка DDC/CI").size(11.0).color(SUN))
+                        .on_hover_text(format!("Ответ монитора 0x{error:08X}"));
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let text = value.map_or_else(|| "—".to_owned(), |value| format!("{value}%"));
+                    ui.label(RichText::new(text).size(24.0).strong().color(device_color));
+                });
+            });
+            let mut percent = value.unwrap_or(0);
+            ui.spacing_mut().slider_width = ui.available_width();
+            let response = ui.add_enabled(
+                value.is_some(),
+                egui::Slider::new(&mut percent, 0..=100)
+                    .show_value(false)
+                    .trailing_fill(true),
+            );
+            let response = if value.is_none() && display.connected {
+                response.on_disabled_hover_text("Не удалось прочитать яркость монитора")
+            } else {
+                response.on_hover_text("Яркость монитора")
+            };
+            self.dragging[index] = response.dragged();
+            if response.changed() {
+                self.sliders[index] = Some(percent);
+                let _ = self.monitor_tx.send(Command::Set {
+                    slot: index,
+                    percent,
+                });
+            }
+        });
+    }
+
+    fn tray_row(&mut self, ui: &mut Ui) {
+        panel().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+                sun(ui.painter(), rect.center(), 5.0, SUN);
+                ui.vertical(|ui| {
+                    ui.label(RichText::new("Яркость из трея").strong().color(TEXT));
+                    let note = match (self.tray_requested, self.tray_visible, self.tray_wheel) {
+                        (false, _, _) => "Значок выключен",
+                        (true, true, true) => {
+                            "Колесо над значком меняет яркость всех трёх мониторов на 5%"
+                        }
+                        (true, true, false) => "Значок активен. Колесо недоступно в этой сессии",
+                        (true, false, _) => "Значок пока недоступен",
+                    };
+                    ui.label(RichText::new(note).size(12.0).color(MUTED));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            self.tray.is_some(),
+                            egui::Checkbox::new(&mut self.tray_requested, "Значок"),
+                        )
+                        .on_hover_text("Показывать значок в области уведомлений Windows")
+                        .changed()
+                    {
+                        if let Some(tray) = &self.tray {
+                            tray.set_enabled(self.tray_requested);
+                        }
+                        self.preference_error = save_preference(self.tray_requested).is_err();
+                    }
+                });
+            });
+            if self.preference_error {
+                ui.label(
+                    RichText::new("Не удалось сохранить настройку значка")
+                        .size(12.0)
+                        .color(SUN),
+                );
+            }
+        });
+    }
+
+    fn device_section(&self, ui: &mut Ui, range: std::ops::Range<usize>, name: &str) {
+        title(ui, name);
+        ui.add_space(5.0);
+        let columns = if ui.available_width() >= 920.0 {
+            4
+        } else if ui.available_width() >= 720.0 {
+            3
+        } else {
+            2
+        };
+        grid(ui, range.len(), columns, |ui, offset, width| {
+            let index = range.start + offset;
+            let presence = self
+                .snapshot
+                .devices
+                .get(index)
+                .copied()
+                .unwrap_or_default();
+            device_card(ui, &DEVICES[index], presence, width);
+        });
+    }
+
+    fn presence(&self, connected: bool) -> Presence {
+        if connected {
+            Presence::Connected
+        } else if self.loaded {
+            Presence::Absent
+        } else {
+            Presence::Unknown
+        }
+    }
+}
+
+impl eframe::App for Dashboard {
+    fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        let was_hidden = self.hidden;
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Show => self.show(context),
+                Event::Exit => {
+                    self.quitting = true;
+                    context.send_viewport_cmd(ViewportCommand::Close);
+                }
+                Event::Status { visible, wheel } => {
+                    self.tray_visible = visible;
+                    self.tray_wheel = wheel;
+                    if !visible && self.hidden && !self.quitting {
+                        self.show(context);
+                    }
+                }
+            }
+        }
+        if !was_hidden
+            && !self.quitting
+            && self.tray_requested
+            && self.tray_visible
+            && context.input(|input| input.viewport().close_requested())
+        {
+            self.hidden = true;
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            context.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        for snapshot in self.updates.try_iter() {
+            for (slot, display) in snapshot.displays.iter().enumerate() {
+                if !self.dragging[slot] || display.brightness.is_none() {
+                    self.sliders[slot] = display.brightness;
+                }
+            }
+            self.snapshot = snapshot;
+            self.loaded = true;
+        }
+        if !self.hidden && !self.quitting {
+            if Instant::now() >= self.next_refresh {
+                self.refresh();
+            }
+            context
+                .request_repaint_after(self.next_refresh.saturating_duration_since(Instant::now()));
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(BACKGROUND))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(28, 24))
+                            .show(ui, |ui| {
+                                self.header(ui);
+                                ui.add_space(22.0);
+                                self.monitor_section(ui);
+                                ui.add_space(7.0);
+                                self.tray_row(ui);
+                                ui.add_space(16.0);
+                                self.device_section(ui, 0..7, "Периферия");
+                                ui.add_space(8.0);
+                                self.device_section(ui, 7..DEVICES.len(), "Компьютер");
+                            });
+                    });
+            });
+    }
+}
+
+fn panel() -> Frame {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, OUTLINE))
+        .corner_radius(12)
+        .inner_margin(Margin::same(13))
+}
+
+fn grid(ui: &mut Ui, count: usize, columns: usize, mut card: impl FnMut(&mut Ui, usize, f32)) {
+    let width = (ui.available_width() - (columns - 1) as f32 * GUTTER) / columns as f32;
+    for start in (0..count).step_by(columns) {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = GUTTER;
+            for index in start..(start + columns).min(count) {
+                ui.allocate_ui_with_layout(vec2(width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    card(ui, index, width);
+                });
+            }
+        });
+        ui.add_space(6.0);
+    }
+}
+
+fn title(ui: &mut Ui, name: &str) {
+    ui.label(RichText::new(name).size(21.0).strong().color(TEXT));
+}
+
+fn device_card(ui: &mut Ui, device: &Device, presence: Presence, width: f32) {
+    panel().show(ui, |ui| {
+        ui.set_width(width - 28.0);
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(29.0), Sense::hover());
+            ui.painter()
+                .rect_filled(rect, 8, Color32::from_rgb(36, 51, 65));
+            glyph(ui.painter(), rect.center(), device.kind);
+            ui.add_space(2.0);
+            ui.label(RichText::new(device.category).size(12.0).color(MUTED));
+        });
+        ui.add_space(4.0);
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), 41.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.label(RichText::new(device.name).size(16.0).strong().color(TEXT));
+            },
+        );
+        ui.horizontal(|ui| status(ui, presence));
+        if !device.detail.is_empty() {
+            ui.label(RichText::new(device.detail).size(11.0).color(MUTED));
+        } else {
+            ui.add_space(14.0);
+        }
+    });
+}
+
+fn status(ui: &mut Ui, presence: Presence) {
+    let (text, color) = match presence {
+        Presence::Connected => ("Обнаружено", READY),
+        Presence::Receiver => ("Виден приёмник", SUN),
+        Presence::Absent => ("Нет подключения", MUTED),
+        Presence::Unknown => ("Определение", MUTED),
+    };
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 2.5, color);
+    ui.label(RichText::new(text).size(11.0).color(color));
+}
+
+fn draw_monitor(
+    painter: &Painter,
+    rect: Rect,
+    color: Color32,
+    wide: bool,
+    brightness: Option<u32>,
+) {
+    let size = if rect.height() < 30.0 {
+        vec2(17.0, 12.0)
+    } else if wide {
+        vec2(108.0, 40.0)
+    } else {
+        vec2(78.0, 40.0)
+    };
+    let screen = Rect::from_center_size(rect.center() - vec2(0.0, 4.0), size);
+    let level = brightness.unwrap_or(0) as f32 / 100.0;
+    let fill = Color32::from_rgb((23.0 + 48.0 * level) as u8, (32.0 + 21.0 * level) as u8, 36);
+    painter.rect(
+        screen,
+        4,
+        fill,
+        Stroke::new(1.4, color.gamma_multiply(0.8)),
+        StrokeKind::Inside,
+    );
+    let base = screen.center_bottom() + vec2(0.0, 4.0);
+    painter.line_segment([screen.center_bottom(), base], Stroke::new(1.2, color));
+    painter.line_segment(
+        [
+            base - vec2(size.x * 0.15, 0.0),
+            base + vec2(size.x * 0.15, 0.0),
+        ],
+        Stroke::new(1.2, color),
+    );
+    if brightness.is_some() {
+        sun(painter, screen.center(), 5.0, color);
+    }
+}
+
+fn sun(painter: &Painter, center: Pos2, radius: f32, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    painter.circle_stroke(center, radius, stroke);
+    for ray in 0..8 {
+        let angle = ray as f32 * std::f32::consts::FRAC_PI_4;
+        let direction = vec2(angle.cos(), angle.sin());
+        painter.line_segment(
+            [
+                center + direction * (radius + 3.0),
+                center + direction * (radius + 6.0),
+            ],
+            stroke,
+        );
+    }
+}
+
+fn glyph(painter: &Painter, center: Pos2, kind: Kind) {
+    let p = |x, y| pos2(center.x + x, center.y + y);
+    let ink = Stroke::new(1.25, Color32::from_rgb(176, 205, 225));
+    let outline = |x, y, w, h, round| {
+        painter.rect_stroke(
+            Rect::from_min_size(p(x, y), vec2(w, h)),
+            round,
+            ink,
+            StrokeKind::Inside,
+        )
+    };
+    let line = |a, b| painter.line_segment([a, b], ink);
+    match kind {
+        Kind::Keyboard => {
+            outline(-10.0, -6.0, 20.0, 12.0, 2.0);
+            for x in [-6.0, -2.0, 2.0, 6.0] {
+                painter.circle_filled(p(x, -2.0), 0.8, ink.color);
+            }
+            line(p(-5.0, 2.0), p(5.0, 2.0));
+        }
+        Kind::Mouse => {
+            outline(-6.0, -10.0, 12.0, 20.0, 6.0);
+            line(p(0.0, -9.0), p(0.0, -3.0));
+        }
+        Kind::Gamepad => {
+            outline(-10.0, -6.0, 20.0, 12.0, 5.0);
+            line(p(-7.0, 0.0), p(-1.0, 0.0));
+            line(p(-4.0, -3.0), p(-4.0, 3.0));
+            painter.circle_filled(p(4.0, 1.0), 1.1, ink.color);
+            painter.circle_filled(p(7.0, -2.0), 1.1, ink.color);
+        }
+        Kind::Headset => {
+            painter.line(
+                vec![
+                    p(-8.0, 4.0),
+                    p(-8.0, -3.0),
+                    p(-5.0, -7.0),
+                    p(0.0, -9.0),
+                    p(5.0, -7.0),
+                    p(8.0, -3.0),
+                    p(8.0, 4.0),
+                ],
+                ink,
+            );
+            outline(-9.0, 0.0, 5.0, 8.0, 2.0);
+            outline(4.0, 0.0, 5.0, 8.0, 2.0);
+        }
+        Kind::Microphone => {
+            outline(-3.5, -9.0, 7.0, 13.0, 4.0);
+            painter.line(
+                vec![
+                    p(-6.0, -1.0),
+                    p(-6.0, 3.0),
+                    p(-3.0, 6.0),
+                    p(3.0, 6.0),
+                    p(6.0, 3.0),
+                    p(6.0, -1.0),
+                ],
+                ink,
+            );
+            line(p(0.0, 6.0), p(0.0, 9.0));
+        }
+        Kind::Deck => {
+            for x in [-7.0, 0.0, 7.0] {
+                for y in [-5.0, 3.0] {
+                    outline(x - 2.5, y - 2.5, 5.0, 5.0, 1.0);
+                }
+            }
+        }
+        Kind::Camera => {
+            outline(-10.0, -6.0, 20.0, 12.0, 4.0);
+            painter.circle_stroke(center, 3.0, ink);
+            line(p(-4.0, 8.0), p(4.0, 8.0));
+        }
+        Kind::Board | Kind::Cpu => {
+            outline(-7.0, -7.0, 14.0, 14.0, 2.0);
+            outline(-3.0, -3.0, 6.0, 6.0, 1.0);
+            for side in [-4.0, 0.0, 4.0] {
+                line(p(side, -7.0), p(side, -10.0));
+                line(p(side, 7.0), p(side, 10.0));
+            }
+        }
+        Kind::Gpu | Kind::Ram | Kind::Disk => {
+            outline(-9.0, -6.0, 18.0, 12.0, 2.0);
+            for x in [-5.0, 0.0, 5.0] {
+                line(p(x, 0.0), p(x, 3.0));
+            }
+        }
+    }
+}
+
+fn configure_theme(context: &Context) {
+    let mut fonts = FontDefinitions::default();
+    if let Some(windows) = std::env::var_os("SystemRoot") {
+        let font = PathBuf::from(windows).join("Fonts").join("segoeui.ttf");
+        if let Ok(data) = std::fs::read(font) {
+            fonts
+                .font_data
+                .insert("Segoe UI".into(), FontData::from_owned(data).into());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, "Segoe UI".into());
+            context.set_fonts(fonts);
+        }
+    }
+    let mut style = (*context.global_style()).clone();
+    style.visuals = egui::Visuals::dark();
+    style.visuals.override_text_color = Some(TEXT);
+    style.visuals.panel_fill = BACKGROUND;
+    style.visuals.selection.bg_fill = SUN;
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 53, 67);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(55, 68, 81);
+    style.visuals.widgets.active.bg_fill = SUN;
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.5, BACKGROUND);
+    style.spacing.item_spacing = vec2(7.0, 5.0);
+    context.set_global_style(style);
+}
+
+fn preference_path() -> Option<PathBuf> {
+    Some(
+        PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("my-devices")
+            .join("tray-enabled"),
+    )
+}
+
+fn save_preference(enabled: bool) -> std::io::Result<()> {
+    let path =
+        preference_path().ok_or_else(|| std::io::Error::other("LOCALAPPDATA not available"))?;
+    std::fs::create_dir_all(path.parent().unwrap())?;
+    std::fs::write(path, if enabled { "1\n" } else { "0\n" })
+}

@@ -1,0 +1,416 @@
+use std::cell::RefCell;
+use std::mem::{size_of, zeroed};
+use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::{self, JoinHandle};
+
+use eframe::egui::Context;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Shell::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::core::w;
+
+use crate::monitors::{Command, WHEEL_STEP};
+
+const CALLBACK: u32 = WM_APP + 1;
+const SET_ENABLED: u32 = WM_APP + 2;
+const SHOW_WINDOW: u32 = WM_APP + 3;
+const ICON_ID: u32 = 1;
+const RECT_TIMER: usize = 1;
+const MENU_SHOW: u32 = 1;
+const MENU_EXIT: u32 = 2;
+const KEY_SELECT: u32 = NIN_SELECT | 1;
+const CLASS_NAME: *const u16 = w!("MyDevicesTrayWindow");
+
+pub enum Event {
+    Show,
+    Exit,
+    Status { visible: bool, wheel: bool },
+}
+
+pub struct Tray {
+    window: usize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Tray {
+    pub fn start(
+        context: Context,
+        monitor_tx: Sender<Command>,
+        enabled: bool,
+    ) -> (Option<Self>, Receiver<Event>) {
+        let (event_tx, event_rx) = mpsc::channel();
+        let (window_tx, window_rx) = mpsc::sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("notification-icon".into())
+            .spawn(move || {
+                let window = create_window(context, event_tx, monitor_tx, enabled);
+                let _ = window_tx.send(window as usize);
+                if window.is_null() {
+                    return;
+                }
+                let mut message: MSG = unsafe { zeroed() };
+                while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
+                    unsafe {
+                        TranslateMessage(&message);
+                        DispatchMessageW(&message);
+                    }
+                }
+            });
+        let tray = worker.ok().and_then(|thread| {
+            let window = window_rx.recv().ok()?;
+            (window != 0).then_some(Self {
+                window,
+                thread: Some(thread),
+            })
+        });
+        (tray, event_rx)
+    }
+
+    pub fn set_enabled(&self, enabled: bool) {
+        unsafe { PostMessageW(self.window as HWND, SET_ENABLED, usize::from(enabled), 0) };
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe { PostMessageW(self.window as HWND, WM_CLOSE, 0, 0) };
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+pub fn show_running_instance() {
+    unsafe {
+        let window = FindWindowW(CLASS_NAME, null());
+        if !window.is_null() {
+            PostMessageW(window, SHOW_WINDOW, 0, 0);
+        }
+    }
+}
+
+struct State {
+    context: Context,
+    event_tx: Sender<Event>,
+    monitor_tx: Sender<Command>,
+    taskbar_created: u32,
+    enabled: bool,
+    added: bool,
+    hook: HHOOK,
+    rect: Option<RECT>,
+    remainder: i32,
+}
+
+thread_local! {
+    static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
+}
+
+fn create_window(
+    context: Context,
+    event_tx: Sender<Event>,
+    monitor_tx: Sender<Command>,
+    enabled: bool,
+) -> HWND {
+    unsafe {
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            hInstance: instance,
+            lpfnWndProc: Some(window_proc),
+            lpszClassName: CLASS_NAME,
+            ..zeroed()
+        };
+        if RegisterClassW(&class) == 0 {
+            return null_mut();
+        }
+        let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        STATE.with(|cell| {
+            *cell.borrow_mut() = Some(State {
+                context,
+                event_tx,
+                monitor_tx,
+                taskbar_created,
+                enabled,
+                added: false,
+                hook: null_mut(),
+                rect: None,
+                remainder: 0,
+            })
+        });
+        let window = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            CLASS_NAME,
+            w!("my-devices notification icon"),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if !window.is_null() {
+            // Explorer runs at medium integrity even when our manifest requires elevation.
+            ChangeWindowMessageFilterEx(window, CALLBACK, MSGFLT_ALLOW, null_mut());
+            if taskbar_created != 0 {
+                ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut());
+            }
+            with_state(|state| state.install(window));
+        }
+        window
+    }
+}
+
+fn with_state<R>(action: impl FnOnce(&mut State) -> R) -> Option<R> {
+    STATE.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(action))
+}
+
+impl State {
+    fn notify(&self, event: Event) {
+        let _ = self.event_tx.send(event);
+        self.context.request_repaint();
+    }
+
+    fn report(&self) {
+        self.notify(Event::Status {
+            visible: self.added,
+            wheel: !self.hook.is_null(),
+        });
+    }
+
+    fn install(&mut self, window: HWND) {
+        if !self.enabled || self.added {
+            self.report();
+            return;
+        }
+        let mut data = icon_data(window);
+        unsafe {
+            let instance = GetModuleHandleW(null());
+            data.hIcon = LoadIconW(instance, 1_usize as *const u16);
+            if data.hIcon.is_null() {
+                data.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
+            }
+            data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            data.uCallbackMessage = CALLBACK;
+            let tip = "my-devices · Колесо меняет яркость на 5%";
+            for (target, value) in data.szTip.iter_mut().zip(tip.encode_utf16()) {
+                *target = value;
+            }
+            self.added = Shell_NotifyIconW(NIM_ADD, &data) != 0;
+            if self.added {
+                data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+                Shell_NotifyIconW(NIM_SETVERSION, &data);
+                self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), instance, 0);
+                if !self.hook.is_null() {
+                    self.refresh_rect(window);
+                    SetTimer(window, RECT_TIMER, 350, None);
+                }
+            }
+        }
+        self.report();
+    }
+
+    fn remove(&mut self, window: HWND) {
+        unsafe {
+            KillTimer(window, RECT_TIMER);
+            if !self.hook.is_null() {
+                UnhookWindowsHookEx(self.hook);
+            }
+            if self.added {
+                Shell_NotifyIconW(NIM_DELETE, &icon_data(window));
+            }
+        }
+        self.added = false;
+        self.hook = null_mut();
+        self.rect = None;
+        self.remainder = 0;
+    }
+
+    fn refresh_rect(&mut self, window: HWND) {
+        let identifier = NOTIFYICONIDENTIFIER {
+            cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: window,
+            uID: ICON_ID,
+            guidItem: unsafe { zeroed() },
+        };
+        let mut rect: RECT = unsafe { zeroed() };
+        let result = unsafe { Shell_NotifyIconGetRect(&identifier, &mut rect) };
+        self.rect =
+            (result == 0 && rect.left < rect.right && rect.top < rect.bottom).then_some(rect);
+    }
+
+    fn wheel(&mut self, point: POINT, delta: i32) -> bool {
+        let inside = self.rect.is_some_and(|rect| {
+            (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
+        });
+        if !inside {
+            self.remainder = 0;
+            return false;
+        }
+        self.remainder += delta;
+        let detents = self.remainder / WHEEL_DELTA as i32;
+        self.remainder %= WHEEL_DELTA as i32;
+        detents == 0
+            || self
+                .monitor_tx
+                .send(Command::Step(detents * WHEEL_STEP))
+                .is_ok()
+    }
+}
+
+fn icon_data(window: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: window,
+        uID: ICON_ID,
+        ..unsafe { zeroed() }
+    }
+}
+
+unsafe extern "system" fn window_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        CALLBACK => match (lparam as u32) & 0xFFFF {
+            WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => {
+                with_state(|state| state.notify(Event::Show));
+            }
+            WM_CONTEXTMENU | WM_RBUTTONUP => popup(window),
+            _ => {}
+        },
+        SET_ENABLED => {
+            with_state(|state| {
+                state.enabled = wparam != 0;
+                if !state.enabled {
+                    state.remove(window);
+                }
+                state.install(window);
+            });
+        }
+        SHOW_WINDOW => {
+            with_state(|state| state.notify(Event::Show));
+        }
+        WM_TIMER if wparam == RECT_TIMER => {
+            with_state(|state| state.refresh_rect(window));
+        }
+        WM_DISPLAYCHANGE => {
+            with_state(|state| {
+                let _ = state.monitor_tx.send(Command::Refresh);
+            });
+        }
+        WM_DESTROY => {
+            with_state(|state| state.remove(window));
+            unsafe { PostQuitMessage(0) };
+        }
+        _ => {
+            let recreated = with_state(|state| {
+                if state.taskbar_created == 0 || state.taskbar_created != message {
+                    return false;
+                }
+                state.remove(window);
+                state.install(window);
+                true
+            })
+            .unwrap_or(false);
+            if !recreated {
+                return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+            }
+        }
+    }
+    0
+}
+
+fn popup(window: HWND) {
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(
+            menu,
+            MF_STRING,
+            MENU_SHOW as usize,
+            w!("Открыть устройства"),
+        );
+        AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Выход"));
+        let mut point: POINT = zeroed();
+        GetCursorPos(&mut point);
+        SetForegroundWindow(window);
+        let selected = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            window,
+            null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(window, WM_NULL, 0, 0);
+        match selected as u32 {
+            MENU_SHOW => {
+                with_state(|state| state.notify(Event::Show));
+            }
+            MENU_EXIT => {
+                with_state(|state| state.notify(Event::Exit));
+            }
+            _ => {}
+        }
+    }
+}
+
+unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 && wparam == WM_MOUSEWHEEL as usize {
+        let event = unsafe { &*(lparam as *const MSLLHOOKSTRUCT) };
+        let delta = ((event.mouseData >> 16) as i16) as i32;
+        let handled = with_state(|state| state.wheel(event.pt, delta)).unwrap_or(false);
+        if handled {
+            return 1;
+        }
+    }
+    unsafe { CallNextHookEx(null_mut(), code, wparam, lparam) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_accumulates_only_over_the_icon() {
+        let (event_tx, _) = mpsc::channel();
+        let (monitor_tx, commands) = mpsc::channel();
+        let mut state = State {
+            context: Context::default(),
+            event_tx,
+            monitor_tx,
+            taskbar_created: 0,
+            enabled: true,
+            added: true,
+            hook: null_mut(),
+            rect: Some(RECT {
+                left: 20,
+                right: 40,
+                top: 70,
+                bottom: 90,
+            }),
+            remainder: 0,
+        };
+        let icon = POINT { x: 30, y: 80 };
+        let outside = POINT { x: 40, y: 80 };
+
+        assert!(state.wheel(icon, 60));
+        assert!(!state.wheel(outside, 120));
+        assert!(state.wheel(icon, 60));
+        assert!(commands.try_recv().is_err());
+        assert!(state.wheel(icon, 60));
+        assert!(matches!(commands.try_recv(), Ok(Command::Step(5))));
+        assert!(state.wheel(icon, -240));
+        assert!(matches!(commands.try_recv(), Ok(Command::Step(-10))));
+    }
+}

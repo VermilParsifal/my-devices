@@ -1,0 +1,34 @@
+#[path = "src/icon.rs"]
+mod icon;
+
+fn main() {
+    println!("cargo:rerun-if-changed=app.manifest");
+    println!("cargo:rerun-if-changed=src/icon.rs");
+
+    let icon_path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("sun.ico");
+    let size = 32_u32;
+    let pixels = icon::sun_rgba(size);
+    let mask_bytes = 4 * size;
+    let image_bytes = 40 + size * size * 4 + mask_bytes;
+    let mut ico = vec![0, 0, 1, 0, 1, 0, size as u8, size as u8, 0, 0, 1, 0, 32, 0];
+    for value in [image_bytes, 22, 40, size, size * 2] {
+        ico.extend(value.to_le_bytes());
+    }
+    ico.extend([1, 0, 32, 0]);
+    ico.extend([0; 24]);
+    for row in pixels.chunks_exact(size as usize * 4).rev() {
+        for pixel in row.chunks_exact(4) {
+            ico.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
+        }
+    }
+    ico.resize(22 + image_bytes as usize, 0);
+    std::fs::write(&icon_path, ico).expect("write application icon");
+
+    winresource::WindowsResource::new()
+        .set_icon(icon_path.to_str().unwrap())
+        .set_manifest_file("app.manifest")
+        .set("ProductName", "my-devices")
+        .set("FileDescription", "my-devices")
+        .compile()
+        .expect("compile Windows application resources");
+}
