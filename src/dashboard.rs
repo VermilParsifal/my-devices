@@ -254,11 +254,15 @@ impl Dashboard {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                 sun(ui.painter(), rect.center(), 5.0, SUN);
                 ui.vertical(|ui| {
-                    ui.label(RichText::new("Яркость из трея").strong().color(TEXT));
+                    ui.label(
+                        RichText::new("Панель задач · 8BitDo и яркость")
+                            .strong()
+                            .color(TEXT),
+                    );
                     let note = match (self.tray_requested, self.tray_visible, self.tray_wheel) {
-                        (false, _, _) => "Значок выключен",
+                        (false, _, _) => "Плашка и значок выключены",
                         (true, true, true) => {
-                            "Колесо над значком меняет яркость всех трёх мониторов на 5%"
+                            "Колесо над плашкой или значком меняет яркость трёх мониторов на 5%"
                         }
                         (true, true, false) => "Значок активен. Колесо недоступно в этой сессии",
                         (true, false, _) => "Значок пока недоступен",
@@ -269,9 +273,11 @@ impl Dashboard {
                     if ui
                         .add_enabled(
                             self.tray.is_some(),
-                            egui::Checkbox::new(&mut self.tray_requested, "Значок"),
+                            egui::Checkbox::new(&mut self.tray_requested, "Показывать"),
                         )
-                        .on_hover_text("Показывать значок в области уведомлений Windows")
+                        .on_hover_text(
+                            "Заряд 8BitDo в режиме D-Input. Прочерк означает, что данных нет.",
+                        )
                         .changed()
                     {
                         if let Some(tray) = &self.tray {

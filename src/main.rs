@@ -1,9 +1,11 @@
 #![windows_subsystem = "windows"]
 
+mod battery;
 mod dashboard;
 mod devices;
 mod icon;
 mod monitors;
+mod panel;
 mod tray;
 
 use eframe::egui::{IconData, ViewportBuilder};

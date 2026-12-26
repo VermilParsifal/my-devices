@@ -13,7 +13,7 @@ use windows_sys::core::w;
 
 use crate::monitors::{Command, WHEEL_STEP};
 
-const CALLBACK: u32 = WM_APP + 1;
+pub(crate) const CALLBACK: u32 = WM_APP + 1;
 const SET_ENABLED: u32 = WM_APP + 2;
 const SHOW_WINDOW: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
@@ -100,6 +100,7 @@ struct State {
     added: bool,
     hook: HHOOK,
     rect: Option<RECT>,
+    panel: crate::panel::Panel,
     remainder: i32,
 }
 
@@ -135,6 +136,7 @@ fn create_window(
                 added: false,
                 hook: null_mut(),
                 rect: None,
+                panel: Default::default(),
                 remainder: 0,
             })
         });
@@ -204,10 +206,8 @@ impl State {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
                 self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), instance, 0);
-                if !self.hook.is_null() {
-                    self.refresh_rect(window);
-                    SetTimer(window, RECT_TIMER, 350, None);
-                }
+                self.refresh_rect(window);
+                SetTimer(window, RECT_TIMER, 350, None);
             }
         }
         self.report();
@@ -216,6 +216,7 @@ impl State {
     fn remove(&mut self, window: HWND) {
         unsafe {
             KillTimer(window, RECT_TIMER);
+            self.panel.remove();
             if !self.hook.is_null() {
                 UnhookWindowsHookEx(self.hook);
             }
@@ -230,6 +231,7 @@ impl State {
     }
 
     fn refresh_rect(&mut self, window: HWND) {
+        self.panel.refresh(window);
         let identifier = NOTIFYICONIDENTIFIER {
             cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: window,
@@ -246,7 +248,7 @@ impl State {
         let inside = self.rect.is_some_and(|rect| {
             (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
         });
-        if !inside {
+        if !inside && !self.panel.contains(point) {
             self.remainder = 0;
             return false;
         }
@@ -399,6 +401,7 @@ mod tests {
                 top: 70,
                 bottom: 90,
             }),
+            panel: Default::default(),
             remainder: 0,
         };
         let icon = POINT { x: 30, y: 80 };
