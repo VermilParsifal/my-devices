@@ -3,13 +3,15 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, Context, FontData, FontDefinitions, FontFamily, Frame, Layout, Margin,
-    Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2, ViewportCommand, pos2,
-    vec2,
+    self, Align, Align2, Color32, Context, FontData, FontDefinitions, FontFamily, FontId, Frame,
+    Layout, Margin, Painter, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
+    ViewportCommand, pos2, vec2,
 };
 
 use crate::devices::{DEVICES, Device, Kind, Presence};
-use crate::monitors::{self, Command, DISPLAY_LABELS, DISPLAY_NAMES, Snapshot, WHEEL_STEP};
+use crate::monitors::{
+    self, Command, DISPLAY_LABELS, DISPLAY_NAMES, Placement, Snapshot, WHEEL_STEP,
+};
 use crate::tray::{Event, Tray};
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 32);
@@ -22,7 +24,14 @@ const READY: Color32 = Color32::from_rgb(141, 210, 173);
 const GUTTER: f32 = 12.0;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Devices,
+    Displays,
+}
+
 pub struct Dashboard {
+    page: Page,
     monitor_tx: Sender<Command>,
     updates: Receiver<Snapshot>,
     snapshot: Snapshot,
@@ -49,6 +58,7 @@ impl Dashboard {
             .is_none_or(|value| value.trim() != "0");
         let (tray, events) = Tray::start(context.clone(), monitor_tx.clone(), tray_requested);
         Self {
+            page: Page::Devices,
             monitor_tx,
             updates,
             snapshot: Snapshot::default(),
@@ -92,17 +102,48 @@ impl Dashboard {
                 ui.label(RichText::new("my-devices").size(13.0).color(MUTED));
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(egui::Button::new("Обновить").min_size(vec2(100.0, 32.0)))
-                    .clicked()
-                {
-                    self.refresh();
-                }
+                self.refresh_button(ui);
                 if !self.loaded {
                     ui.label(RichText::new("Определяем устройства…").color(MUTED));
                 }
             });
         });
+    }
+
+    fn refresh_button(&mut self, ui: &mut Ui) {
+        if ui
+            .add(egui::Button::new("Обновить").min_size(vec2(100.0, 32.0)))
+            .clicked()
+        {
+            self.refresh();
+        }
+    }
+
+    fn display_settings(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            if ui
+                .add(egui::Button::new("← Устройства").min_size(vec2(112.0, 32.0)))
+                .clicked()
+            {
+                self.back_to_devices();
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                self.refresh_button(ui)
+            });
+        });
+        ui.add_space(9.0);
+        ui.label(RichText::new("Экраны").size(32.0).strong().color(TEXT));
+        ui.add_space(8.0);
+        layout_preview(ui, &self.snapshot.layout, self.loaded);
+        ui.add_space(14.0);
+        self.monitor_section(ui);
+        ui.add_space(7.0);
+        self.tray_row(ui);
+    }
+
+    fn back_to_devices(&mut self) {
+        self.page = Page::Devices;
+        self.dragging.fill(false);
     }
 
     fn monitor_section(&mut self, ui: &mut Ui) {
@@ -113,7 +154,7 @@ impl Dashboard {
             .filter(|d| d.brightness.is_some())
             .count();
         ui.horizontal(|ui| {
-            title(ui, "Экраны");
+            title(ui, "Яркость");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 for (caption, delta) in [("+5", WHEEL_STEP), ("−5", -WHEEL_STEP)] {
                     if ui
@@ -127,7 +168,7 @@ impl Dashboard {
                         let _ = self.monitor_tx.send(Command::Step(delta));
                     }
                 }
-                ui.label(RichText::new("Яркость всех").color(MUTED));
+                ui.label(RichText::new("Все мониторы").color(MUTED));
             });
         });
         ui.add_space(5.0);
@@ -250,7 +291,13 @@ impl Dashboard {
         });
     }
 
-    fn device_section(&self, ui: &mut Ui, range: std::ops::Range<usize>, name: &str) {
+    fn device_section(
+        &mut self,
+        ui: &mut Ui,
+        range: std::ops::Range<usize>,
+        name: &str,
+        display_tile: bool,
+    ) {
         title(ui, name);
         ui.add_space(5.0);
         let columns = if ui.available_width() >= 920.0 {
@@ -260,16 +307,28 @@ impl Dashboard {
         } else {
             2
         };
-        grid(ui, range.len(), columns, |ui, offset, width| {
-            let index = range.start + offset;
-            let presence = self
-                .snapshot
-                .devices
-                .get(index)
-                .copied()
-                .unwrap_or_default();
-            device_card(ui, &DEVICES[index], presence, width);
-        });
+        grid(
+            ui,
+            range.len() + usize::from(display_tile),
+            columns,
+            |ui, offset, width| {
+                if offset == range.len() {
+                    if displays_tile(ui, width) {
+                        self.page = Page::Displays;
+                        self.refresh();
+                    }
+                    return;
+                }
+                let index = range.start + offset;
+                let presence = self
+                    .snapshot
+                    .devices
+                    .get(index)
+                    .copied()
+                    .unwrap_or_default();
+                device_card(ui, &DEVICES[index], presence, width);
+            },
+        );
     }
 
     fn presence(&self, connected: bool) -> Presence {
@@ -331,28 +390,162 @@ impl eframe::App for Dashboard {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        if self.page == Page::Displays
+            && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.back_to_devices();
+        }
+        let scroll_id = match self.page {
+            Page::Devices => "device-dashboard",
+            Page::Displays => "display-settings",
+        };
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BACKGROUND))
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
+                    .id_salt(scroll_id)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         Frame::new()
                             .inner_margin(Margin::symmetric(28, 24))
-                            .show(ui, |ui| {
-                                self.header(ui);
-                                ui.add_space(22.0);
-                                self.monitor_section(ui);
-                                ui.add_space(7.0);
-                                self.tray_row(ui);
-                                ui.add_space(16.0);
-                                self.device_section(ui, 0..7, "Периферия");
-                                ui.add_space(8.0);
-                                self.device_section(ui, 7..DEVICES.len(), "Компьютер");
+                            .show(ui, |ui| match self.page {
+                                Page::Devices => {
+                                    self.header(ui);
+                                    ui.add_space(22.0);
+                                    self.device_section(ui, 0..7, "Периферия", true);
+                                    ui.add_space(8.0);
+                                    self.device_section(ui, 7..DEVICES.len(), "Компьютер", false);
+                                }
+                                Page::Displays => self.display_settings(ui),
                             });
                     });
             });
     }
+}
+
+fn displays_tile(ui: &mut Ui, width: f32) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 132.0), Sense::click());
+    let active = response.hovered() || response.has_focus();
+    let fill = if active {
+        Color32::from_rgb(34, 47, 61)
+    } else {
+        SURFACE
+    };
+    let border = if active { SUN } else { OUTLINE };
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Экраны"));
+    ui.painter()
+        .rect(rect, 12, fill, Stroke::new(1.0, border), StrokeKind::Inside);
+    let icon = Rect::from_min_size(rect.min + vec2(14.0, 14.0), Vec2::splat(29.0));
+    ui.painter()
+        .rect_filled(icon, 8, Color32::from_rgb(59, 47, 35));
+    draw_monitor(ui.painter(), icon, SUN, false, None);
+    ui.painter().text(
+        rect.min + vec2(14.0, 57.0),
+        Align2::LEFT_TOP,
+        "Экраны",
+        FontId::proportional(16.0),
+        TEXT,
+    );
+    let arrow = pos2(rect.right() - 23.0, rect.center().y);
+    ui.painter().line(
+        vec![
+            arrow + vec2(-3.0, -5.0),
+            arrow + vec2(2.0, 0.0),
+            arrow + vec2(-3.0, 5.0),
+        ],
+        Stroke::new(1.5, if active { SUN } else { MUTED }),
+    );
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .clicked()
+}
+
+fn layout_preview(ui: &mut Ui, displays: &[Placement], loaded: bool) {
+    panel().fill(Color32::from_rgb(19, 29, 40)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Расположение в Windows")
+                    .size(15.0)
+                    .strong()
+                    .color(TEXT),
+            );
+            if displays.iter().any(|display| display.primary) {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new("Основной экран").size(12.0).color(SUN));
+                    let (mark, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(mark.center(), 3.0, SUN);
+                });
+            }
+        });
+        if displays.is_empty() {
+            ui.label(
+                RichText::new(if loaded {
+                    "Нет активных дисплеев"
+                } else {
+                    "Определяем расположение…"
+                })
+                .color(MUTED),
+            );
+            return;
+        }
+
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 156.0), Sense::hover());
+        let desktop = displays
+            .iter()
+            .map(display_rect)
+            .reduce(Rect::union)
+            .unwrap();
+        let inner = area.shrink(11.0);
+        let scale = (inner.width() / desktop.width()).min(inner.height() / desktop.height());
+        for (index, display) in displays.iter().enumerate() {
+            let source = display_rect(display);
+            let center = inner.center() + (source.center() - desktop.center()) * scale;
+            let rect = Rect::from_center_size(center, source.size() * scale);
+            let fill = if display.primary {
+                Color32::from_rgb(63, 48, 31)
+            } else {
+                SURFACE
+            };
+            ui.painter().rect(
+                rect,
+                4,
+                fill,
+                Stroke::new(1.0, if display.primary { SUN } else { MUTED }),
+                StrokeKind::Inside,
+            );
+
+            let short = display.slot.map_or_else(
+                || display.source.trim_start_matches(r"\\.\"),
+                |slot| match slot {
+                    1 => "2E Gaming",
+                    3 => "Haier TV",
+                    _ => DISPLAY_LABELS[slot],
+                },
+            );
+            let name = display.slot.map_or(short, |slot| DISPLAY_NAMES[slot]);
+            let label =
+                ui.painter()
+                    .layout_no_wrap(short.to_owned(), FontId::proportional(13.0), TEXT);
+            if label.size().x + 8.0 <= rect.width() && label.size().y + 4.0 <= rect.height() {
+                ui.painter()
+                    .galley(rect.center() - label.size() / 2.0, label, TEXT);
+            }
+            ui.interact(
+                rect,
+                ui.scope_id().with(("desktop-display", index)),
+                Sense::hover(),
+            )
+            .on_hover_text(format!("{name}\n{} × {}", source.width(), source.height()));
+        }
+    });
+}
+
+fn display_rect(display: &Placement) -> Rect {
+    let [left, top, right, bottom] = display.bounds;
+    Rect::from_min_max(
+        pos2(left as f32, top as f32),
+        pos2(right as f32, bottom as f32),
+    )
 }
 
 fn panel() -> Frame {

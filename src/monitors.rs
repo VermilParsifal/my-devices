@@ -14,6 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
     MONITORINFOEXW,
 };
+use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
 
 use crate::devices::{self, Presence};
 
@@ -36,7 +37,16 @@ pub struct Display {
 #[derive(Default)]
 pub struct Snapshot {
     pub displays: [Display; DISPLAY_COUNT],
+    pub layout: Vec<Placement>,
     pub devices: Vec<Presence>,
+}
+
+#[derive(Clone)]
+pub struct Placement {
+    pub slot: Option<usize>,
+    pub source: String,
+    pub bounds: [i32; 4],
+    pub primary: bool,
 }
 
 pub enum Command {
@@ -58,6 +68,7 @@ pub fn start(context: Context) -> (Sender<Command>, Receiver<Snapshot>) {
 
 fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapshot>) {
     let mut displays = [(); DISPLAY_COUNT].map(|()| Screen::default());
+    let mut layout = Vec::new();
     let mut presence = Vec::new();
     let mut last_scan = Instant::now();
     while let Ok(first) = commands.recv() {
@@ -78,7 +89,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
                 .iter()
                 .any(|command| matches!(command, Command::Step(_)));
         if refresh || wheel_on_old_snapshot {
-            displays = discover();
+            (displays, layout) = discover();
             presence = devices::scan();
             last_scan = Instant::now();
         }
@@ -105,6 +116,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
         }
         let update = Snapshot {
             displays: displays.each_ref().map(Screen::snapshot),
+            layout: layout.clone(),
             devices: presence.clone(),
         };
         if updates.send(update).is_err() {
@@ -195,9 +207,10 @@ impl Screen {
 struct DisplayPath {
     handle: HMONITOR,
     id: String,
+    placement: Placement,
 }
 
-fn discover() -> [Screen; DISPLAY_COUNT] {
+fn discover() -> ([Screen; DISPLAY_COUNT], Vec<Placement>) {
     let mut paths = Vec::<DisplayPath>::new();
     unsafe {
         EnumDisplayMonitors(
@@ -209,18 +222,25 @@ fn discover() -> [Screen; DISPLAY_COUNT] {
     }
     paths.sort_by(|a, b| a.id.cmp(&b.id));
     let mut screens = [(); DISPLAY_COUNT].map(|()| Screen::default());
-    for path in paths {
-        let candidates = MODEL_NAMES.iter().zip(&mut screens);
-        if let Some((model, display)) = candidates.into_iter().find(|(model, screen)| {
-            !screen.connected && path.id.split('\\').nth(1) == Some(**model)
-        }) {
+    for path in &mut paths {
+        let model = path.id.split('\\').nth(1);
+        if let Some(slot) = MODEL_NAMES
+            .iter()
+            .zip(&screens)
+            .position(|(expected, screen)| !screen.connected && model == Some(*expected))
+        {
+            path.placement.slot = Some(slot);
+            let display = &mut screens[slot];
             display.connected = true;
-            if *model != "HRE0030" {
+            if MODEL_NAMES[slot] != "HRE0030" {
                 display.read(path.handle);
             }
         }
     }
-    screens
+    (
+        screens,
+        paths.into_iter().map(|path| path.placement).collect(),
+    )
 }
 
 unsafe extern "system" fn enumerate(handle: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
@@ -228,14 +248,24 @@ unsafe extern "system" fn enumerate(handle: HMONITOR, _: HDC, _: *mut RECT, data
     let mut monitor_info: MONITORINFOEXW = unsafe { zeroed() };
     monitor_info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
     if unsafe { GetMonitorInfoW(handle, &mut monitor_info.monitorInfo) } != 0 {
+        let info = monitor_info.monitorInfo;
+        let rect = info.rcMonitor;
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return 1;
+        }
         let mut device: DISPLAY_DEVICEW = unsafe { zeroed() };
         device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
-        if unsafe { EnumDisplayDevicesW(monitor_info.szDevice.as_ptr(), 0, &mut device, 0) } != 0 {
-            paths.push(DisplayPath {
-                handle,
-                id: devices::from_wide(&device.DeviceID),
-            });
-        }
+        unsafe { EnumDisplayDevicesW(monitor_info.szDevice.as_ptr(), 0, &mut device, 0) };
+        paths.push(DisplayPath {
+            handle,
+            id: devices::from_wide(&device.DeviceID),
+            placement: Placement {
+                slot: None,
+                source: devices::from_wide(&monitor_info.szDevice),
+                bounds: [rect.left, rect.top, rect.right, rect.bottom],
+                primary: info.dwFlags & MONITORINFOF_PRIMARY != 0,
+            },
+        });
     }
     1
 }
