@@ -24,7 +24,24 @@ const MENU_EXIT: u32 = 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 const CLASS_NAME: *const u16 = w!("MyDevicesTrayWindow");
 
+use gamepad::Shortcut;
+const PAD_COMMANDS: &[(&str, Shortcut)] = &[
+    ("Пауза / возобновление", Shortcut::Pause),
+    ("Тест вибрации", Shortcut::Rumble),
+    ("Сделать скриншот", Shortcut::Screenshot),
+    ("Папка скриншотов", Shortcut::Folder),
+    ("Открыть config.json", Shortcut::Config),
+    ("Перечитать настройки", Shortcut::Reload),
+    ("Настроить HidHide", Shortcut::Hide),
+    ("Снять скрытие HidHide", Shortcut::Unhide),
+    ("Автозапуск my-devices", Shortcut::Autostart),
+];
+const MENU_GAMEPAD: usize = 3;
+const PAD_BASE: usize = 10;
+
 pub enum Event {
+    Gamepad,
+    Shortcut(Shortcut),
     Battery(Option<crate::battery::Battery>),
     Show,
     Exit,
@@ -41,13 +58,14 @@ impl Tray {
         context: Context,
         monitor_tx: Sender<Command>,
         enabled: bool,
+        shared: std::sync::Arc<gamepad::SharedState>,
     ) -> (Option<Self>, Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel();
         let (window_tx, window_rx) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("notification-icon".into())
             .spawn(move || {
-                let window = create_window(context, event_tx, monitor_tx, enabled);
+                let window = create_window(context, event_tx, monitor_tx, enabled, shared);
                 let _ = window_tx.send(window as usize);
                 if window.is_null() {
                     return;
@@ -102,6 +120,7 @@ struct State {
     added: bool,
     hook: HHOOK,
     rect: Option<RECT>,
+    shared: Option<std::sync::Arc<gamepad::SharedState>>,
     watch: Option<crate::battery::Watch>,
     panel: crate::panel::Panel,
     remainder: i32,
@@ -116,6 +135,7 @@ fn create_window(
     event_tx: Sender<Event>,
     monitor_tx: Sender<Command>,
     enabled: bool,
+    shared: std::sync::Arc<gamepad::SharedState>,
 ) -> HWND {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -139,7 +159,8 @@ fn create_window(
                 added: false,
                 hook: null_mut(),
                 rect: None,
-                watch: crate::battery::Watch::start(),
+                watch: crate::battery::Watch::start(shared.clone()),
+                shared: Some(shared),
                 panel: Default::default(),
                 remainder: 0,
             })
@@ -312,6 +333,9 @@ unsafe extern "system" fn window_proc(
                     state.notify(Event::Battery(sample));
                 }
                 if state.added {
+                    if let Some(pad) = &state.shared {
+                        state.panel.set_phase(pad.status.lock().unwrap().phase);
+                    }
                     state.refresh_rect(window);
                 }
             });
@@ -370,6 +394,30 @@ fn popup(window: HWND) {
             MENU_SHOW as usize,
             w!("Открыть устройства"),
         );
+        AppendMenuW(menu, MF_STRING, MENU_GAMEPAD, w!("Настройки геймпада"));
+        let submenu = CreatePopupMenu();
+        if !submenu.is_null() {
+            for (i, (label, cmd)) in PAD_COMMANDS.iter().enumerate() {
+                let checked = with_state(|s| {
+                    s.shared.as_ref().is_some_and(|pad| match cmd {
+                        Shortcut::Pause => pad.paused.load(std::sync::atomic::Ordering::Relaxed),
+                        Shortcut::Autostart => {
+                            pad.autostart.load(std::sync::atomic::Ordering::Relaxed)
+                        }
+                        _ => false,
+                    })
+                })
+                .unwrap_or(false);
+                let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
+                AppendMenuW(
+                    submenu,
+                    if checked { MF_CHECKED } else { MF_STRING },
+                    PAD_BASE + i,
+                    wide.as_ptr(),
+                );
+            }
+            AppendMenuW(menu, MF_POPUP, submenu as usize, w!("Действия геймпада"));
+        }
         AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Выход"));
         let mut point: POINT = zeroed();
         GetCursorPos(&mut point);
@@ -388,6 +436,14 @@ fn popup(window: HWND) {
         match selected as u32 {
             MENU_SHOW => {
                 with_state(|state| state.notify(Event::Show));
+            }
+            id if id as usize == MENU_GAMEPAD => {
+                with_state(|s| s.notify(Event::Gamepad));
+            }
+            id if id as usize >= PAD_BASE => {
+                if let Some((_, cmd)) = PAD_COMMANDS.get(id as usize - PAD_BASE) {
+                    with_state(|s| s.notify(Event::Shortcut(*cmd)));
+                }
             }
             MENU_EXIT => {
                 with_state(|state| state.notify(Event::Exit));
@@ -419,6 +475,7 @@ mod tests {
         let (monitor_tx, commands) = mpsc::channel();
         let mut state = State {
             watch: None,
+            shared: None,
             context: Context::default(),
             event_tx,
             monitor_tx,

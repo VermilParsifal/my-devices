@@ -183,8 +183,17 @@ impl Watch {
     pub fn refresh(&self) {
         let _ = self.wake.send(());
     }
-    pub fn start() -> Option<Self> {
-        Self::with_reader(sample)
+    pub fn start(shared: std::sync::Arc<gamepad::SharedState>) -> Option<Self> {
+        Self::with_reader(move || {
+            let status = shared.snapshot();
+            status
+                .battery_pct
+                .map(|percent| Battery {
+                    percent,
+                    charging: status.charging,
+                })
+                .or_else(sample)
+        })
     }
 
     fn with_reader(mut read: impl FnMut() -> Option<Battery> + Send + 'static) -> Option<Self> {

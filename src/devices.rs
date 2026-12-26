@@ -28,6 +28,7 @@ pub enum Presence {
     #[default]
     Unknown,
     Connected,
+    XInput,
     Receiver,
     Absent,
 }
@@ -195,12 +196,16 @@ fn gamepad(ids: &Option<Vec<String>>) -> Presence {
     let Some(ids) = ids else {
         return Presence::Unknown;
     };
-    if ids.iter().any(|id| {
-        ["2DC8&PID_6012", "2DC8&PID_310B"]
-            .iter()
-            .any(|pid| id.starts_with("USB\\VID_") && id.contains(pid))
-    }) {
+    if ids
+        .iter()
+        .any(|id| id.starts_with("USB\\VID_2DC8&PID_6012"))
+    {
         Presence::Connected
+    } else if ids
+        .iter()
+        .any(|id| id.starts_with("USB\\VID_2DC8&PID_310B"))
+    {
+        Presence::XInput
     } else if ids
         .iter()
         .any(|id| id.starts_with("USB\\VID_2DC8&PID_6013"))

@@ -29,9 +29,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 enum Page {
     Devices,
     Displays,
+    Gamepad,
 }
 
 pub struct Dashboard {
+    gamepad: gamepad::Gamepad,
+    minimize_on_start: bool,
     battery: Option<crate::battery::Battery>,
     page: Page,
     monitor_tx: Sender<Command>,
@@ -58,8 +61,16 @@ impl Dashboard {
         let tray_requested = preference_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .is_none_or(|value| value.trim() != "0");
-        let (tray, events) = Tray::start(context.clone(), monitor_tx.clone(), tray_requested);
-        Self {
+        let gamepad = gamepad::Gamepad::new();
+        let (tray, events) = Tray::start(
+            context.clone(),
+            monitor_tx.clone(),
+            tray_requested,
+            gamepad.shared.clone(),
+        );
+        let mut app = Self {
+            gamepad,
+            minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
             page: Page::Devices,
             monitor_tx,
@@ -77,13 +88,17 @@ impl Dashboard {
             hidden: false,
             quitting: false,
             preference_error: false,
+        };
+        if std::env::args().any(|arg| arg == "--gamepad" || arg == "--settings") {
+            app.open_gamepad();
         }
+        app
     }
 
     fn refresh(&mut self) {
         let _ = self.monitor_tx.send(Command::Refresh);
         self.next_refresh = Instant::now()
-            + if self.page == Page::Devices {
+            + if self.page != Page::Displays {
                 DEVICE_INTERVAL
             } else {
                 REFRESH_INTERVAL
@@ -147,6 +162,12 @@ impl Dashboard {
         self.monitor_section(ui);
         ui.add_space(7.0);
         self.tray_row(ui);
+    }
+
+    fn open_gamepad(&mut self) {
+        self.gamepad.enter();
+        self.page = Page::Gamepad;
+        self.next_refresh = Instant::now();
     }
 
     fn back_to_devices(&mut self) {
@@ -341,7 +362,9 @@ impl Dashboard {
                     .get(index)
                     .copied()
                     .unwrap_or_default();
-                device_card(ui, &DEVICES[index], presence, width, self.battery);
+                if device_card(ui, &DEVICES[index], presence, width, self.battery) {
+                    self.open_gamepad();
+                }
             },
         );
     }
@@ -359,9 +382,15 @@ impl Dashboard {
 
 impl eframe::App for Dashboard {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        self.gamepad.tick();
         let was_hidden = self.hidden;
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::Gamepad => {
+                    self.show(context);
+                    self.open_gamepad();
+                }
+                Event::Shortcut(cmd) => self.gamepad.shortcut(cmd),
                 Event::Battery(sample) => self.battery = sample,
                 Event::Show => self.show(context),
                 Event::Exit => {
@@ -369,6 +398,15 @@ impl eframe::App for Dashboard {
                     context.send_viewport_cmd(ViewportCommand::Close);
                 }
                 Event::Status { visible, wheel } => {
+                    if self.minimize_on_start {
+                        self.minimize_on_start = false;
+                        if visible {
+                            self.hidden = true;
+                            context.send_viewport_cmd(ViewportCommand::Visible(false));
+                        } else {
+                            context.send_viewport_cmd(ViewportCommand::Minimized(true));
+                        }
+                    }
                     self.tray_visible = visible;
                     self.tray_wheel = wheel;
                     if !visible && self.hidden && !self.quitting {
@@ -398,7 +436,7 @@ impl eframe::App for Dashboard {
         }
         if !self.hidden && !self.quitting {
             if Instant::now() >= self.next_refresh {
-                if self.page == Page::Devices {
+                if self.page != Page::Displays {
                     let _ = self.monitor_tx.send(Command::Devices);
                     self.next_refresh = Instant::now() + DEVICE_INTERVAL;
                 } else {
@@ -411,7 +449,8 @@ impl eframe::App for Dashboard {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if self.page == Page::Displays
+        if (self.page == Page::Displays
+            || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.back_to_devices();
@@ -419,6 +458,21 @@ impl eframe::App for Dashboard {
         let scroll_id = match self.page {
             Page::Devices => "device-dashboard",
             Page::Displays => "display-settings",
+            Page::Gamepad => {
+                if !self.hidden
+                    && self.gamepad.show(
+                        ui,
+                        self.battery.map(|b| (b.percent, b.charging)),
+                        self.snapshot
+                            .devices
+                            .iter()
+                            .any(|p| matches!(p, Presence::XInput)),
+                    )
+                {
+                    self.back_to_devices();
+                }
+                return;
+            }
         };
         egui::CentralPanel::default()
             .frame(Frame::new().fill(BACKGROUND))
@@ -438,6 +492,7 @@ impl eframe::App for Dashboard {
                                     self.device_section(ui, 7..DEVICES.len(), "Компьютер", false);
                                 }
                                 Page::Displays => self.display_settings(ui),
+                                Page::Gamepad => unreachable!(),
                             });
                     });
             });
@@ -602,8 +657,8 @@ fn device_card(
     presence: Presence,
     width: f32,
     battery: Option<crate::battery::Battery>,
-) {
-    panel().show(ui, |ui| {
+) -> bool {
+    let card = panel().show(ui, |ui| {
         ui.set_width(width - 28.0);
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(29.0), Sense::hover());
@@ -622,7 +677,9 @@ fn device_card(
             },
         );
         ui.horizontal(|ui| status(ui, presence));
-        if matches!(device.kind, Kind::Gamepad) && matches!(presence, Presence::Connected) {
+        if matches!(device.kind, Kind::Gamepad)
+            && matches!(presence, Presence::Connected | Presence::XInput)
+        {
             let label = battery.map_or_else(
                 || "Заряд —".to_owned(),
                 |b| {
@@ -644,11 +701,34 @@ fn device_card(
             ui.add_space(14.0);
         }
     });
+    if !matches!(device.kind, Kind::Gamepad) {
+        return false;
+    }
+    let rect = card.response.rect;
+    let response = ui
+        .interact(rect, card.response.id.with("gamepad"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Настройки геймпада"));
+    let active = response.hovered() || response.has_focus();
+    if active {
+        ui.painter()
+            .rect_stroke(rect, 12, Stroke::new(1., SUN), StrokeKind::Inside);
+    }
+    ui.painter().text(
+        rect.right_center() - vec2(18., 0.),
+        Align2::CENTER_CENTER,
+        "›",
+        FontId::proportional(23.),
+        if active { SUN } else { MUTED },
+    );
+    response.clicked()
 }
 
 fn status(ui: &mut Ui, presence: Presence) {
     let (text, color) = match presence {
         Presence::Connected => ("Обнаружено", READY),
+        Presence::XInput => ("Подключён · XInput", READY),
         Presence::Receiver => ("Виден приёмник", SUN),
         Presence::Absent => ("Нет подключения", MUTED),
         Presence::Unknown => ("Определение", MUTED),
@@ -845,4 +925,36 @@ fn save_preference(enabled: bool) -> std::io::Result<()> {
         preference_path().ok_or_else(|| std::io::Error::other("LOCALAPPDATA not available"))?;
     std::fs::create_dir_all(path.parent().unwrap())?;
     std::fs::write(path, if enabled { "1\n" } else { "0\n" })
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_the_gamepad_card_opens_its_settings() {
+        for (index, expected) in [(2, true), (0, false)] {
+            let ctx = Context::default();
+            let mut clicked = false;
+            for pressed in [None, Some(true), Some(false)] {
+                let pos = pos2(86., 64.);
+                let mut input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(360., 220.))),
+                    ..Default::default()
+                };
+                input.events.push(egui::Event::PointerMoved(pos));
+                if let Some(pressed) = pressed {
+                    input.events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut output = ctx.run_ui(input, |ui| {
+                    clicked |= device_card(ui, &DEVICES[index], Presence::Absent, 260., None);
+                });
+                output.textures_delta.clear();
+            }
+            assert_eq!(clicked, expected);
+        }
+    }
 }

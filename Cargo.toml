@@ -1,9 +1,14 @@
+[workspace]
+members = ["gamepad"]
+resolver = "3"
+
 [package]
 name = "my-devices"
 version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+gamepad = {package = "my-devices-gamepad", path = "gamepad"}
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Devices_DeviceAndDriverInstallation",

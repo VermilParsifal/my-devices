@@ -13,6 +13,7 @@ const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
 const KEY: u32 = 0xff00ff;
 
 thread_local! {
+    static PHASE:Cell<gamepad::BridgePhase>=const{Cell::new(gamepad::BridgePhase::WaitingController)};
     static SAMPLE: Cell<Option<Battery>> = const { Cell::new(None) };
 }
 
@@ -128,6 +129,14 @@ impl Panel {
         }
     }
 
+    pub fn set_phase(&self, phase: gamepad::BridgePhase) {
+        if PHASE.replace(phase) != phase && !self.hwnd.is_null() {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
+
     pub fn update(&mut self, sample: Option<Battery>) {
         self.sample = sample;
         if self.hwnd.is_null() {
@@ -221,7 +230,16 @@ fn paint(hwnd: HWND) {
             None => 0xb3a394,
         };
         let label = sample.map_or_else(|| "—".into(), |b| format!("{}%", b.percent));
-        draw(4, 30, 18, w!("Segoe MDL2 Assets"), 0xe3caab, "\u{e7fc}");
+        use gamepad::BridgePhase::*;
+        let icon_color = match PHASE.get() {
+            MouseMode => 0xf5d564,
+            Paused => 0x79ceff,
+            VigemMissing => 0x777aff,
+            Connected => 0xb6ec85,
+            WaitingController if sample.is_some() => 0xe3caab,
+            WaitingController => 0xb3a394,
+        };
+        draw(4, 30, 18, w!("Segoe MDL2 Assets"), icon_color, "\u{e7fc}");
         draw(29, 73, 14, w!("Segoe UI Semibold"), color, &label);
         SetDCBrushColor(dc, 0x594837);
         FillRect(
