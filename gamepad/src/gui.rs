@@ -843,12 +843,6 @@ impl Gamepad {
                     ))
                     .changed();
             });
-            ui.horizontal(|ui| {
-                ui.label("Оверлей Discord");
-                self.dirty |= ui
-                    .text_edit_singleline(&mut self.draft_cfg.overlay_hotkey)
-                    .changed();
-            });
         });
     }
     fn draw_binding_row(&mut self, ui: &mut egui::Ui, btn: ExtraBtn) {
