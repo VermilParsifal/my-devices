@@ -22,6 +22,7 @@ const MUTED: Color32 = Color32::from_rgb(163, 179, 194);
 const SUN: Color32 = Color32::from_rgb(255, 201, 119);
 const READY: Color32 = Color32::from_rgb(141, 210, 173);
 const GUTTER: f32 = 12.0;
+const DEVICE_INTERVAL: Duration = Duration::from_secs(4);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -31,6 +32,7 @@ enum Page {
 }
 
 pub struct Dashboard {
+    battery: Option<crate::battery::Battery>,
     page: Page,
     monitor_tx: Sender<Command>,
     updates: Receiver<Snapshot>,
@@ -58,12 +60,13 @@ impl Dashboard {
             .is_none_or(|value| value.trim() != "0");
         let (tray, events) = Tray::start(context.clone(), monitor_tx.clone(), tray_requested);
         Self {
+            battery: None,
             page: Page::Devices,
             monitor_tx,
             updates,
             snapshot: Snapshot::default(),
             loaded: false,
-            next_refresh: Instant::now() + REFRESH_INTERVAL,
+            next_refresh: Instant::now() + DEVICE_INTERVAL,
             sliders: [None; 4],
             dragging: [false; 4],
             tray,
@@ -79,7 +82,12 @@ impl Dashboard {
 
     fn refresh(&mut self) {
         let _ = self.monitor_tx.send(Command::Refresh);
-        self.next_refresh = Instant::now() + REFRESH_INTERVAL;
+        self.next_refresh = Instant::now()
+            + if self.page == Page::Devices {
+                DEVICE_INTERVAL
+            } else {
+                REFRESH_INTERVAL
+            };
     }
 
     fn show(&mut self, context: &Context) {
@@ -143,6 +151,7 @@ impl Dashboard {
 
     fn back_to_devices(&mut self) {
         self.page = Page::Devices;
+        self.next_refresh = Instant::now();
         self.dragging.fill(false);
     }
 
@@ -276,7 +285,7 @@ impl Dashboard {
                             egui::Checkbox::new(&mut self.tray_requested, "Показывать"),
                         )
                         .on_hover_text(
-                            "Заряд 8BitDo в режиме D-Input. Прочерк означает, что данных нет.",
+                            "Заряд 8BitDo в режимах D-Input и XInput. Прочерк означает, что данных нет.",
                         )
                         .changed()
                     {
@@ -332,7 +341,7 @@ impl Dashboard {
                     .get(index)
                     .copied()
                     .unwrap_or_default();
-                device_card(ui, &DEVICES[index], presence, width);
+                device_card(ui, &DEVICES[index], presence, width, self.battery);
             },
         );
     }
@@ -353,6 +362,7 @@ impl eframe::App for Dashboard {
         let was_hidden = self.hidden;
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::Battery(sample) => self.battery = sample,
                 Event::Show => self.show(context),
                 Event::Exit => {
                     self.quitting = true;
@@ -388,7 +398,12 @@ impl eframe::App for Dashboard {
         }
         if !self.hidden && !self.quitting {
             if Instant::now() >= self.next_refresh {
-                self.refresh();
+                if self.page == Page::Devices {
+                    let _ = self.monitor_tx.send(Command::Devices);
+                    self.next_refresh = Instant::now() + DEVICE_INTERVAL;
+                } else {
+                    self.refresh();
+                }
             }
             context
                 .request_repaint_after(self.next_refresh.saturating_duration_since(Instant::now()));
@@ -581,7 +596,13 @@ fn title(ui: &mut Ui, name: &str) {
     ui.label(RichText::new(name).size(21.0).strong().color(TEXT));
 }
 
-fn device_card(ui: &mut Ui, device: &Device, presence: Presence, width: f32) {
+fn device_card(
+    ui: &mut Ui,
+    device: &Device,
+    presence: Presence,
+    width: f32,
+    battery: Option<crate::battery::Battery>,
+) {
     panel().show(ui, |ui| {
         ui.set_width(width - 28.0);
         ui.horizontal(|ui| {
@@ -601,7 +622,23 @@ fn device_card(ui: &mut Ui, device: &Device, presence: Presence, width: f32) {
             },
         );
         ui.horizontal(|ui| status(ui, presence));
-        if !device.detail.is_empty() {
+        if matches!(device.kind, Kind::Gamepad) && matches!(presence, Presence::Connected) {
+            let label = battery.map_or_else(
+                || "Заряд —".to_owned(),
+                |b| {
+                    format!(
+                        "Заряд {}%{}",
+                        b.percent,
+                        if b.charging {
+                            " · Заряжается"
+                        } else {
+                            ""
+                        }
+                    )
+                },
+            );
+            ui.label(RichText::new(label).size(11.0).color(MUTED));
+        } else if !device.detail.is_empty() {
             ui.label(RichText::new(device.detail).size(11.0).color(MUTED));
         } else {
             ui.add_space(14.0);

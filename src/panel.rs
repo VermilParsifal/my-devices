@@ -1,4 +1,4 @@
-use crate::battery::{Battery, Watch};
+use crate::battery::Battery;
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -19,7 +19,7 @@ thread_local! {
 #[derive(Default)]
 pub struct Panel {
     hwnd: HWND,
-    watch: Option<Watch>,
+    sample: Option<Battery>,
     placement: Option<(i32, i32, i32, i32)>,
 }
 
@@ -45,7 +45,10 @@ impl Panel {
             }
         }
         SAMPLE.set(None);
-        *self = Self::default();
+        *self = Self {
+            sample: self.sample,
+            ..Self::default()
+        };
     }
 
     pub fn refresh(&mut self, owner: HWND) {
@@ -105,7 +108,7 @@ impl Panel {
                 }
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, owner as isize);
                 SetLayeredWindowAttributes(self.hwnd, KEY, 255, LWA_COLORKEY);
-                self.watch = Watch::start();
+                self.update(self.sample);
             }
             let placement = (x, y, width, height);
             if self.placement != Some(placement)
@@ -122,20 +125,23 @@ impl Panel {
                 self.placement = Some(placement);
                 InvalidateRect(self.hwnd, null(), 0);
             }
-            if let Some(sample) = self
-                .watch
-                .as_ref()
-                .and_then(|w| w.updates.try_iter().last())
-            {
-                SAMPLE.set(sample);
-                let title = sample.map_or_else(
-                    || "8BitDo · Яркость".into(),
-                    |b| format!("8BitDo · {}% · Яркость", b.percent),
-                );
-                let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
-                SetWindowTextW(self.hwnd, wide.as_ptr());
-                InvalidateRect(self.hwnd, null(), 0);
-            }
+        }
+    }
+
+    pub fn update(&mut self, sample: Option<Battery>) {
+        self.sample = sample;
+        if self.hwnd.is_null() {
+            return;
+        }
+        unsafe {
+            SAMPLE.set(sample);
+            let title = sample.map_or_else(
+                || "8BitDo · Яркость".into(),
+                |b| format!("8BitDo · {}% · Яркость", b.percent),
+            );
+            let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
+            SetWindowTextW(self.hwnd, wide.as_ptr());
+            InvalidateRect(self.hwnd, null(), 0);
         }
     }
 }

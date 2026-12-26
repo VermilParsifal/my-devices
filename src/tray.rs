@@ -17,6 +17,7 @@ pub(crate) const CALLBACK: u32 = WM_APP + 1;
 const SET_ENABLED: u32 = WM_APP + 2;
 const SHOW_WINDOW: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
+const DEVICE_TIMER: usize = 2;
 const RECT_TIMER: usize = 1;
 const MENU_SHOW: u32 = 1;
 const MENU_EXIT: u32 = 2;
@@ -24,6 +25,7 @@ const KEY_SELECT: u32 = NIN_SELECT | 1;
 const CLASS_NAME: *const u16 = w!("MyDevicesTrayWindow");
 
 pub enum Event {
+    Battery(Option<crate::battery::Battery>),
     Show,
     Exit,
     Status { visible: bool, wheel: bool },
@@ -100,6 +102,7 @@ struct State {
     added: bool,
     hook: HHOOK,
     rect: Option<RECT>,
+    watch: Option<crate::battery::Watch>,
     panel: crate::panel::Panel,
     remainder: i32,
 }
@@ -136,6 +139,7 @@ fn create_window(
                 added: false,
                 hook: null_mut(),
                 rect: None,
+                watch: crate::battery::Watch::start(),
                 panel: Default::default(),
                 remainder: 0,
             })
@@ -160,6 +164,7 @@ fn create_window(
             if taskbar_created != 0 {
                 ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut());
             }
+            SetTimer(window, RECT_TIMER, 350, None);
             with_state(|state| state.install(window));
         }
         window
@@ -207,7 +212,6 @@ impl State {
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
                 self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), instance, 0);
                 self.refresh_rect(window);
-                SetTimer(window, RECT_TIMER, 350, None);
             }
         }
         self.report();
@@ -215,7 +219,6 @@ impl State {
 
     fn remove(&mut self, window: HWND) {
         unsafe {
-            KillTimer(window, RECT_TIMER);
             self.panel.remove();
             if !self.hook.is_null() {
                 UnhookWindowsHookEx(self.hook);
@@ -299,7 +302,34 @@ unsafe extern "system" fn window_proc(
             with_state(|state| state.notify(Event::Show));
         }
         WM_TIMER if wparam == RECT_TIMER => {
-            with_state(|state| state.refresh_rect(window));
+            with_state(|state| {
+                if let Some(sample) = state
+                    .watch
+                    .as_ref()
+                    .and_then(|watch| watch.updates.try_iter().last())
+                {
+                    state.panel.update(sample);
+                    state.notify(Event::Battery(sample));
+                }
+                if state.added {
+                    state.refresh_rect(window);
+                }
+            });
+        }
+        // DBT_DEVNODES_CHANGED arrives in bursts while a receiver changes modes.
+        WM_DEVICECHANGE if wparam == 7 => unsafe {
+            SetTimer(window, DEVICE_TIMER, 350, None);
+        },
+        WM_TIMER if wparam == DEVICE_TIMER => {
+            unsafe {
+                KillTimer(window, DEVICE_TIMER);
+            }
+            with_state(|state| {
+                if let Some(watch) = &state.watch {
+                    watch.refresh();
+                }
+                let _ = state.monitor_tx.send(Command::Devices);
+            });
         }
         WM_DISPLAYCHANGE => {
             with_state(|state| {
@@ -388,6 +418,7 @@ mod tests {
         let (event_tx, _) = mpsc::channel();
         let (monitor_tx, commands) = mpsc::channel();
         let mut state = State {
+            watch: None,
             context: Context::default(),
             event_tx,
             monitor_tx,

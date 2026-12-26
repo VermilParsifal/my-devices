@@ -50,6 +50,7 @@ pub struct Placement {
 }
 
 pub enum Command {
+    Devices,
     Refresh,
     Set { slot: usize, percent: u32 },
     Step(i32),
@@ -92,6 +93,8 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
             (displays, layout) = discover();
             presence = devices::scan();
             last_scan = Instant::now();
+        } else if batch.iter().any(|c| matches!(c, Command::Devices)) {
+            presence = devices::scan();
         }
         let mut desired = displays.each_ref().map(Screen::percent);
         for command in batch {
@@ -106,7 +109,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
                         *percent = (*percent as i32).saturating_add(delta).clamp(0, 100) as u32;
                     }
                 }
-                Command::Refresh => {}
+                Command::Refresh | Command::Devices => {}
             }
         }
         for (display, value) in displays.iter_mut().zip(desired) {
