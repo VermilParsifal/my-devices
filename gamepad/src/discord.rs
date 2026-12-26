@@ -1,4 +1,5 @@
 use crate::{actions, bindings::Discord, SharedState};
+mod stream;
 use std::sync::{atomic::Ordering, mpsc, Arc};
 use windows::Win32::{
     Foundation::HWND,
@@ -19,7 +20,7 @@ pub fn worker(shared: Arc<SharedState>) -> mpsc::SyncSender<(Discord, String)> {
                 let result = if command == Discord::Overlay {
                     actions::send_hotkey(&keys).map(|_| "Отправлено сочетание оверлея")
                 } else {
-                    with_automation(|uia| execute(uia, command))
+                    with_automation(|uia| execute(uia, command, &shared))
                 };
                 let message = result.map(str::to_owned).unwrap_or_else(|e| e);
                 shared.update_status(|s| s.last_note = Some(format!("Discord · {message}")));
@@ -90,7 +91,9 @@ fn control(
         }
     }
     Err(match cmd {
-        Discord::Share | Discord::StopShare => "Открой Discord Phoenix и подключись к звонку",
+        Discord::SmartShare | Discord::Share | Discord::StopShare => {
+            "Открой Discord Phoenix и подключись к звонку"
+        }
         _ => "Открой главное окно Discord Phoenix",
     }
     .into())
@@ -105,8 +108,15 @@ fn check(cmd: Discord, on: bool) -> Result<(), String> {
     }
 }
 
-fn execute(uia: &IUIAutomation, cmd: Discord) -> Result<&'static str, String> {
+fn execute(
+    uia: &IUIAutomation,
+    cmd: Discord,
+    shared: &Arc<SharedState>,
+) -> Result<&'static str, String> {
     let (window, pattern, on) = control(uia, cmd)?;
+    if cmd == Discord::SmartShare {
+        return stream::toggle(uia, window, pattern, on, shared);
+    }
     check(cmd, on)?;
     unsafe {
         if cmd == Discord::Share {

@@ -41,6 +41,7 @@ choices!(GameBar,&'static str,
 );
 choices!(Discord,&'static str,
     Mute=>"Вкл. / выкл. микрофон","user-panel-mute";
+    SmartShare=>"Стрим · игра или выбор источника","rtc-stream";
     Share=>"Демонстрация · выбрать источник","rtc-stream";
     StopShare=>"Остановить демонстрацию","rtc-stream";
     Overlay=>"Открыть / закрыть оверлей","";

@@ -124,6 +124,18 @@ fn plan(cmd: Direct, status: &Value) -> Result<(&'static str, Value), String> {
     Ok(("nvapp_overlay_capture", args))
 }
 
+pub(crate) fn foreground_game(pid: u32) -> Option<String> {
+    let mut relay = Relay::connect().ok()?;
+    let reply = relay
+        .call("nvapp_overlay_get_current_game_info", json!({}))
+        .ok()?;
+    let game = &reply["structuredContent"];
+    if pid == 0 || game["running"] != true || game["processId"] != pid {
+        return None;
+    }
+    game["gameName"].as_str().map(str::to_owned)
+}
+
 pub fn execute(cmd: Direct) -> Result<String, String> {
     let mut relay = Relay::connect()?;
     let status = if status_field(cmd).is_some() {

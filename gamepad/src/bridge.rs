@@ -44,6 +44,7 @@ impl Default for StatusSnapshot {
 }
 
 pub struct SharedState {
+    pub(crate) picker: std::sync::atomic::AtomicUsize,
     pub config: Mutex<Config>,
     pub status: Mutex<StatusSnapshot>,
     pub live_raw: Mutex<Option<RawState>>,
@@ -58,6 +59,7 @@ impl SharedState {
     pub fn new(config: Config) -> Arc<Self> {
         let autostart = config::is_autostart_enabled();
         Arc::new(Self {
+            picker: Default::default(),
             config: Mutex::new(config),
             status: Mutex::new(StatusSnapshot::default()),
             live_raw: Mutex::new(None),
@@ -421,6 +423,8 @@ fn run_session(
     let mut haptic_until: Option<Instant> = None;
 
     let mut mouse_mode = false;
+    let mut choosing = false;
+    let mut wait_release = false;
     let mut active_overlay_hotkey: Option<String> = None;
     let mut prev_mouse_a = false;
     let mut prev_mouse_b = false;
@@ -559,6 +563,46 @@ fn run_session(
             }
         }
 
+        let picker = shared.picker.load(Ordering::Acquire);
+        if choosing
+            && (picker == 0
+                || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                    as usize
+                    != picker)
+        {
+            shared.picker.store(0, Ordering::Release);
+            if prev_mouse_a {
+                actions::mouse_left(false);
+                prev_mouse_a = false;
+            }
+            choosing = false;
+            mouse_mode = false;
+            wait_release = true;
+            shared.update_status(|s| s.phase = BridgePhase::Connected);
+        } else if !mouse_mode
+            && picker != 0
+            && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
+                as usize
+                == picker
+        {
+            choosing = true;
+            mouse_mode = true;
+            neutral_sent_for_mouse = false;
+            prev_mouse_b = true;
+            wait_release = true;
+            shared.update_status(|s| s.phase = BridgePhase::MouseMode);
+        }
+        if wait_release {
+            if state.a || state.b {
+                if !neutral_sent_for_mouse {
+                    let _ = pad.update(&X360Report::default());
+                    neutral_sent_for_mouse = true;
+                }
+                continue;
+            }
+            wait_release = false;
+        }
+
         // Detect rising edges of L4 / R4 / PL / PR
         let edges = [
             (state.l4 && !prev_l4, &cfg.bindings.l4),
@@ -572,7 +616,7 @@ fn run_session(
         prev_pr = state.pr;
 
         for (pressed, action) in edges {
-            if !pressed {
+            if !pressed || choosing {
                 continue;
             }
             if cfg.haptic_feedback && !matches!(action, Action::None) {
@@ -641,6 +685,17 @@ fn run_session(
             actions::mouse_wheel(wheel);
 
             // A -> left click
+            if choosing && state.a && !prev_mouse_a {
+                use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                unsafe {
+                    let mut pt = std::mem::zeroed();
+                    if GetCursorPos(&mut pt) == 0
+                        || GetAncestor(WindowFromPoint(pt), GA_ROOT) as usize != picker
+                    {
+                        continue;
+                    }
+                }
+            }
             if state.a != prev_mouse_a {
                 prev_mouse_a = state.a;
                 actions::mouse_left(state.a);
@@ -648,6 +703,11 @@ fn run_session(
 
             // B -> close overlay & return to game
             if state.b && !prev_mouse_b {
+                if choosing {
+                    shared.picker.store(0, Ordering::Release);
+                    let _ = actions::send_hotkey("Esc");
+                    continue;
+                }
                 let hk = active_overlay_hotkey
                     .take()
                     .unwrap_or_else(|| cfg.overlay_hotkey.clone());
@@ -693,6 +753,7 @@ fn run_session(
         }
     }
 
+    shared.picker.store(0, Ordering::Release);
     if let Some(fb) = fallback {
         fb.stop();
     }

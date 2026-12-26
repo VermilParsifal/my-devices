@@ -922,6 +922,7 @@ impl Gamepad {
                             changed |= choose(ui, command);
                             ui.weak(match command {
                                 Discord::Overlay => format!("Сочетание Discord · {overlay}"),
+                                Discord::SmartShare => "Игра или выбор источника. Правый стик — курсор, A — выбор, B — отмена. Повторное нажатие остановит показ.".to_owned(),
                                 Discord::Share => {
                                     "В звонке откроется выбор источника. Подтверди показ в Discord."
                                         .to_owned()
