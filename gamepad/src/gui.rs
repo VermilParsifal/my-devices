@@ -801,17 +801,6 @@ impl Gamepad {
                 self.dirty = true;
             }
 
-            let mut auto = self.autostart;
-            if ui
-                    .checkbox(&mut auto, "Автозапуск с Windows (от админа, без UAC)")
-                    .on_hover_text(
-                        "Создаёт задачу в Планировщике заданий Windows с наивысшими правами (RunLevel Highest) при входе в систему — без окна UAC и с рабочими хоткеями в играх от администратора.",
-                    )
-                    .changed()
-                {
-                    self.shortcut(Shortcut::Autostart);
-                }
-
             ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label("Папка скриншотов:");
