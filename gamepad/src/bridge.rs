@@ -43,31 +43,7 @@ impl Default for StatusSnapshot {
     }
 }
 
-#[derive(Default, Clone, Copy)]
-pub(crate) struct Capture {
-    pub until: Option<Instant>,
-    baseline: [u8; 6],
-    pub changes: [u8; 6],
-}
-
-impl Capture {
-    pub fn begin(buttons: [u8; 6]) -> Self {
-        Self {
-            until: Some(Instant::now() + Duration::from_secs(4)),
-            baseline: buttons,
-            changes: [0; 6],
-        }
-    }
-    fn observe(&mut self, now: Instant, buttons: [u8; 6]) {
-        if self.until.is_some_and(|end| now < end) {
-            for (i, b) in buttons.into_iter().enumerate() {
-                self.changes[i] |= b ^ self.baseline[i];
-            }
-        }
-    }
-}
 pub struct SharedState {
-    pub(crate) capture: Mutex<Capture>,
     pub config: Mutex<Config>,
     pub status: Mutex<StatusSnapshot>,
     pub live_raw: Mutex<Option<RawState>>,
@@ -90,7 +66,6 @@ impl SharedState {
             autostart: AtomicBool::new(autostart),
             quit: AtomicBool::new(false),
             test_rumble: Mutex::new(None),
-            capture: Mutex::default(),
         })
     }
 
@@ -133,11 +108,35 @@ pub fn spawn_bridge(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
         .spawn(move || {
             let (action_tx, action_rx) = mpsc::channel::<ActionJob>();
             let shared_worker = Arc::clone(&shared);
+            // Slow overlay responses must not hold up input or the other actions.
+            let (nv_tx, nv_rx) = mpsc::sync_channel(1);
+            let overlay = shared.clone();
+            thread::Builder::new()
+                .name("nvidia-actions".into())
+                .spawn(move || {
+                    while let Ok(command) = nv_rx.recv() {
+                        if overlay.quit.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let note = crate::nvidia::execute(command)
+                            .unwrap_or_else(|e| format!("NVIDIA · {e}"));
+                        overlay.update_status(|s| s.last_note = Some(note));
+                    }
+                })
+                .expect("NVIDIA worker");
             thread::Builder::new()
                 .name("u2bridge-actions".to_string())
                 .spawn(move || {
                     while let Ok(job) = action_rx.recv() {
-                        if let Some(note) = actions::execute_non_toggle(&job.action, &job.cfg) {
+                        if let Action::NvidiaDirect { command } = job.action {
+                            if nv_tx.try_send(command).is_err() {
+                                shared_worker.update_status(|s| {
+                                    s.last_note = Some("NVIDIA занята, действие пропущено".into())
+                                });
+                            }
+                        } else if let Some(note) =
+                            actions::execute_non_toggle(&job.action, &job.cfg)
+                        {
                             shared_worker.update_status(|s| s.last_note = Some(note));
                         }
                     }
@@ -301,7 +300,6 @@ pub fn spawn_bridge(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
                 *shared.live_raw.lock().unwrap() = None;
                 *shared.live_hz.lock().unwrap() = 0.0;
                 *shared.test_rumble.lock().unwrap() = None;
-                *shared.capture.lock().unwrap() = Capture::default();
                 dev.send_rumble(0, 0);
                 let _ = pad.update(&X360Report::default());
                 shared.update_status(|s| {
@@ -534,11 +532,6 @@ fn run_session(
 
         // Keep live telemetry fresh for the settings GUI (cheap mutex write)
         hz_count += 1;
-        shared
-            .capture
-            .lock()
-            .unwrap()
-            .observe(now, state.button_bytes);
         *shared.live_raw.lock().unwrap() = Some(state);
         let hz_dt = hz_t0.elapsed().as_secs_f32();
         if hz_dt >= 0.4 {
@@ -607,7 +600,7 @@ fn run_session(
                         shared.update_status(|s| s.phase = BridgePhase::MouseMode);
                     }
                 }
-                Action::None => {}
+                Action::None | Action::Xbox { .. } => {}
                 other => {
                     let _ = action_tx.send(ActionJob {
                         action: other.clone(),
@@ -744,6 +737,19 @@ fn stick_to_i16(raw: u8, invert: bool, deadzone_pct: u8) -> i16 {
 
 fn to_x360_report(s: &RawState, cfg: &Config) -> X360Report {
     let mut r = X360Report::default();
+    // Xbox bindings follow the physical button, including holds. They never
+    // enter the one-shot command queue.
+    let bindings = &cfg.bindings;
+    for (held, action) in [
+        (s.l4, &bindings.l4),
+        (s.r4, &bindings.r4),
+        (s.pl, &bindings.pl),
+        (s.pr, &bindings.pr),
+    ] {
+        if let (true, Action::Xbox { button }) = (held, action) {
+            r.buttons.insert(button.code());
+        }
+    }
 
     if s.a {
         r.buttons.insert(X360Button::A);
@@ -818,12 +824,21 @@ fn to_x360_report(s: &RawState, cfg: &Config) -> X360Report {
 mod tests {
     use super::*;
     #[test]
-    fn captures_short_button_edges_only_inside_window() {
-        let mut c = Capture::begin([0; 6]);
-        c.observe(Instant::now(), [0, 1, 0, 0, 0, 0]);
-        c.observe(Instant::now(), [0; 6]);
-        c.observe(c.until.unwrap(), [255; 6]);
-        assert_eq!(c.changes, [0, 1, 0, 0, 0, 0]);
+    fn xbox_assignment_holds_and_releases_without_masking_native_input() {
+        let mut cfg = Config::default();
+        cfg.bindings.l4 = Action::Xbox {
+            button: crate::bindings::XboxKey::A,
+        };
+        let mut s = RawState {
+            l4: true,
+            hat: 8,
+            ..Default::default()
+        };
+        assert!(to_x360_report(&s, &cfg).buttons.contains(X360Button::A));
+        s.l4 = false;
+        assert!(to_x360_report(&s, &cfg).buttons.is_empty());
+        s.a = true;
+        assert!(to_x360_report(&s, &cfg).buttons.contains(X360Button::A));
     }
     #[test]
     fn extra_buttons_are_local_and_triggers_remain_analog() {

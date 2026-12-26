@@ -61,7 +61,6 @@ impl InputSource {
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 pub struct RawState {
-    pub button_bytes: [u8; 6],
     pub hat: u8,
     pub lx: u8,
     pub ly: u8,
@@ -121,11 +120,7 @@ pub fn decode_report(data: &[u8]) -> Option<RawState> {
         None
     };
 
-    let mut button_bytes = [0; 6];
-    let buttons = &data[8..data.len().min(14)];
-    button_bytes[..buttons.len()].copy_from_slice(buttons);
     Some(RawState {
-        button_bytes,
         hat: data[1],
         lx: data[2],
         ly: data[3],

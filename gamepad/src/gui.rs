@@ -1,3 +1,4 @@
+use crate::bindings::{Choice, Discord, GameBar, Media, Nvidia, XboxKey};
 use crate::bridge::{BridgePhase, StatusSnapshot};
 use crate::config::{self, Action, Config};
 use crate::drivers::{self, DriverStatus};
@@ -83,7 +84,7 @@ pub struct Gamepad {
     driver_status: DriverStatus,
     driver_rx: Option<mpsc::Receiver<DriverStatus>>,
     driver_recheck_at: Option<Instant>,
-    nvidia_presets: Vec<(String, String)>,
+    nvidia: Vec<(Nvidia, Option<String>)>,
 }
 
 impl Drop for Gamepad {
@@ -126,7 +127,7 @@ impl Gamepad {
             driver_status: DriverStatus::default(),
             driver_rx: None,
             driver_recheck_at: None,
-            nvidia_presets: config::read_nvidia_presets(),
+            nvidia: nvidia_bindings(),
         }
     }
     pub fn tick(&mut self) {
@@ -137,6 +138,7 @@ impl Gamepad {
     }
 
     pub fn enter(&mut self) {
+        self.nvidia = nvidia_bindings();
         self.recording = None;
         if self.driver_rx.is_none() {
             self.start_driver_probe();
@@ -175,6 +177,11 @@ impl Gamepad {
     }
 
     fn save_config(&mut self) {
+        if let Err(err) = validate_bindings(&self.draft_cfg) {
+            self.set_toast(err);
+            return;
+        }
+        self.recording = None;
         match config::save(&self.draft_cfg) {
             Ok(()) => {
                 self.shared.set_config(self.draft_cfg.clone());
@@ -229,11 +236,17 @@ impl Gamepad {
                 let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
             }
             Shortcut::Reload => {
+                self.recording = None;
+                self.nvidia = nvidia_bindings();
                 match std::fs::read_to_string(config::config_path())
                     .map_err(|e| e.to_string())
                     .and_then(|s| serde_json::from_str::<Config>(&s).map_err(|e| e.to_string()))
                 {
                     Ok(mut cfg) => {
+                        if let Err(err) = validate_bindings(&cfg) {
+                            self.set_toast(err);
+                            return;
+                        }
                         cfg.deadzone_percent = cfg.deadzone_percent.min(50);
                         self.draft_cfg = cfg.clone();
                         self.saved_cfg = cfg.clone();
@@ -506,9 +519,6 @@ impl Gamepad {
                     ui.label(RichText::new(" ·  D-Input").color(ACCENT_GREEN));
                 });
             }
-            ui.collapsing("Диагностика кнопок", |ui| {
-                self.diagnostics(ui, &s)
-            });
             ui.collapsing("Оси стиков и датчики", |ui| {
                 let dz = self.draft_cfg.deadzone_percent as f32 / 100.;
                 ui.horizontal(|ui| {
@@ -576,37 +586,6 @@ impl Gamepad {
                 },
             );
         });
-    }
-
-    fn diagnostics(&self, ui: &mut egui::Ui, s: &RawState) {
-        if self.raw.is_none() || self.using_xbox {
-            ui.weak("Для проверки служебных кнопок нужен D-Input.");
-            return;
-        }
-        ui.label("Отпусти кнопки, начни проверку и нажми одну кнопку. Сначала проверь A, затем отдельно Profile, квадрат или звезду.");
-        let mut capture = *self.shared.capture.lock().unwrap();
-        if ui.button("Начать проверку · 4 с").clicked() {
-            capture = crate::bridge::Capture::begin(s.button_bytes);
-            *self.shared.capture.lock().unwrap() = capture;
-        }
-        if let Some(end) = capture.until {
-            let remaining = end.saturating_duration_since(Instant::now());
-            if !remaining.is_zero() {
-                ui.label(format!("Нажми кнопку  ·  {:.1} с", remaining.as_secs_f32()));
-            } else if capture.changes == [0; 6] {
-                ui.weak("В байтах 8–13 изменений нет.");
-            }
-            let bits: Vec<_> = capture
-                .changes
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| **b != 0)
-                .map(|(i, b)| format!("{} → 0x{b:02X}", i + 8))
-                .collect();
-            if !bits.is_empty() {
-                ui.monospace(format!("Байт → маска    {}", bits.join("    ")));
-            }
-        }
     }
 
     fn draw_drivers_panel(&mut self, ui: &mut egui::Ui) {
@@ -884,196 +863,208 @@ impl Gamepad {
         });
     }
     fn draw_binding_row(&mut self, ui: &mut egui::Ui, btn: ExtraBtn) {
-        let is_rec = self.recording == Some(btn);
-        let default_overlay_hk = self.draft_cfg.overlay_hotkey.clone();
+        let recording = self.recording == Some(btn);
         let mut changed = false;
-        let mut request_rec = false;
-        let mut cancel_rec = false;
-
-        egui::Frame::new()
-            .fill(CARD_BG)
-            .corner_radius(CornerRadius::same(6))
-            .stroke(Stroke::new(1.0, if is_rec { EXTRA_ACTIVE } else { BORDER }))
-            .inner_margin(egui::Margin::symmetric(10, 8))
-            .show(ui, |ui| {
-                let slot = action_mut(&mut self.draft_cfg, btn);
-                let mut kind = action_kind(slot);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(btn.label()).strong().color(TEXT_MAIN));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        egui::ComboBox::from_id_salt(("kind", btn.label()))
-                            .width(190.0)
-                            .selected_text(kind_label(kind))
-                            .show_ui(ui, |ui| {
-                                for k in 0..5u8 {
-                                    if ui.selectable_value(&mut kind, k, kind_label(k)).changed() {
-                                        *slot = default_action_for_kind(k);
-                                        changed = true;
-                                    }
-                                }
-                            });
-                    });
-                });
-
-                match slot {
-                    Action::None => {}
-                    Action::Screenshot => {
-                        ui.label(
-                            RichText::new("Снимок активного экрана в PNG и буфер обмена")
-                                .size(11.5)
-                                .color(TEXT_DIM),
-                        );
-                    }
-                    Action::Hotkey { keys } => {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add(egui::TextEdit::singleline(keys).desired_width(160.0))
-                                .changed()
-                            {
-                                changed = true;
-                            }
-                            if is_rec {
-                                if ui.button("Отмена (Esc)").clicked() {
-                                    cancel_rec = true;
-                                }
-                            } else if ui.button("Записать").clicked() {
-                                request_rec = true;
-                            }
-                            let selected_f = if matches!(
-                                keys.as_str(),
-                                "F13"
-                                    | "F14"
-                                    | "F15"
-                                    | "F16"
-                                    | "F17"
-                                    | "F18"
-                                    | "F19"
-                                    | "F20"
-                                    | "F21"
-                                    | "F22"
-                                    | "F23"
-                                    | "F24"
-                            ) {
-                                keys.as_str()
-                            } else {
-                                "F13–F24"
-                            };
-                            egui::ComboBox::from_id_salt(("fkey", btn.label()))
-                                .width(78.0)
-                                .selected_text(selected_f)
+        let mut toggle_record = false;
+        let mut reset_record = false;
+        let overlay = self.draft_cfg.overlay_hotkey.clone();
+        let slot = action_mut(&mut self.draft_cfg, btn);
+        let nvidia = &self.nvidia;
+        ui.push_id(btn.label(), |ui| {
+            egui::Frame::new()
+                .fill(CARD_BG)
+                .corner_radius(8)
+                .stroke(Stroke::new(
+                    1.,
+                    if recording { EXTRA_ACTIVE } else { BORDER },
+                ))
+                .inner_margin(egui::Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(btn.label()).strong().color(TEXT_MAIN));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut kind = action_kind(slot);
+                            egui::ComboBox::from_id_salt("kind")
+                                .width(192.)
+                                .selected_text(KINDS[kind])
                                 .show_ui(ui, |ui| {
-                                    for n in 13..=24 {
-                                        let fk = format!("F{n}");
-                                        if ui.selectable_label(keys == &fk, &fk).clicked() {
-                                            *keys = fk;
+                                    for (index, label) in KINDS.iter().enumerate() {
+                                        if ui.selectable_value(&mut kind, index, *label).changed() {
+                                            *slot = default_action_for_kind(kind);
+                                            reset_record = true;
                                             changed = true;
                                         }
                                     }
                                 });
                         });
-                        if is_rec {
-                            ui.label(
-                                RichText::new("Нажми сочетание... (Esc — отмена)")
-                                    .size(11.0)
-                                    .color(EXTRA_ACTIVE),
-                            );
+                    });
+                    match slot {
+                        Action::None => {}
+                        Action::Screenshot => {
+                            ui.weak("Снимок активного экрана в PNG и буфер обмена");
                         }
-                        ui.add_space(4.0);
-                        egui::ComboBox::from_id_salt(("preset", btn.label()))
-                            .width(ui.available_width().min(310.0))
-                            .selected_text("Пресеты (NVIDIA / Game Bar)...")
-                            .show_ui(ui, |ui| {
-                                ui.label(
-                                    RichText::new("NVIDIA Overlay (из реестра)")
-                                        .size(11.0)
-                                        .color(TEXT_DIM),
-                                );
-                                for (label, combo) in &self.nvidia_presets {
-                                    if ui.selectable_label(keys == combo, label).clicked() {
-                                        *keys = combo.clone();
-                                        changed = true;
-                                    }
+                        Action::NvidiaDirect { command } => {
+                            changed |= choose(ui, command);
+                            ui.weak("NVIDIA App · напрямую без клавиатуры");
+                        }
+                        Action::Nvidia { command } => {
+                            changed |= choose(ui, command);
+                            if let Some((_, Some(keys))) =
+                                nvidia.iter().find(|(cmd, _)| cmd == command)
+                            {
+                                ui.weak(format!("Через NVIDIA Overlay  ·  {keys}"));
+                            } else {
+                                ui.colored_label(ACCENT_AMBER, "Сочетание не найдено в NVIDIA App");
+                            }
+                        }
+                        Action::Discord { command } => {
+                            changed |= choose(ui, command);
+                            ui.weak(format!("При активном окне Discord  ·  {}", command.code()));
+                        }
+                        Action::GameBar { command } => {
+                            changed |= choose(ui, command);
+                            ui.weak(format!("Через Game Bar  ·  {}", command.code()));
+                        }
+                        Action::Media { command } => changed |= choose(ui, command),
+                        Action::Xbox { button } => {
+                            changed |= choose(ui, button);
+                            ui.weak("Удерживается до отпускания кнопки");
+                        }
+                        Action::Hotkey { keys } => {
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add_enabled(
+                                        !recording,
+                                        egui::TextEdit::singleline(keys)
+                                            .hint_text("Например, Ctrl+F9")
+                                            .desired_width(165.),
+                                    )
+                                    .changed();
+                                if ui
+                                    .button(if recording {
+                                        "Отмена (Esc)"
+                                    } else {
+                                        "Записать"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_record = true;
                                 }
-                                ui.separator();
-                                ui.label(RichText::new("Xbox Game Bar").size(11.0).color(TEXT_DIM));
-                                for (label, combo) in [
-                                    ("Game Bar: Запись (Win+Alt+R)", "Win+Alt+R"),
-                                    (
-                                        "Game Bar: Скриншот (Win+Alt+PrintScreen)",
-                                        "Win+Alt+PrintScreen",
-                                    ),
-                                    ("Game Bar: Клип 30с (Win+Alt+G)", "Win+Alt+G"),
-                                ] {
-                                    if ui.selectable_label(keys == combo, label).clicked() {
-                                        *keys = combo.to_string();
-                                        changed = true;
+                                ui.menu_button("F13–F24", |ui| {
+                                    for n in 13..=24 {
+                                        let fk = format!("F{n}");
+                                        if ui.selectable_label(*keys == fk, &fk).clicked() {
+                                            *keys = fk;
+                                            changed = true;
+                                            reset_record = true;
+                                            ui.close();
+                                        }
                                     }
+                                });
+                            });
+                            if recording {
+                                ui.colored_label(EXTRA_ACTIVE, "Нажми сочетание клавиш");
+                            } else if let Err(err) = actions::parse_hotkey(keys) {
+                                ui.colored_label(ACCENT_AMBER, err);
+                            } else if let Some((cmd, _)) = nvidia.iter().find(|(_, k)| {
+                                k.as_ref()
+                                    .is_some_and(|k| k.eq_ignore_ascii_case(keys.trim()))
+                            }) {
+                                let direct = match cmd {
+                                    Nvidia::Record => Some(crate::bindings::Direct::Record),
+                                    Nvidia::SaveReplay => Some(crate::bindings::Direct::SaveReplay),
+                                    Nvidia::Replay => Some(crate::bindings::Direct::Replay),
+                                    Nvidia::Stats => Some(crate::bindings::Direct::Stats),
+                                    Nvidia::Screenshot => Some(crate::bindings::Direct::Screenshot),
+                                    _ => None,
+                                };
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.weak(format!("NVIDIA · {}", cmd.label()));
+                                    if let Some(command) = direct {
+                                        if ui
+                                            .small_button("Напрямую")
+                                            .on_hover_text(
+                                                "Заменить комбинацию прямой командой NVIDIA App",
+                                            )
+                                            .clicked()
+                                        {
+                                            *slot = Action::NvidiaDirect { command };
+                                            changed = true;
+                                            reset_record = true;
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                        Action::DiscordOverlayMouse { hotkey } => {
+                            ui.horizontal(|ui| {
+                                let mut keys = hotkey.clone().unwrap_or_else(|| overlay.clone());
+                                ui.label("Оверлей");
+                                if ui
+                                    .add_enabled(
+                                        !recording,
+                                        egui::TextEdit::singleline(&mut keys).desired_width(135.),
+                                    )
+                                    .changed()
+                                {
+                                    *hotkey = Some(keys);
+                                    changed = true;
+                                }
+                                if ui
+                                    .button(if recording {
+                                        "Отмена"
+                                    } else {
+                                        "Записать"
+                                    })
+                                    .clicked()
+                                {
+                                    toggle_record = true;
+                                }
+                                if hotkey.is_some() && ui.small_button("Сброс").clicked() {
+                                    *hotkey = None;
+                                    changed = true;
+                                    reset_record = true;
                                 }
                             });
-                    }
-                    Action::DiscordOverlayMouse { hotkey } => {
-                        ui.add_space(4.0);
-                        let mut hk = hotkey.clone().unwrap_or_else(|| default_overlay_hk.clone());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Хоткей оверлея:").size(12.0).color(TEXT_DIM));
-                            if ui
-                                .add(egui::TextEdit::singleline(&mut hk).desired_width(145.0))
-                                .changed()
-                            {
-                                *hotkey = Some(hk);
+                            ui.weak("Правый стик — курсор, левый — прокрутка, A — клик, B — выход");
+                        }
+                        Action::Command { program, args } => {
+                            changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(program)
+                                        .hint_text("Путь к программе")
+                                        .desired_width(f32::INFINITY),
+                                )
+                                .changed();
+                            let mut remove = None;
+                            for (i, arg) in args.iter_mut().enumerate() {
+                                ui.horizontal(|ui| {
+                                    changed |= ui
+                                        .add(egui::TextEdit::singleline(arg).hint_text("Аргумент"))
+                                        .changed();
+                                    if ui.small_button("Удалить").clicked() {
+                                        remove = Some(i);
+                                    }
+                                });
+                            }
+                            if let Some(i) = remove {
+                                args.remove(i);
                                 changed = true;
                             }
-                            if is_rec {
-                                if ui.button("Отмена").clicked() {
-                                    cancel_rec = true;
-                                }
-                            } else if ui.button("Записать").clicked() {
-                                request_rec = true;
-                            }
-                        });
-                        ui.label(
-                            RichText::new(
-                                "Правый стик — курсор, левый — скролл, A — клик, B — закрыть",
-                            )
-                            .size(11.0)
-                            .color(TEXT_DIM),
-                        );
-                    }
-                    Action::Command { program, args } => {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Программа:").size(12.0).color(TEXT_DIM));
-                            if ui
-                                .add(egui::TextEdit::singleline(program).desired_width(240.0))
-                                .changed()
-                            {
+                            if ui.small_button("+ Аргумент").clicked() {
+                                args.push(String::new());
                                 changed = true;
                             }
-                        });
-                        let mut joined = args.join(" ");
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Аргументы:").size(12.0).color(TEXT_DIM));
-                            if ui
-                                .add(egui::TextEdit::singleline(&mut joined).desired_width(240.0))
-                                .changed()
-                            {
-                                *args = joined.split_whitespace().map(String::from).collect();
-                                changed = true;
-                            }
-                        });
+                        }
                     }
-                }
-            });
-
-        if changed {
-            self.dirty = true;
-        }
-        if request_rec {
-            self.recording = Some(btn);
-        }
-        if cancel_rec {
+                });
+        });
+        self.dirty |= changed;
+        if reset_record {
             self.recording = None;
+        } else if toggle_record {
+            self.recording = (!recording).then_some(btn);
         }
     }
 
@@ -1098,6 +1089,7 @@ impl Gamepad {
                 .add_enabled(self.dirty, egui::Button::new("Отменить"))
                 .clicked()
             {
+                self.recording = None;
                 self.draft_cfg = self.saved_cfg.clone();
                 self.dirty = false;
             }
@@ -1191,40 +1183,100 @@ fn action_mut(cfg: &mut Config, btn: ExtraBtn) -> &mut Action {
     }
 }
 
-fn action_kind(a: &Action) -> u8 {
+fn nvidia_bindings() -> Vec<(Nvidia, Option<String>)> {
+    Nvidia::ALL
+        .iter()
+        .map(|&cmd| (cmd, config::nvidia_keys(cmd)))
+        .collect()
+}
+
+fn choose<C: Choice>(ui: &mut egui::Ui, current: &mut C) -> bool {
+    let old = *current;
+    egui::ComboBox::from_id_salt("operation")
+        .width(ui.available_width())
+        .selected_text(current.label())
+        .show_ui(ui, |ui| {
+            for &item in C::ALL {
+                ui.selectable_value(current, item, item.label());
+            }
+        });
+    *current != old
+}
+
+const KINDS: [&str; 11] = [
+    "Отключено",
+    "Скриншот",
+    "Своя комбинация",
+    "Discord + мышь",
+    "Программа",
+    "NVIDIA · напрямую",
+    "Game Bar",
+    "Мультимедиа",
+    "Кнопка Xbox",
+    "Discord · голос",
+    "NVIDIA · хоткей",
+];
+fn action_kind(a: &Action) -> usize {
     match a {
         Action::None => 0,
         Action::Screenshot => 1,
         Action::Hotkey { .. } => 2,
         Action::DiscordOverlayMouse { .. } => 3,
         Action::Command { .. } => 4,
+        Action::NvidiaDirect { .. } => 5,
+        Action::Nvidia { .. } => 10,
+        Action::GameBar { .. } => 6,
+        Action::Media { .. } => 7,
+        Action::Xbox { .. } => 8,
+        Action::Discord { .. } => 9,
     }
 }
-
-fn kind_label(kind: u8) -> &'static str {
-    match kind {
-        0 => "Отключено",
-        1 => "Скриншот",
-        2 => "Горячие клавиши",
-        3 => "Оверлей Discord + мышь",
-        4 => "Команда / скрипт",
-        _ => "Отключено",
-    }
-}
-
-fn default_action_for_kind(kind: u8) -> Action {
+fn default_action_for_kind(kind: usize) -> Action {
     match kind {
         1 => Action::Screenshot,
         2 => Action::Hotkey {
-            keys: "F13".to_string(),
+            keys: String::new(),
         },
         3 => Action::DiscordOverlayMouse { hotkey: None },
         4 => Action::Command {
             program: String::new(),
-            args: Vec::new(),
+            args: vec![],
+        },
+        5 => Action::NvidiaDirect {
+            command: crate::bindings::Direct::Record,
+        },
+        10 => Action::Nvidia {
+            command: Nvidia::Record,
+        },
+        6 => Action::GameBar {
+            command: GameBar::Overlay,
+        },
+        7 => Action::Media {
+            command: Media::PlayPause,
+        },
+        8 => Action::Xbox { button: XboxKey::A },
+        9 => Action::Discord {
+            command: Discord::Mute,
         },
         _ => Action::None,
     }
+}
+fn validate_bindings(cfg: &Config) -> Result<(), String> {
+    let b = &cfg.bindings;
+    for (label, slot) in [("L4", &b.l4), ("R4", &b.r4), ("PL", &b.pl), ("PR", &b.pr)] {
+        let keys = match slot {
+            Action::Hotkey { keys } => keys,
+            Action::DiscordOverlayMouse { hotkey } => {
+                hotkey.as_ref().unwrap_or(&cfg.overlay_hotkey)
+            }
+            Action::Command { program, .. } if program.trim().is_empty() => {
+                return Err(format!("{label} · Укажи программу"))
+            }
+            _ => continue,
+        };
+        actions::parse_hotkey(keys).map_err(|e| format!("{label} · {e}"))?;
+    }
+    Ok(())
 }
 
 fn egui_key_to_token(key: Key) -> Option<&'static str> {
@@ -1312,6 +1364,21 @@ fn egui_key_to_token(key: Key) -> Option<&'static str> {
 mod tests {
 
     use super::*;
+    #[test]
+    fn every_binding_has_a_single_serialized_action() {
+        for index in 0..KINDS.len() {
+            let action = default_action_for_kind(index);
+            let encoded = serde_json::to_value(&action).unwrap();
+            let loaded: Action = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(action_kind(&loaded), index);
+            if index != 2 {
+                assert!(encoded.get("keys").is_none());
+            }
+        }
+        let old: Action =
+            serde_json::from_value(serde_json::json!({"type":"hotkey","keys":"F14"})).unwrap();
+        assert!(matches!(old,Action::Hotkey{keys} if keys=="F14"));
+    }
     #[test]
     fn settings_render_live_charge_and_frequency_at_both_widths() {
         let shared = SharedState::new(Config::default());

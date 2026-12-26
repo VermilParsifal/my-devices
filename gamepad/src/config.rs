@@ -1,3 +1,4 @@
+use crate::bindings::{GameBar, Media, Nvidia, XboxKey};
 use crate::drivers;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -48,6 +49,24 @@ pub struct Bindings {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Action {
+    NvidiaDirect {
+        command: crate::bindings::Direct,
+    },
+    Discord {
+        command: crate::bindings::Discord,
+    },
+    Nvidia {
+        command: Nvidia,
+    },
+    GameBar {
+        command: GameBar,
+    },
+    Media {
+        command: Media,
+    },
+    Xbox {
+        button: XboxKey,
+    },
     None,
     Screenshot,
     Hotkey {
@@ -226,24 +245,9 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
 
 const NV_SHADOWPLAY_KEY: &str = "Software\\NVIDIA Corporation\\Global\\ShadowPlay\\NVSPCAPS";
 
-/// Reads current NVIDIA Overlay / ShadowPlay hotkeys straight from the registry
-/// (falls back to standard NVIDIA defaults if the key is absent).
-pub fn read_nvidia_presets() -> Vec<(String, String)> {
-    let items: [(&str, &str, &str); 8] = [
-        ("NVIDIA: Запись старт/стоп", "ManualHKey", "Alt+F9"),
-        ("NVIDIA: Сохранить повтор", "DVRHKey", "Alt+F10"),
-        ("NVIDIA: Вкл/выкл повтор", "IRToggleHKey", "Alt+Shift+F10"),
-        ("NVIDIA: Скриншот", "ScreenshotHKey", "Alt+F1"),
-        ("NVIDIA: Оверлей", "GFEOverlayHKeyV2", "Alt+Z"),
-        ("NVIDIA: Статистика (вкл/выкл)", "PMOCOverlayHKey", "Alt+R"),
-        (
-            "NVIDIA: Статистика (режим)",
-            "PMOCOverlayCycleHKey",
-            "Alt+Shift+R",
-        ),
-        ("NVIDIA: Микрофон", "MicToggleHKey", "Ctrl+Alt+M"),
-    ];
-
+// Resolve on the action worker at press time. A disabled shortcut must never
+// silently fall back to an unrelated default combination.
+pub fn nvidia_keys(command: Nvidia) -> Option<String> {
     let key_name = to_wide(NV_SHADOWPLAY_KEY);
     let mut hkey: HKEY = std::ptr::null_mut();
     let opened = unsafe {
@@ -256,18 +260,12 @@ pub fn read_nvidia_presets() -> Vec<(String, String)> {
         ) == ERROR_SUCCESS
     };
 
-    let mut result = Vec::with_capacity(items.len());
-    for (label, prefix, fallback) in items {
-        let combo = if opened {
-            read_nv_hotkey(hkey, prefix).unwrap_or_else(|| fallback.to_string())
-        } else {
-            fallback.to_string()
-        };
-        result.push((format!("{label} ({combo})"), combo));
+    if !opened {
+        return None;
     }
-
-    if opened {
-        unsafe { RegCloseKey(hkey) };
+    let result = read_nv_hotkey(hkey, command.code());
+    unsafe {
+        RegCloseKey(hkey);
     }
     result
 }

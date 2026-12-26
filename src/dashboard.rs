@@ -903,11 +903,12 @@ fn configure_theme(context: &Context) {
     style.visuals = egui::Visuals::dark();
     style.visuals.override_text_color = Some(TEXT);
     style.visuals.panel_fill = BACKGROUND;
-    style.visuals.selection.bg_fill = SUN;
+    style.visuals.selection.bg_fill = Color32::from_rgb(39, 76, 100);
+    style.visuals.selection.stroke = Stroke::new(1.5, TEXT);
     style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(39, 53, 67);
     style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(55, 68, 81);
-    style.visuals.widgets.active.bg_fill = SUN;
-    style.visuals.widgets.active.fg_stroke = Stroke::new(1.5, BACKGROUND);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgb(48, 86, 109);
+    style.visuals.widgets.active.fg_stroke = Stroke::new(1.5, TEXT);
     style.spacing.item_spacing = vec2(7.0, 5.0);
     context.set_global_style(style);
 }

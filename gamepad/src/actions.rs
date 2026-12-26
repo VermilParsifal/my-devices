@@ -36,7 +36,21 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub fn execute_non_toggle(action: &Action, cfg: &Config) -> Option<String> {
     match action {
-        Action::None => None,
+        Action::None | Action::Xbox { .. } | Action::NvidiaDirect { .. } => None,
+        Action::Nvidia { command } => {
+            let Some(keys) = crate::config::nvidia_keys(*command) else {
+                return Some("NVIDIA · Сочетание отключено или недоступно".into());
+            };
+            send_hotkey(&keys).err()
+        }
+        Action::Discord { command } => {
+            if !discord_is_active() {
+                return Some("Для этой команды открой окно Discord".into());
+            }
+            send_hotkey(command.code()).err()
+        }
+        Action::GameBar { command } => send_hotkey(command.code()).err(),
+        Action::Media { command } => send_hotkey(command.code()).err(),
         Action::Screenshot => {
             let dir = screenshots_dir(cfg);
             match take_screenshot(&dir) {
@@ -73,18 +87,61 @@ pub fn execute_non_toggle(action: &Action, cfg: &Config) -> Option<String> {
     }
 }
 
-pub fn send_hotkey(combo: &str) -> Result<(), String> {
+fn discord_is_active() -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let window = GetForegroundWindow();
+        let mut pid = 0;
+        GetWindowThreadProcessId(window, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return false;
+        }
+        let mut path = [0; 1024];
+        let mut len = path.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
+        CloseHandle(process);
+        if ok == 0 || window != GetForegroundWindow() {
+            return false;
+        }
+        let exe = PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
+        exe.file_name().is_some_and(|n| {
+            matches!(
+                n.to_string_lossy().to_ascii_lowercase().as_str(),
+                "discord.exe" | "discordptb.exe" | "discordcanary.exe"
+            )
+        })
+    }
+}
+
+pub fn parse_hotkey(combo: &str) -> Result<Vec<(u16, bool)>, String> {
     let mut keys: Vec<(u16, bool)> = Vec::new();
     for raw in combo.split('+') {
         let token = raw.trim();
         if token.is_empty() {
-            continue;
+            return Err("Укажи клавишу между разделителями".into());
         }
-        keys.push(parse_vk(token)?);
+        let key = parse_vk(token)?;
+        if keys.contains(&key) {
+            return Err(format!("Повтор клавиши {token}"));
+        }
+        keys.push(key);
     }
-    if keys.is_empty() {
-        return Err("empty hotkey".to_string());
+    if keys
+        .iter()
+        .all(|(vk, _)| matches!(*vk, VK_LWIN | VK_SHIFT | VK_CONTROL | VK_MENU))
+    {
+        return Err("Добавь основную клавишу".into());
     }
+    Ok(keys)
+}
+
+pub fn send_hotkey(combo: &str) -> Result<(), String> {
+    let keys = parse_hotkey(combo)?;
 
     let mut down = Vec::with_capacity(keys.len());
     for &(vk, ext) in &keys {
@@ -95,12 +152,16 @@ pub fn send_hotkey(combo: &str) -> Result<(), String> {
         up.push(make_key_input(vk, ext, true));
     }
 
-    unsafe {
-        SendInput(down.len() as u32, down.as_ptr(), size_of::<INPUT>() as i32);
+    let sent =
+        unsafe { SendInput(down.len() as u32, down.as_ptr(), size_of::<INPUT>() as i32) } as usize;
+    if sent == 0 {
+        return Err("Windows отклонила сочетание".into());
     }
     thread::sleep(Duration::from_millis(35));
-    unsafe {
-        SendInput(up.len() as u32, up.as_ptr(), size_of::<INPUT>() as i32);
+    let release = &up[up.len() - sent..];
+    let released = unsafe { SendInput(sent as u32, release.as_ptr(), size_of::<INPUT>() as i32) };
+    if sent != keys.len() || released as usize != sent {
+        return Err("Windows приняла не все клавиши".into());
     }
     Ok(())
 }
@@ -195,7 +256,7 @@ fn parse_vk(raw: &str) -> Result<(u16, bool), String> {
                     return Ok((vk, false));
                 }
             }
-            return Err(format!("unknown key token '{raw}'"));
+            return Err(format!("Неизвестная клавиша «{raw}»"));
         }
     };
     Ok(res)
@@ -445,4 +506,23 @@ unsafe fn copy_bgra_to_clipboard(
     }
     CloseClipboard();
     Ok(())
+}
+#[cfg(test)]
+mod binding_tests {
+    use super::*;
+    use crate::bindings::{Choice, GameBar, Media};
+    #[test]
+    fn hotkeys_validate_before_any_input() {
+        for text in ["", "Ctrl+", "Alt+Alt+F4", "Shift", "F25", "Ctrl++V"] {
+            assert!(parse_hotkey(text).is_err());
+        }
+        for key in GameBar::ALL
+            .iter()
+            .map(|a| a.code())
+            .chain(Media::ALL.iter().map(|a| a.code()))
+            .chain(["Ctrl+Shift+M", "F24", "Shift+Backtick"])
+        {
+            assert!(parse_hotkey(key).is_ok(), "{key}");
+        }
+    }
 }
