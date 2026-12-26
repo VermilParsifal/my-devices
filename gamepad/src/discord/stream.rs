@@ -170,6 +170,93 @@ fn focus(window: HWND) {
     }
 }
 
+fn stop_label(name: &str) -> bool {
+    matches!(
+        name.trim().to_lowercase().as_str(),
+        "прекратить стрим"
+            | "остановить стрим"
+            | "завершить трансляцию"
+            | "остановить демонстрацию"
+            | "stop streaming"
+            | "stop sharing"
+            | "end stream"
+    )
+}
+
+// rtc-stream opens the stream menu when broadcasting. Prefer the activity
+// panel action and never target the neighbouring "stop watching" item.
+pub(super) fn stop_button(
+    uia: &IUIAutomation,
+    root: &IUIAutomationElement,
+) -> Option<IUIAutomationInvokePattern> {
+    unsafe {
+        let condition = uia
+            .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(GAME_BUTTON))
+            .ok()?;
+        if let Ok(button) = root.FindFirst(TreeScope_Descendants, &condition) {
+            if stop_label(&button.CurrentName().ok()?.to_string())
+                && button.CurrentIsEnabled().ok()?.as_bool()
+            {
+                if let Ok(invoke) = button.GetCurrentPatternAs(UIA_InvokePatternId) {
+                    return Some(invoke);
+                }
+            }
+        }
+        let all = uia.CreateTrueCondition().ok()?;
+        let nodes = root.FindAll(TreeScope_Descendants, &all).ok()?;
+        for i in 0..nodes.Length().ok()? {
+            let Ok(node) = nodes.GetElement(i) else {
+                continue;
+            };
+            if !node
+                .CurrentControlType()
+                .is_ok_and(|t| t == UIA_ButtonControlTypeId || t == UIA_MenuItemControlTypeId)
+            {
+                continue;
+            }
+            if node.CurrentName().is_ok_and(|n| stop_label(&n.to_string()))
+                && node.CurrentIsEnabled().is_ok_and(|v| v.as_bool())
+            {
+                if let Ok(invoke) = node.GetCurrentPatternAs(UIA_InvokePatternId) {
+                    return Some(invoke);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn stop(
+    uia: &IUIAutomation,
+    window: HWND,
+    pattern: &IUIAutomationTogglePattern,
+) -> Result<&'static str, String> {
+    unsafe {
+        let root = uia.ElementFromHandle(window).map_err(|e| e.to_string())?;
+        let mut target = stop_button(uia, &root);
+        if target.is_none() && active(pattern)? {
+            pattern.Toggle().map_err(|e| e.to_string())?;
+            for _ in 0..8 {
+                std::thread::sleep(Duration::from_millis(90));
+                target = stop_button(uia, &root);
+                if target.is_some() {
+                    break;
+                }
+            }
+        }
+        if active(pattern)? {
+            let action = target.ok_or("Не нашёл кнопку остановки своей трансляции")?;
+            action.Invoke().map_err(|e| e.to_string())?;
+        }
+        for _ in 0..12 {
+            std::thread::sleep(Duration::from_millis(120));
+            if let Ok((_, _, false)) = control(uia, Discord::SmartShare) {
+                return Ok("Демонстрация остановлена");
+            }
+        }
+        Err("Discord не подтвердил остановку демонстрации".into())
+    }
+}
 pub(super) fn toggle(
     uia: &IUIAutomation,
     window: HWND,
@@ -179,10 +266,8 @@ pub(super) fn toggle(
 ) -> Result<&'static str, String> {
     unsafe {
         if on {
-            if active(&pattern)? {
-                pattern.Toggle().map_err(|e| e.to_string())?;
-            }
-            return Ok("Запрошена остановка показа");
+            shared.picker.store(0, Ordering::Release);
+            return stop(uia, window, &pattern);
         }
         let root = uia.ElementFromHandle(window).map_err(|e| e.to_string())?;
         let target = game_button(uia, &root);
@@ -203,11 +288,17 @@ pub(super) fn toggle(
             invoke.Invoke().map_err(|e| e.to_string())?;
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(100));
-                if active(&pattern)? {
+                if matches!(active(&pattern), Ok(true)) {
                     return Ok("Показ игры начат");
                 }
                 let current = GetForegroundWindow();
                 if current != game_window && current != window.0 {
+                    let mut pid = 0;
+                    GetWindowThreadProcessId(window.0, &mut pid);
+                    if pid != 0 && super::belongs_to(current, pid as usize) {
+                        start_picker(shared, window);
+                        return Ok("Правый стик — курсор, A — выбрать, B — отменить");
+                    }
                     return Err("Подтверди показ в Discord".into());
                 }
                 if let Some(go) = confirm(uia, &root, &name) {
@@ -220,55 +311,83 @@ pub(super) fn toggle(
             focus(window);
             pattern.Toggle().map_err(|e| e.to_string())?;
         }
-        if active(&pattern)? {
-            return Ok("Показ начат");
-        }
+
         start_picker(shared, window);
         Ok("Правый стик — курсор, A — выбрать, B — отменить")
     }
 }
 
 fn start_picker(shared: &Arc<SharedState>, window: HWND) {
-    let id = window.0 as usize;
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(window.0, &mut pid);
+    }
+    if pid == 0 {
+        return;
+    }
     let state = shared.clone();
     let _ = std::thread::Builder::new()
         .name("discord-picker".into())
         .spawn(move || {
-            let until = Instant::now() + Duration::from_secs(90);
             for _ in 0..60 {
-                if unsafe { GetForegroundWindow() } as usize == id {
-                    break;
-                }
                 if state.quit.load(Ordering::Relaxed) || state.paused.load(Ordering::Relaxed) {
                     return;
                 }
+                let foreground = unsafe { GetForegroundWindow() };
+                if super::belongs_to(foreground, pid as usize) {
+                    unsafe {
+                        let mut rect = std::mem::zeroed();
+                        if GetWindowRect(foreground, &mut rect) != 0 {
+                            SetCursorPos(
+                                (rect.left + rect.right) / 2,
+                                (rect.top + rect.bottom) / 2,
+                            );
+                        }
+                    }
+                    break;
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if unsafe { GetForegroundWindow() } as usize != id || state.live_telemetry().0.is_none()
+            if !super::belongs_to(unsafe { GetForegroundWindow() }, pid as usize)
+                || state.live_telemetry().0.is_none()
             {
                 return;
             }
-            state.picker.store(id, Ordering::Release);
+            let until = Instant::now() + Duration::from_secs(90);
+            state.picker.store(pid as usize, Ordering::Release);
             let _ = with_automation(|uia| {
                 while Instant::now() < until
                     && !state.quit.load(Ordering::Relaxed)
-                    && state.picker.load(Ordering::Acquire) == id
-                    && unsafe { GetForegroundWindow() } as usize == id
+                    && state.picker.load(Ordering::Acquire) == pid as usize
                 {
-                    std::thread::sleep(Duration::from_millis(250));
-                    if let Ok((_, _, true)) = control(uia, Discord::Share) {
-                        break;
+                    std::thread::sleep(Duration::from_millis(300));
+                    if let Ok((hwnd, _, true)) = control(uia, Discord::SmartShare) {
+                        // Phoenix can mark the picker as expanded before sharing.
+                        if let Ok(root) = unsafe { uia.ElementFromHandle(hwnd) } {
+                            if stop_button(uia, &root).is_some() {
+                                break;
+                            }
+                        }
                     }
                 }
                 Ok(())
             });
-            state.picker.store(0, Ordering::Release);
+            let _ =
+                state
+                    .picker
+                    .compare_exchange(pid as usize, 0, Ordering::AcqRel, Ordering::Relaxed);
         });
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stop_own_stream_only() {
+        assert!(stop_label("Прекратить стрим"));
+        assert!(stop_label("Stop Streaming"));
+        assert!(!stop_label("Прекратить просмотр — участник"));
+        assert!(!stop_label("Изменить источник"));
+    }
     #[test]
     fn match_only_the_foreground_game() {
         assert!(game_matches("Dota 2", None, "DOTA 2"));

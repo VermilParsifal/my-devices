@@ -923,13 +923,6 @@ impl Gamepad {
                             ui.weak(match command {
                                 Discord::Overlay => format!("Сочетание Discord · {overlay}"),
                                 Discord::SmartShare => "Игра или выбор источника. Правый стик — курсор, A — выбор, B — отмена. Повторное нажатие остановит показ.".to_owned(),
-                                Discord::Share => {
-                                    "В звонке откроется выбор источника. Подтверди показ в Discord."
-                                        .to_owned()
-                                }
-                                Discord::StopShare => {
-                                    "Завершить текущую трансляцию в Discord".to_owned()
-                                }
                                 _ => "Переключатель Discord Phoenix · без клавиатуры".to_owned(),
                             });
                         }

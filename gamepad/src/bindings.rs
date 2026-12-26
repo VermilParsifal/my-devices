@@ -8,10 +8,10 @@ pub trait Choice: Copy + Eq + 'static {
 
 // Stable operation names in config.json, independent of localized labels and hotkeys.
 macro_rules! choices {
-    ($name:ident,$value:ty, $($id:ident => $label:literal, $code:expr;)+) => {
+    ($name:ident,$value:ty, $( $(#[$attr:meta])* $id:ident => $label:literal, $code:expr;)+) => {
         #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
         #[serde(rename_all="snake_case")]
-        pub enum $name { $($id,)+ }
+        pub enum $name { $( $(#[$attr])* $id,)+ }
         impl Choice for $name {
             const ALL:&'static [Self]=&[$(Self::$id,)+];
             fn label(self)->&'static str{match self{$(Self::$id=>$label,)+}}
@@ -41,9 +41,8 @@ choices!(GameBar,&'static str,
 );
 choices!(Discord,&'static str,
     Mute=>"Вкл. / выкл. микрофон","user-panel-mute";
-    SmartShare=>"Стрим · игра или выбор источника","rtc-stream";
-    Share=>"Демонстрация · выбрать источник","rtc-stream";
-    StopShare=>"Остановить демонстрацию","rtc-stream";
+    #[serde(alias="share",alias="stop_share")]
+    SmartShare=>"Демонстрация · вкл. / выкл.","rtc-stream";
     Overlay=>"Открыть / закрыть оверлей","";
     Deafen=>"Вкл. / выкл. звук и микрофон","user-panel-deafen";
 );

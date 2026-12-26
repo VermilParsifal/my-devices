@@ -564,12 +564,12 @@ fn run_session(
         }
 
         let picker = shared.picker.load(Ordering::Acquire);
-        if choosing
-            && (picker == 0
-                || unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
-                    as usize
-                    != picker)
-        {
+        let picker_focused = picker != 0
+            && crate::discord::belongs_to(
+                unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() },
+                picker,
+            );
+        if choosing && !picker_focused {
             shared.picker.store(0, Ordering::Release);
             if prev_mouse_a {
                 actions::mouse_left(false);
@@ -579,12 +579,7 @@ fn run_session(
             mouse_mode = false;
             wait_release = true;
             shared.update_status(|s| s.phase = BridgePhase::Connected);
-        } else if !mouse_mode
-            && picker != 0
-            && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() }
-                as usize
-                == picker
-        {
+        } else if !mouse_mode && picker_focused {
             choosing = true;
             mouse_mode = true;
             neutral_sent_for_mouse = false;
@@ -690,7 +685,7 @@ fn run_session(
                 unsafe {
                     let mut pt = std::mem::zeroed();
                     if GetCursorPos(&mut pt) == 0
-                        || GetAncestor(WindowFromPoint(pt), GA_ROOT) as usize != picker
+                        || !crate::discord::belongs_to(WindowFromPoint(pt), picker)
                     {
                         continue;
                     }

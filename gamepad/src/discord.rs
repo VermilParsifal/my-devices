@@ -8,6 +8,17 @@ use windows::Win32::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+pub(crate) fn belongs_to(window: windows_sys::Win32::Foundation::HWND, pid: usize) -> bool {
+    let mut actual = 0;
+    if window.is_null() || pid == 0 {
+        return false;
+    }
+    unsafe {
+        GetWindowThreadProcessId(window, &mut actual);
+    }
+    actual as usize == pid
+}
+
 pub fn worker(shared: Arc<SharedState>) -> mpsc::SyncSender<(Discord, String)> {
     let (tx, rx) = mpsc::sync_channel::<(Discord, String)>(0);
     std::thread::Builder::new()
@@ -91,21 +102,10 @@ fn control(
         }
     }
     Err(match cmd {
-        Discord::SmartShare | Discord::Share | Discord::StopShare => {
-            "Открой Discord Phoenix и подключись к звонку"
-        }
+        Discord::SmartShare => "Открой Discord Phoenix и подключись к звонку",
         _ => "Открой главное окно Discord Phoenix",
     }
     .into())
-}
-
-fn check(cmd: Discord, on: bool) -> Result<(), String> {
-    match (cmd, on) {
-        (Discord::Share, true) => Err("Демонстрация уже активна".into()),
-        (Discord::StopShare, false) => Err("Нет активной демонстрации".into()),
-        (Discord::Overlay, _) => Err("Оверлей управляется сочетанием".into()),
-        _ => Ok(()),
-    }
 }
 
 fn execute(
@@ -117,39 +117,33 @@ fn execute(
     if cmd == Discord::SmartShare {
         return stream::toggle(uia, window, pattern, on, shared);
     }
-    check(cmd, on)?;
     unsafe {
-        if cmd == Discord::Share {
-            if IsIconic(window.0) != 0 {
-                ShowWindowAsync(window.0, SW_RESTORE);
-            }
-            SetForegroundWindow(window.0);
-        }
         pattern.Toggle().map_err(|e| e.to_string())?;
     }
-    Ok(match cmd {
-        Discord::Share => "Выбери источник в Discord",
-        Discord::StopShare => "Запрошена остановка показа",
-        _ => "Нажат переключатель голосовой связи",
-    })
+    Ok("Нажат переключатель голосовой связи")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn share_never_stops_or_restarts_an_existing_stream() {
-        assert!(check(Discord::Share, true).is_err());
-        assert!(check(Discord::StopShare, false).is_err());
-        assert!(check(Discord::Share, false).is_ok());
-        assert!(check(Discord::StopShare, true).is_ok());
+    fn old_stream_actions_migrate_to_one_toggle() {
+        for name in ["share", "stop_share", "smart_share"] {
+            let action: Discord = serde_json::from_value(serde_json::json!(name)).unwrap();
+            assert_eq!(action, Discord::SmartShare);
+            assert_eq!(serde_json::to_value(action).unwrap(), "smart_share");
+        }
     }
     #[test]
     #[ignore = "needs Discord Phoenix in a call, reads controls without invoking them"]
     fn phoenix_read_only() {
         with_automation(|uia| {
-            for cmd in [Discord::Mute, Discord::Deafen, Discord::Share] {
-                let (_, _, state) = control(uia, cmd)?;
+            for cmd in [Discord::Mute, Discord::Deafen, Discord::SmartShare] {
+                let (hwnd, _, state) = control(uia, cmd)?;
+                if cmd == Discord::SmartShare && state {
+                    let root = unsafe { uia.ElementFromHandle(hwnd) }.map_err(|e| e.to_string())?;
+                    assert!(stream::stop_button(uia, &root).is_some());
+                }
                 println!("{cmd:?} {state}");
             }
             Ok(())
