@@ -12,7 +12,7 @@
 | Гарнитура | HATOR Hyperpunk 3 Wireless |
 | Микрофон | Fifine Q6T |
 | Макропад | Ajazz AKP153R |
-| Веб-камера | Razer Kiyo |
+| Веб-камера | Razer Kiyo (`RZ19-02320100-R3M1`) |
 
 ## Экраны
 
