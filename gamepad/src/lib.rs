@@ -7,6 +7,7 @@ mod discord;
 mod drivers;
 mod gui;
 mod hid;
+mod lighting;
 mod motors;
 mod nvidia;
 

@@ -4,10 +4,12 @@ use crate::config::{self, Action, Config};
 use crate::drivers::{self, DriverStatus};
 use crate::hid::RawState;
 use crate::motors::{Motor, Pulse, Xbox};
+mod rgb;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Bindings,
+    Lighting,
     Settings,
     Drivers,
 }
@@ -63,6 +65,7 @@ pub enum Shortcut {
 }
 
 pub struct Gamepad {
+    rgb: rgb::Editor,
     tab: Tab,
     strength: u8,
     pulse: Option<Pulse>,
@@ -107,6 +110,7 @@ impl Gamepad {
         let local_cfg = shared.config_clone();
         Self {
             tab: Tab::Bindings,
+            rgb: rgb::Editor::default(),
             strength: 60,
             pulse: None,
             xbox: Xbox::new(),
@@ -448,7 +452,13 @@ impl Gamepad {
                     .fill(PANEL_BG)
                     .inner_margin(egui::Margin::symmetric(20, 12)),
             )
-            .show(ui, |ui| self.draw_footer(ui));
+            .show(ui, |ui| {
+                if self.tab == Tab::Lighting {
+                    ui.label("Подсветка сохраняется отдельно от назначений геймпада.");
+                } else {
+                    self.draw_footer(ui);
+                }
+            });
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -698,6 +708,7 @@ impl Gamepad {
         ui.horizontal(|ui| {
             for (tab, name) in [
                 (Tab::Bindings, "Назначения"),
+                (Tab::Lighting, "Подсветка"),
                 (Tab::Settings, "Настройки"),
                 (Tab::Drivers, "Драйверы"),
             ] {
@@ -727,6 +738,9 @@ impl Gamepad {
         });
         ui.add_space(4.);
         match self.tab {
+            Tab::Lighting => card(ui, "Подсветка стиков", |ui| {
+                self.rgb.show(ui, self.using_xbox)
+            }),
             Tab::Drivers => self.draw_drivers_panel(ui),
             Tab::Settings => self.general(ui),
             Tab::Bindings => card(ui, "Дополнительные кнопки", |ui| {
@@ -1368,6 +1382,41 @@ mod tests {
         let old: Action =
             serde_json::from_value(serde_json::json!({"type":"hotkey","keys":"F14"})).unwrap();
         assert!(matches!(old,Action::Hotkey{keys} if keys=="F14"));
+    }
+    #[test]
+    fn lighting_editor_opens_without_a_device() {
+        let mut page = Gamepad::from_session(SharedState::new(Config::default()), None);
+        page.tab = Tab::Lighting;
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                Pos2::ZERO,
+                Vec2::new(1120., 860.),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            page.show(ui, None, false);
+        });
+        output.textures_delta.clear();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text()),
+                _ => None,
+            })
+            .collect();
+        for title in [
+            "Подсветка стиков",
+            "Пресет 1",
+            "Пресет 2",
+            "Пресет 3",
+            "24 LED",
+            "Сохранить на ПК",
+        ] {
+            assert!(labels.contains(&title), "{title}: {labels:?}");
+        }
     }
     #[test]
     fn settings_render_live_charge_and_frequency_at_both_widths() {

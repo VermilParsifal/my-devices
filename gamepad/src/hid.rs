@@ -248,6 +248,14 @@ pub fn find_all_ultimate2_instance_ids() -> Vec<String> {
 }
 
 pub fn find_ultimate2_dinput() -> Option<HidDeviceInfo> {
+    find_interface(PRODUCT_ID_DINPUT)
+}
+
+pub fn find_config_interface() -> Option<HidDeviceInfo> {
+    find_interface(0x310b)
+}
+
+fn find_interface(pid: u16) -> Option<HidDeviceInfo> {
     unsafe {
         let mut hid_guid = std::mem::zeroed();
         HidD_GetHidGuid(&mut hid_guid);
@@ -331,7 +339,7 @@ pub fn find_ultimate2_dinput() -> Option<HidDeviceInfo> {
 
             let mut caps: HIDP_CAPS = std::mem::zeroed();
             let mut ok_caps = false;
-            if ok_attr && attr.VendorID == VENDOR_ID && attr.ProductID == PRODUCT_ID_DINPUT {
+            if ok_attr && attr.VendorID == VENDOR_ID && attr.ProductID == pid {
                 let mut pp: PHIDP_PREPARSED_DATA = 0;
                 if HidD_GetPreparsedData(h, &mut pp) != 0 {
                     ok_caps = HidP_GetCaps(pp, &mut caps) != 0;
@@ -343,7 +351,7 @@ pub fn find_ultimate2_dinput() -> Option<HidDeviceInfo> {
             if ok_attr
                 && ok_caps
                 && attr.VendorID == VENDOR_ID
-                && attr.ProductID == PRODUCT_ID_DINPUT
+                && attr.ProductID == pid
                 && caps.InputReportByteLength > 0
             {
                 let info = HidDeviceInfo {
@@ -351,7 +359,19 @@ pub fn find_ultimate2_dinput() -> Option<HidDeviceInfo> {
                     in_len: caps.InputReportByteLength as usize,
                     out_len: caps.OutputReportByteLength as usize,
                 };
-                if caps.UsagePage == 0x0001 && matches!(caps.Usage, 0x0004 | 0x0005) {
+                if pid == 0x310b {
+                    if caps.UsagePage == 0xff7a
+                        && caps.Usage == 1
+                        && info.in_len == 64
+                        && info.out_len == 64
+                    {
+                        if found.is_some() {
+                            found = None;
+                            break;
+                        }
+                        found = Some(info);
+                    }
+                } else if caps.UsagePage == 0x0001 && matches!(caps.Usage, 0x0004 | 0x0005) {
                     found = Some(info);
                     break;
                 } else if fallback.is_none() {
