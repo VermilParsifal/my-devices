@@ -855,7 +855,7 @@ impl Gamepad {
                     .changed();
             });
             ui.horizontal(|ui| {
-                ui.label("Хоткей оверлея");
+                ui.label("Оверлей Discord");
                 self.dirty |= ui
                     .text_edit_singleline(&mut self.draft_cfg.overlay_hotkey)
                     .changed();
@@ -920,7 +920,17 @@ impl Gamepad {
                         }
                         Action::Discord { command } => {
                             changed |= choose(ui, command);
-                            ui.weak(format!("При активном окне Discord  ·  {}", command.code()));
+                            ui.weak(match command {
+                                Discord::Overlay => format!("Сочетание Discord · {overlay}"),
+                                Discord::Share => {
+                                    "В звонке откроется выбор источника. Подтверди показ в Discord."
+                                        .to_owned()
+                                }
+                                Discord::StopShare => {
+                                    "Завершить текущую трансляцию в Discord".to_owned()
+                                }
+                                _ => "Переключатель Discord Phoenix · без клавиатуры".to_owned(),
+                            });
                         }
                         Action::GameBar { command } => {
                             changed |= choose(ui, command);
@@ -1213,7 +1223,7 @@ const KINDS: [&str; 11] = [
     "Game Bar",
     "Мультимедиа",
     "Кнопка Xbox",
-    "Discord · голос",
+    "Discord",
     "NVIDIA · хоткей",
 ];
 fn action_kind(a: &Action) -> usize {
@@ -1266,6 +1276,9 @@ fn validate_bindings(cfg: &Config) -> Result<(), String> {
     for (label, slot) in [("L4", &b.l4), ("R4", &b.r4), ("PL", &b.pl), ("PR", &b.pr)] {
         let keys = match slot {
             Action::Hotkey { keys } => keys,
+            Action::Discord {
+                command: Discord::Overlay,
+            } => &cfg.overlay_hotkey,
             Action::DiscordOverlayMouse { hotkey } => {
                 hotkey.as_ref().unwrap_or(&cfg.overlay_hotkey)
             }

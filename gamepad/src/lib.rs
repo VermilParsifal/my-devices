@@ -3,6 +3,7 @@ mod bindings;
 mod bridge;
 mod config;
 mod controller;
+mod discord;
 mod drivers;
 mod gui;
 mod hid;

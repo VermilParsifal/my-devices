@@ -5,6 +5,7 @@ edition = "2021"
 description = "Lightweight 1000 Hz 8BitDo Ultimate 2 Wireless D-Input -> ViGEm Xbox 360 bridge with extra button actions"
 
 [dependencies]
+windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility"] }
 vigem-rust = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

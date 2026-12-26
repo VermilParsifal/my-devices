@@ -108,6 +108,7 @@ pub fn spawn_bridge(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
         .spawn(move || {
             let (action_tx, action_rx) = mpsc::channel::<ActionJob>();
             let shared_worker = Arc::clone(&shared);
+            let discord = crate::discord::worker(shared.clone());
             // Slow overlay responses must not hold up input or the other actions.
             let (nv_tx, nv_rx) = mpsc::sync_channel(1);
             let overlay = shared.clone();
@@ -128,7 +129,13 @@ pub fn spawn_bridge(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
                 .name("u2bridge-actions".to_string())
                 .spawn(move || {
                     while let Ok(job) = action_rx.recv() {
-                        if let Action::NvidiaDirect { command } = job.action {
+                        if let Action::Discord { command } = job.action {
+                            if discord.try_send((command, job.cfg.overlay_hotkey)).is_err() {
+                                shared_worker.update_status(|s| {
+                                    s.last_note = Some("Discord занят, повтори нажатие".into())
+                                });
+                            }
+                        } else if let Action::NvidiaDirect { command } = job.action {
                             if nv_tx.try_send(command).is_err() {
                                 shared_worker.update_status(|s| {
                                     s.last_note = Some("NVIDIA занята, действие пропущено".into())

@@ -40,8 +40,11 @@ choices!(GameBar,&'static str,
     Mic=>"Микрофон при записи","Win+Alt+M";
 );
 choices!(Discord,&'static str,
-    Mute=>"Переключить микрофон","Ctrl+Shift+M";
-    Deafen=>"Переключить звук и микрофон","Ctrl+Shift+D";
+    Mute=>"Вкл. / выкл. микрофон","user-panel-mute";
+    Share=>"Демонстрация · выбрать источник","rtc-stream";
+    StopShare=>"Остановить демонстрацию","rtc-stream";
+    Overlay=>"Открыть / закрыть оверлей","";
+    Deafen=>"Вкл. / выкл. звук и микрофон","user-panel-deafen";
 );
 choices!(Media,&'static str,
     PlayPause=>"Воспроизведение / пауза","MediaPlayPause";

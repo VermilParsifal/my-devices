@@ -982,6 +982,7 @@ dependencies = [
  "serde",
  "serde_json",
  "vigem-rust",
+ "windows",
  "windows-sys 0.59.0",
 ]
 

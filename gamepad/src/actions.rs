@@ -43,12 +43,7 @@ pub fn execute_non_toggle(action: &Action, cfg: &Config) -> Option<String> {
             };
             send_hotkey(&keys).err()
         }
-        Action::Discord { command } => {
-            if !discord_is_active() {
-                return Some("Для этой команды открой окно Discord".into());
-            }
-            send_hotkey(command.code()).err()
-        }
+        Action::Discord { .. } => None,
         Action::GameBar { command } => send_hotkey(command.code()).err(),
         Action::Media { command } => send_hotkey(command.code()).err(),
         Action::Screenshot => {
@@ -87,14 +82,13 @@ pub fn execute_non_toggle(action: &Action, cfg: &Config) -> Option<String> {
     }
 }
 
-fn discord_is_active() -> bool {
+pub(crate) fn is_discord_window(window: windows_sys::Win32::Foundation::HWND) -> bool {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
     unsafe {
-        let window = GetForegroundWindow();
         let mut pid = 0;
         GetWindowThreadProcessId(window, &mut pid);
         let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
@@ -105,7 +99,7 @@ fn discord_is_active() -> bool {
         let mut len = path.len() as u32;
         let ok = QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len);
         CloseHandle(process);
-        if ok == 0 || window != GetForegroundWindow() {
+        if ok == 0 {
             return false;
         }
         let exe = PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
