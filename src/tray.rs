@@ -15,6 +15,9 @@ use crate::microphone::{Action, Client};
 use crate::monitors::{Command, WHEEL_STEP};
 use crate::panel::WheelTarget;
 pub(crate) const MIC_TOGGLE: u32 = WM_APP + 4;
+pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
+pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
+use crate::headset::audio::Change;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
 const SET_ENABLED: u32 = WM_APP + 2;
@@ -121,6 +124,7 @@ struct State {
     mic: Client,
     preview_mic: bool,
     owner: HWND,
+    audio_poll: std::time::Instant,
     context: Context,
     event_tx: Sender<Event>,
     monitor_tx: Sender<Command>,
@@ -135,10 +139,10 @@ struct State {
     panel: crate::panel::Panel,
     remainder: i32,
     target: Option<WheelTarget>,
-    volume_tx: Sender<i32>,
+    volume_tx: Sender<Change>,
     brightness_tx: Sender<u32>,
     brightness_rx: Receiver<u32>,
-    volume_rx: Receiver<u32>,
+    volume_rx: Receiver<(Option<u32>, bool)>,
 }
 
 thread_local! {
@@ -170,12 +174,14 @@ fn create_window(
         let (level_tx, level_rx) = mpsc::channel();
         let (brightness_tx, brightness_rx) = mpsc::channel();
         thread::spawn(move || {
-            use crate::headset::audio::{Change, update};
-            while let Ok(steps) = volume_rx.recv() {
-                if let Ok(crate::headset::audio::State::Active { volume, .. }) =
-                    update(false, Change::Step(steps))
-                {
-                    let _ = level_tx.send((volume * 100.).round() as u32);
+            use crate::headset::audio::{State, update};
+            while let Ok(change) = volume_rx.recv() {
+                if let Ok(State::Active { volume, mute, .. }) = update(false, change) {
+                    let preview =
+                        (!matches!(change, Change::Read)).then_some((volume * 100.).round() as u32);
+                    let _ = level_tx.send((preview, mute));
+                } else {
+                    let _ = level_tx.send((None, false));
                 }
             }
         });
@@ -184,6 +190,7 @@ fn create_window(
                 mic,
                 preview_mic: false,
                 owner: null_mut(),
+                audio_poll: std::time::Instant::now(),
                 context,
                 event_tx,
                 monitor_tx,
@@ -239,6 +246,14 @@ fn with_state<R>(action: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 impl State {
+    fn update_levels(&self) {
+        let audio = self
+            .volume_rx
+            .try_iter()
+            .reduce(|(previous, _), (preview, mute)| (preview.or(previous), mute));
+        self.panel
+            .feedback(audio, self.brightness_rx.try_iter().last());
+    }
     fn notify(&self, event: Event) {
         let _ = self.event_tx.send(event);
         self.context.request_repaint();
@@ -345,7 +360,7 @@ impl State {
                         Some(self.brightness_tx.clone()),
                     ))
                     .is_ok(),
-                WheelTarget::Volume => self.volume_tx.send(detents).is_ok(),
+                WheelTarget::Volume => self.volume_tx.send(Change::Step(detents)).is_ok(),
                 WheelTarget::Microphone => {
                     self.preview_mic = true;
                     self.mic.tx.send(Action::Step(detents)).is_ok()
@@ -370,10 +385,20 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        MIC_TOGGLE => {
-            with_state(|state| {
-                state.preview_mic = false;
-                let _ = state.mic.tx.send(Action::Toggle);
+        MIC_TOGGLE | SOUND_TOGGLE | LIGHT_TOGGLE => {
+            with_state(|state| match message {
+                LIGHT_TOGGLE => {
+                    let _ = state
+                        .monitor_tx
+                        .send(Command::Toggle(state.brightness_tx.clone()));
+                }
+                SOUND_TOGGLE => {
+                    let _ = state.volume_tx.send(Change::ToggleMute);
+                }
+                _ => {
+                    state.preview_mic = false;
+                    let _ = state.mic.tx.send(Action::Toggle);
+                }
             });
             unsafe {
                 SetTimer(window, FEEDBACK_TIMER, 40, None);
@@ -406,19 +431,13 @@ unsafe extern "system" fn window_proc(
                 state
                     .panel
                     .sync_mic(state.mic.status(), std::mem::take(&mut state.preview_mic));
-                state.panel.feedback(
-                    state.volume_rx.try_iter().last(),
-                    state.brightness_rx.try_iter().last(),
-                )
+                state.update_levels();
             });
         }
         WM_TIMER if wparam == RECT_TIMER => {
             with_state(|state| {
                 state.panel.sync_mic(state.mic.status(), false);
-                state.panel.feedback(
-                    state.volume_rx.try_iter().last(),
-                    state.brightness_rx.try_iter().last(),
-                );
+                state.update_levels();
                 if let Some(sample) = state
                     .watch
                     .as_ref()
@@ -431,7 +450,15 @@ unsafe extern "system" fn window_proc(
                     .headset
                     .as_mut()
                     .and_then(crate::headset::Watch::sample);
-                if state.panel.update_headset(level) {
+                let changed = state.panel.update_headset(level);
+                if state.added
+                    && level.is_some()
+                    && (changed || state.audio_poll.elapsed() >= std::time::Duration::from_secs(2))
+                {
+                    state.audio_poll = std::time::Instant::now();
+                    let _ = state.volume_tx.send(Change::Read);
+                }
+                if changed {
                     state.notify(Event::Headset(level));
                 }
                 if state.added {
@@ -586,6 +613,7 @@ mod tests {
             },
             preview_mic: false,
             owner: null_mut(),
+            audio_poll: std::time::Instant::now(),
             watch: None,
             headset: None,
             shared: None,
@@ -620,7 +648,7 @@ mod tests {
         assert!(state.route_wheel(Some(WheelTarget::Volume), 60));
         assert!(volume.try_recv().is_err());
         assert!(state.route_wheel(Some(WheelTarget::Volume), 180));
-        assert_eq!(volume.try_recv().unwrap(), 2);
+        assert!(matches!(volume.try_recv(), Ok(Change::Step(2))));
         assert!(commands.try_recv().is_err());
 
         assert!(state.wheel(icon, 60));

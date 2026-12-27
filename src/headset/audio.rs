@@ -23,6 +23,7 @@ pub enum Change {
     Volume(f32),
     Step(i32),
     Mute(bool),
+    ToggleMute,
     Channel(u32, f32),
 }
 
@@ -60,6 +61,7 @@ unsafe fn endpoint(flow: EDataFlow, change: Change) -> Result<State> {
                     vol.SetMasterVolumeLevelScalar((v + n as f32 * 0.02).clamp(0., 1.), null())?;
                 }
                 Change::Mute(m) => vol.SetMute(m, null())?,
+                Change::ToggleMute => vol.SetMute(!vol.GetMute()?.as_bool(), null())?,
                 Change::Channel(i, v) => vol.SetChannelVolumeLevelScalar(i, v, null())?,
             }
             let channels = if vol.GetChannelCount()? == 2 {

@@ -65,6 +65,7 @@ impl Strip {
 }
 
 thread_local! {
+    static MUTED:Cell<bool>=const{Cell::new(false)};
     static MIC:Cell<Option<(bool,u32)>>=const{Cell::new(None)};
     static MIC_PREVIEW:Cell<Option<Instant>>=const{Cell::new(None)};
     static LEVELS: Cell<[Option<(u32,Instant)>;2]> = const {Cell::new([None;2])};
@@ -108,11 +109,13 @@ impl Panel {
             }
         }
     }
-    pub fn feedback(&self, volume: Option<u32>, brightness: Option<u32>) {
+    pub fn feedback(&self, audio: Option<(Option<u32>, bool)>, brightness: Option<u32>) {
+        let changed = audio.is_some_and(|(_, mute)| MUTED.replace(mute) != mute);
+        let volume = audio.and_then(|(level, _)| level);
         let before = LEVELS.get();
         let now = Instant::now();
         let after = levels(before, [volume, brightness], now);
-        if before != after {
+        if before != after || changed {
             LEVELS.set(after);
             if !self.hwnd.is_null() {
                 unsafe {
@@ -267,10 +270,15 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut rect = zeroed();
                 GetClientRect(hwnd, &mut rect);
                 let x = lp as i16 as i32;
-                if Strip::current().zone(x, rect.right) == Some(WheelTarget::Microphone) {
+                if let Some(target) = Strip::current().zone(x, rect.right) {
+                    let message = match target {
+                        WheelTarget::Microphone => crate::tray::MIC_TOGGLE,
+                        WheelTarget::Volume => crate::tray::SOUND_TOGGLE,
+                        WheelTarget::Brightness => crate::tray::LIGHT_TOGGLE,
+                    };
                     let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                     if !owner.is_null() {
-                        PostMessageW(owner, crate::tray::MIC_TOGGLE, 0, 0);
+                        PostMessageW(owner, message, 0, 0);
                     }
                 }
             }
@@ -380,12 +388,18 @@ fn paint(hwnd: HWND) {
                 left + 30,
                 17,
                 w!("Segoe MDL2 Assets"),
-                0xe3caab,
+                if MUTED.get() { 0x777aff } else { 0xe3caab },
                 "\u{e7f6}",
             );
             let (color, text) = volume.map_or_else(
                 || (battery_color(headset), label(headset)),
-                |(v, _)| (0xf5d564, format!("{v}%")),
+                |(v, _)| {
+                    if MUTED.get() {
+                        (0x777aff, format!("{v}%"))
+                    } else {
+                        (0xf5d564, format!("{v}%"))
+                    }
+                },
             );
             draw(
                 left + 29,
@@ -527,16 +541,16 @@ fn taskbar_hit_test() {
                 ),
                 0
             );
-            assert_eq!(
-                PeekMessageW(
-                    &mut msg,
-                    panel.hwnd,
-                    crate::tray::MIC_TOGGLE,
-                    crate::tray::MIC_TOGGLE,
-                    PM_REMOVE
-                ) != 0,
-                i == 3
-            );
+            for (index, command) in [
+                (1, crate::tray::SOUND_TOGGLE),
+                (2, crate::tray::LIGHT_TOGGLE),
+                (3, crate::tray::MIC_TOGGLE),
+            ] {
+                assert_eq!(
+                    PeekMessageW(&mut msg, panel.hwnd, command, command, PM_REMOVE) != 0,
+                    i == index
+                );
+            }
         }
     }
     panel.remove();

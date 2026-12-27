@@ -310,7 +310,7 @@ impl Dashboard {
                     let note = match (self.tray_requested, self.tray_visible, self.tray_wheel) {
                         (false, _, _) => "Плашка и значок выключены",
                         (true, true, true) => {
-                            "Колесо регулирует HATOR и Fifine на 2%, яркость на 5%. Клик по микрофону переключает звук."
+                            "Клик по HATOR или Fifine переключает звук, по солнцу — 0% или 100%. Колесо регулирует уровень."
                         }
                         (true, true, false) => "Значок активен. Колесо недоступно в этой сессии",
                         (true, false, _) => "Значок пока недоступен",

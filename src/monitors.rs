@@ -54,6 +54,7 @@ pub enum Command {
     Refresh,
     Set { slot: usize, percent: u32 },
     Step(i32, Option<Sender<u32>>),
+    Toggle(Sender<u32>),
 }
 
 pub fn start(context: Context) -> (Sender<Command>, Receiver<Snapshot>) {
@@ -88,7 +89,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
         let wheel_on_old_snapshot = last_scan.elapsed() >= Duration::from_secs(20)
             && batch
                 .iter()
-                .any(|command| matches!(command, Command::Step(..)));
+                .any(|command| matches!(command, Command::Step(..) | Command::Toggle(_)));
         if refresh || wheel_on_old_snapshot {
             (displays, layout) = discover();
             presence = devices::scan();
@@ -110,6 +111,11 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
                     for percent in desired.iter_mut().flatten() {
                         *percent = (*percent as i32).saturating_add(delta).clamp(0, 100) as u32;
                     }
+                }
+                Command::Toggle(reply) => {
+                    feedback = Some(reply);
+                    let primary = layout.iter().find(|p| p.primary).and_then(|p| p.slot);
+                    toggle_brightness(&mut desired, primary);
                 }
                 Command::Refresh | Command::Devices => {}
             }
@@ -136,6 +142,30 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
     }
 }
 
+fn toggle_brightness(levels: &mut [Option<u32>; DISPLAY_COUNT], primary: Option<usize>) {
+    let monitors = &mut levels[..3];
+    let reference = primary
+        .and_then(|i| monitors.get(i))
+        .copied()
+        .flatten()
+        .or_else(|| monitors.iter().flatten().next().copied());
+    if let Some(current) = reference {
+        for level in monitors.iter_mut().flatten() {
+            *level = if current >= 50 { 0 } else { 100 };
+        }
+    }
+}
+
+#[test]
+fn toggle_syncs_monitors_and_leaves_tv_alone() {
+    let mut levels = [Some(5), Some(50), None, Some(74)];
+    toggle_brightness(&mut levels, Some(1));
+    assert_eq!(levels, [Some(0), Some(0), None, Some(74)]);
+    toggle_brightness(&mut levels, Some(3));
+    assert_eq!(levels, [Some(100), Some(100), None, Some(74)]);
+    toggle_brightness(&mut levels, None);
+    assert_eq!(levels, [Some(0), Some(0), None, Some(74)]);
+}
 impl Snapshot {
     fn panel_brightness(&self) -> Option<u32> {
         let primary = self.layout.iter().find(|p| p.primary).and_then(|p| p.slot);
