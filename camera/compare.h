@@ -3,7 +3,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 
-// A short-lived preview surface created by the elevated UI only while comparison is active.
+// A short-lived preview surface created by the elevated UI while comparison or local preview is active.
 // No full frames or unfiltered data go into shared output samples or the registry.
 namespace kiyo
 {
@@ -38,9 +38,11 @@ inline std::wstring surfaceName(const GUID &id)
 }
 struct Compare : Surface
 {
-    bool init()
+    const wchar_t *value = L"Compare";
+    GUID id{};
+    bool init(const wchar_t *entry = L"Compare")
     {
-        GUID id{};
+        value = entry;
         if (FAILED(CoCreateGuid(&id)))
             return false;
         PSECURITY_DESCRIPTOR sd = nullptr;
@@ -54,14 +56,19 @@ struct Compare : Surface
         LocalFree(sd);
         if (error == ERROR_ALREADY_EXISTS || !map())
             return false;
-        return RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"Compare", REG_BINARY, &id, sizeof(id)) ==
+        return RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, value, REG_BINARY, &id, sizeof(id)) ==
                ERROR_SUCCESS;
     }
     ~Compare()
     {
         if (view)
         {
-            RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"Compare");
+            GUID active{};
+            DWORD size = sizeof(active);
+            if (!RegGetValueW(HKEY_LOCAL_MACHINE, outputKey, value, RRF_RT_REG_BINARY, nullptr, &active,
+                              &size) &&
+                active == id)
+                RegDeleteKeyValueW(HKEY_LOCAL_MACHINE, outputKey, value);
             if (!InterlockedExchange(&view->busy, 1))
                 SecureZeroMemory(view->pixels, sizeof(view->pixels));
         }
@@ -71,37 +78,50 @@ struct Compare : Surface
 struct Publisher
 {
     std::wstring key;
-    void refresh()
+    void refresh(const wchar_t *entry = L"Compare")
     {
         GUID id{};
         DWORD size = sizeof(id);
-        if (RegGetValueW(HKEY_LOCAL_MACHINE, outputKey, L"Compare",
-                         RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY, nullptr, &id,
-                         &size) == ERROR_SUCCESS &&
+        if (RegGetValueW(HKEY_LOCAL_MACHINE, outputKey, entry, RRF_RT_REG_BINARY | RRF_SUBKEY_WOW6464KEY,
+                         nullptr, &id, &size) == ERROR_SUCCESS &&
             size == sizeof(id))
             key = surfaceName(id);
         else
             key.clear();
     }
-    void send(const BYTE *src, int w, int h)
+    bool connect(Surface &channel)
     {
         if (key.empty())
-            return;
-        Surface channel;
+            return false;
+
         channel.file = OpenFileMappingW(FILE_MAP_WRITE | READ_CONTROL, FALSE, key.c_str());
         if (!channel.file)
         {
             key.clear();
-            return;
+            return false;
         }
         PSID owner = nullptr;
         PSECURITY_DESCRIPTOR sd = nullptr;
         if (GetSecurityInfo(channel.file, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr,
                             nullptr, nullptr, &sd) != ERROR_SUCCESS)
-            return;
+            return false;
         bool allowed = owner && IsWellKnownSid(owner, WinBuiltinAdministratorsSid);
         LocalFree(sd);
-        if (!allowed || !channel.map())
+        return allowed && channel.map();
+    }
+    bool privatePreview()
+    {
+        refresh(L"LocalPreview");
+        Surface channel;
+        if (connect(channel))
+            return true;
+        key.clear();
+        return false;
+    }
+    void send(const BYTE *src, int w, int h)
+    {
+        Surface channel;
+        if (!connect(channel))
             return;
         auto v = channel.view;
         if (InterlockedExchange(&v->busy, 1))
@@ -123,7 +143,7 @@ struct Publisher
                 *dst++ = row[i + 1];
             }
         }
-        InterlockedExchange(&v->ready, 1);
+        InterlockedExchange(&v->ready, LONG(GetTickCount() | 1));
         InterlockedExchange(&v->busy, 0);
     }
 };

@@ -67,9 +67,12 @@ struct Media
             return hr_;                                                                                 \
     } while (0)
 #include "kiyo_h264.h"
-#include "kiyo_shared.h"
+
 #include "../camera/effects.h"
 #include "../camera/compare.h"
+#include "../camera/cover.h"
+extern "C" int kiyo_compare_read(kiyo::Compare *, BYTE *);
+#include "kiyo_shared.h"
 #include <commdlg.h>
 
 // Count samples delivered by the graph, independently of UI repaint speed.
@@ -569,7 +572,7 @@ extern "C" int kiyo_compare_read(kiyo::Compare *handle, BYTE *dst)
     auto v = handle->view;
     if (InterlockedExchange(&v->busy, 1))
         return 0;
-    bool ready = v->ready != 0;
+    bool ready = v->ready != 0 && DWORD(GetTickCount() - DWORD(v->ready) + 1) < 150;
     if (ready)
     {
         for (int y = 0; y < 450; y++)

@@ -46,9 +46,9 @@ struct Still
     std::vector<BYTE> pixels;
     bool active = false;
     bool available = false;
-    void refresh(int w, int h)
+    void refresh(int w, int h, bool force = false)
     {
-        active = covered();
+        active = force || covered();
         if (!active)
         {
             current = {};

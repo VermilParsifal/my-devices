@@ -15,8 +15,12 @@ struct SharedPreview final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSour
     // Only the preview worker reads these resampling coordinates.
     int sourceWidth = 0;
     std::vector<int> columns;
+    std::unique_ptr<kiyo::Compare> local;
     HRESULT open()
     {
+        local = std::make_unique<kiyo::Compare>();
+        if (!local->init(L"LocalPreview"))
+            return E_ACCESSDENIED;
         ComPtr<IMFActivate> a;
         std::wstring link;
         TRY(findCamera(false, &a, link));
@@ -37,6 +41,7 @@ struct SharedPreview final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSour
             reader.Swap(old);
             latest.Reset();
         }
+        local.reset();
         if (old)
             old->Flush(MF_SOURCE_READER_ALL_STREAMS);
         if (source)
@@ -98,6 +103,15 @@ struct SharedPreview final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSour
             return S_FALSE;
         if (w <= 0 || h <= 0 || w > 4096 || h > 2160)
             return E_INVALIDARG;
+        // Never show the public cover in the local preview. The private
+        // surface is fed only while the public outputs are masked.
+        if (local && w == 800 && h == 450)
+        {
+            if (kiyo_compare_read(local.get(), dst))
+                return S_OK;
+            if (local->view->busy || kiyo::covered())
+                return S_FALSE;
+        }
         if (sourceWidth != m.width || columns.size() != size_t(w))
         {
             columns.resize(w);
