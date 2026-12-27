@@ -28,15 +28,17 @@ struct Counted
     }
 };
 
-static bool unlocked()
+static bool unlocked(DWORD console)
 {
+    if (console == 0xffffffff || console != WTSGetActiveConsoleSessionId())
+        return false;
     LPWSTR raw = nullptr;
     DWORD n = 0;
-    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, WTSGetActiveConsoleSessionId(),
+    if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, console,
                                      WTSSessionInfoEx, &raw, &n))
         return false;
     auto info = reinterpret_cast<WTSINFOEXW *>(raw);
-    bool ok = n >= sizeof(*info) && info->Level == 1 &&
+    bool ok = n >= sizeof(*info) && info->Level == 1 && info->Data.WTSInfoExLevel1.SessionState == WTSActive &&
               info->Data.WTSInfoExLevel1.SessionFlags == WTS_SESSIONSTATE_UNLOCK;
     WTSFreeMemory(raw);
     return ok;
@@ -126,7 +128,19 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
     std::thread controller;
     std::condition_variable wake;
     bool closing = false;
+    DWORD console = 0xffffffff;
     bool showStill = false;
+    bool suspended = false;
+    bool recovering = false;
+    void beginStill()
+    {
+        if (showStill)
+            return;
+        showStill = true;
+        due = MFGetSystemTime();
+        nextStillCheck = 0;
+        schedule(1);
+    }
     PTP_TIMER clock = nullptr;
     LONGLONG due = 0;
     ULONGLONG nextStillCheck = 0;
@@ -173,7 +187,8 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
         if (!requested())
             return S_OK;
         auto now = GetTickCount64();
-        if (now >= nextStillCheck)
+        const bool black = suspended || (recovering && !masked);
+        if (!black && now >= nextStillCheck)
         {
             // Keep the last cover while the sensor warms up.
             if (kiyo::covered() || still.pixels.empty())
@@ -182,13 +197,20 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
             nextStillCheck = now + 100;
         }
         const DWORD size = width * height * 3 / 2;
-        if (still.pixels.size() != size)
+        if (!black && still.pixels.size() != size)
             return E_UNEXPECTED;
         ComPtr<IMFMediaBuffer> data;
         TRY(MFCreateMemoryBuffer(size, &data));
         BYTE *pixels = nullptr;
         TRY(data->Lock(&pixels, nullptr, nullptr));
-        memcpy(pixels, still.pixels.data(), size);
+        if (black)
+        {
+            // Limited-range NV12 black, independent of the user's selected image.
+            memset(pixels, 16, width * height);
+            memset(pixels + width * height, 128, size - width * height);
+        }
+        else
+            memcpy(pixels, still.pixels.data(), size);
         TRY(data->Unlock());
         TRY(data->SetCurrentLength(size));
 
@@ -225,23 +247,6 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
         ULONGLONG retryAt = 0;
         while (!closing)
         {
-            if (!unlocked())
-                failure = E_ACCESSDENIED;
-            if (reader && GetTickCount64() - lastFrame > 5000)
-                captureError = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-            if (FAILED(captureError))
-            {
-                if (!showStill)
-                    failure = captureError;
-                else
-                {
-                    // A slow USB restart must not tear down the virtual outputs.
-                    releaseReader(lock);
-                    captureError = S_OK;
-                    retryAt = GetTickCount64() + 1000;
-                    continue;
-                }
-            }
             if (FAILED(failure))
             {
                 for (auto &[q, tokens] : queues)
@@ -250,6 +255,25 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                     tokens.clear();
                 }
                 break;
+            }
+            // Keep the virtual clocks and outstanding tokens alive across Win+L
+            // and temporary USB loss. Only the original console may resume.
+            suspended = !unlocked(console);
+            if (reader && GetTickCount64() - lastFrame > 5000)
+                captureError = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            if (suspended || FAILED(captureError))
+            {
+                recovering = true;
+                beginStill();
+                if (reader || input)
+                    releaseReader(lock);
+                retryAt = suspended ? 0 : GetTickCount64() + 1000;
+                captureError = S_OK;
+                if (suspended)
+                {
+                    wake.wait_for(lock, std::chrono::milliseconds(100), [&] { return closing; });
+                    continue;
+                }
             }
             masked = kiyo::covered();
             bool local = false;
@@ -265,13 +289,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
             }
             if (masked)
             {
-                if (!showStill)
-                {
-                    showStill = true;
-                    due = MFGetSystemTime();
-                    nextStillCheck = 0;
-                    schedule(1);
-                }
+                beginStill();
                 if (!local && reader)
                     releaseReader(lock);
             }
@@ -301,7 +319,8 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
     HRESULT failure = S_OK, captureError = S_OK;
     HRESULT start(IMFAttributes *physical, IMFMediaType *desired, IMFMediaEventQueue *queue)
     {
-        if (!unlocked())
+        console = WTSGetActiveConsoleSessionId();
+        if (!unlocked(console))
             return E_ACCESSDENIED;
         UINT32 w, h, f, d;
         TRY(MFGetAttributeSize(desired, MF_MT_FRAME_SIZE, &w, &h));
@@ -370,6 +389,8 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
         std::lock_guard lock(mutex);
         if (closing)
             return S_OK;
+        if (!unlocked(console))
+            return E_ACCESSDENIED;
         autofocus.arm(input.Get());
         session = callback.Get();
         reader = r;
@@ -418,6 +439,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
             return MF_E_VIDEO_RECORDING_DEVICE_INVALIDATED;
         if (sample)
         {
+            recovering = false;
             lastFrame = GetTickCount64();
             // Keep at most three decoded samples. A pending request always gets the newest.
             auto &slot = slots[next++ % 3];

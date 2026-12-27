@@ -118,13 +118,75 @@ HRESULT independent()
     puts("three controllers OK; remaining outputs survived");
     return S_OK;
 }
+// Observe one already-open stream across a real lock or USB cycle.
+// Only transitions and counts are printed. The previous sample is compared only in memory.
+HRESULT recovery(int output, int seconds)
+{
+    if (output < 1 || output > 3 || seconds < 1 || seconds > 180)
+        return E_INVALIDARG;
+    auto [height, rate] = formats[outputSettings() & 3];
+    Client client;
+    TRY(client.open(false, height, rate, false,
+                    output == 1 ? title : output == 2 ? L"Virtual Kiyo 2" : L"Virtual Kiyo 3"));
+    const DWORD y = height * 16 / 9 * height;
+    const auto start = GetTickCount64();
+    int previous = -1, count = 0, phase = 0;
+    std::vector<BYTE> last(y * 3 / 2);
+    unsigned changes = 0, resumed = 0;
+    while (GetTickCount64() - start < seconds * 1000ULL)
+    {
+        DWORD flags = 0;
+        ComPtr<IMFSample> sample;
+        TRY(client.reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, &flags,
+                                      nullptr, &sample));
+        if (flags & (MF_SOURCE_READERF_ERROR | MF_SOURCE_READERF_ENDOFSTREAM))
+            return E_FAIL;
+        if (!sample)
+            continue;
+        ComPtr<IMFMediaBuffer> data;
+        TRY(sample->ConvertToContiguousBuffer(&data));
+        DWORD size;
+        BYTE *p;
+        TRY(data->Lock(&p, nullptr, &size));
+        bool black = size == y * 3 / 2 &&
+                     std::all_of(p, p + y, [](BYTE v) { return v == 16; }) &&
+                     std::all_of(p + y, p + size, [](BYTE v) { return v == 128; });
+        if (size == last.size() && !black && phase == 3)
+        {
+            if (resumed && memcmp(p, last.data(), size))
+                ++changes;
+            memcpy(last.data(), p, size);
+            ++resumed;
+        }
+        TRY(data->Unlock());
+        if (size != y * 3 / 2)
+            return MF_E_INVALIDMEDIATYPE;
+        if (previous != int(black))
+        {
+            previous = black;
+            printf("%llu ms %s frame %d\n", GetTickCount64() - start,
+                   black ? "black" : "nonblack", count);
+            fflush(stdout);
+            if (phase < 3 && black == (phase == 1))
+                ++phase;
+        }
+        ++count;
+        if (phase == 3 && resumed >= rate * 15)
+        {
+            printf("resumed %u frames, %u changes\n", resumed, changes);
+            return changes ? S_OK : E_FAIL;
+        }
+    }
+    return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+}
 int main(int argc, char **argv)
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
-    if (argc == 2 && std::string(argv[1]) == "independent")
+    const bool recover = argc == 4 && !strcmp(argv[1], "recovery");
+    if (recover || (argc == 2 && std::string(argv[1]) == "independent"))
     {
-        auto hr = independent();
+        auto hr = recover ? recovery(atoi(argv[2]), atoi(argv[3])) : independent();
         printf("result %08lx\n", hr);
         MFShutdown();
         CoUninitialize();

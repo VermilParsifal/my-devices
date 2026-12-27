@@ -13,10 +13,8 @@ inline HRESULT virtualRegistration(const wchar_t *link, bool legacy = false, con
     else
     {
         hr = camera->SetString(clsid, link);
-        // Only the primary has an OS-level hardware association. Associating
-        // every output makes Windows preempt the other controllers.
-        if (SUCCEEDED(hr) && !wcscmp(name, title))
-            hr = camera->AddDeviceSourceInfo(link);
+        // All outputs keep the exact Kiyo path. An OS device association
+        // invalidates the virtual stream as soon as USB is unplugged.
         if (SUCCEEDED(hr))
             hr = camera->Start(nullptr);
     }
