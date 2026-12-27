@@ -418,6 +418,64 @@ fn battery_color(sample: Option<Battery>) -> u32 {
     }
     color
 }
+fn dock_pixels(size: u32) -> image::RgbaImage {
+    let mut icon = image::load_from_memory(include_bytes!("../assets/pad-dock.png"))
+        .expect("embedded dock icon")
+        .resize_exact(size, size, image::imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    for pixel in icon.pixels_mut() {
+        pixel.0.swap(0, 2); // Win32 DIB uses BGRA.
+    }
+    icon
+}
+
+fn draw_dock(dc: HDC, width: i32, height: i32, size: i32) {
+    thread_local! {
+        static CACHE: std::cell::RefCell<image::RgbaImage> = Default::default();
+    }
+    let size = size.min(width).min(height);
+    if size <= 0 {
+        return;
+    }
+    CACHE.with_borrow_mut(|icon| {
+        if icon.width() != size as u32 {
+            *icon = dock_pixels(size as u32);
+        }
+        let mut info: BITMAPINFO = unsafe { zeroed() };
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        unsafe {
+            SetDIBitsToDevice(
+                dc,
+                (width - size) / 2,
+                (height - size) / 2,
+                size as u32,
+                size as u32,
+                0,
+                0,
+                0,
+                size as u32,
+                icon.as_ptr().cast(),
+                &info,
+                DIB_RGB_COLORS,
+            );
+        }
+    });
+}
+
+#[test]
+fn dock_icon_matches_panel_at_common_scales() {
+    for size in [24, 30, 36, 48] {
+        let icon = dock_pixels(size);
+        assert_eq!(icon.get_pixel(0, 0).0, [0x31, 0x26, 0x1b, 255]);
+        let row = size * 19 / 24;
+        assert!(icon.get_pixel(size / 2, row)[0] < icon.get_pixel(size / 6, row)[0]);
+    }
+}
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = zeroed();
@@ -521,27 +579,7 @@ fn paint(hwnd: HWND) {
         if strip.pad == PadState::Receiver {
             // A controller resting on a cradle. The receiver alone cannot
             // distinguish docking from switching off the controller.
-            draw(
-                0,
-                CONTROL_WIDTH,
-                18,
-                w!("Segoe MDL2 Assets"),
-                ICON,
-                "\u{e7fc}",
-            );
-            SetDCBrushColor(dc, ICON);
-            RoundRect(dc, px(11), px(23), px(33), px(26), px(3), px(3));
-            SetDCBrushColor(dc, 0x31261b);
-            FillRect(
-                dc,
-                &RECT {
-                    left: px(13),
-                    top: px(23),
-                    right: px(31),
-                    bottom: px(24),
-                },
-                brush,
-            );
+            draw_dock(dc, px(CONTROL_WIDTH), r.bottom, px(24));
         } else if strip.pad == PadState::Connected(None) {
             draw(
                 0,
