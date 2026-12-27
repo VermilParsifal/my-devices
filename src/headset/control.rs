@@ -317,6 +317,18 @@ mod tests {
     }
     #[test]
     #[ignore = "requires a powered HATOR headset"]
+    fn live_direct_charge() {
+        unsafe { crate::headset::RoInitialize(crate::headset::RO_INIT_MULTITHREADED) }.unwrap();
+        let reply = Link::connect().and_then(|mut link| link.request(0xc1, &[255; 4]));
+        unsafe { crate::headset::RoUninitialize() };
+        let mut group = vec![255];
+        group.extend(reply.unwrap());
+        let percent = attr(&group, 0).unwrap()[0] & 0x7f;
+        assert!(percent <= 100);
+        println!("Direct HATOR charge: {percent}%");
+    }
+    #[test]
+    #[ignore = "requires a powered HATOR headset"]
     fn live_read() {
         let s = execute(Action::Read, None).unwrap();
         println!("EQ {} ANC {}", s.eq, s.anc);

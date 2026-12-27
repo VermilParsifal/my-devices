@@ -13,7 +13,9 @@ use crate::monitors::{
     self, Command, DISPLAY_LABELS, DISPLAY_NAMES, Placement, Snapshot, WHEEL_STEP,
 };
 use crate::tray::{Event, Tray};
+mod fifine;
 mod headphones;
+use crate::microphone;
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 32);
 const SURFACE: Color32 = Color32::from_rgb(24, 35, 47);
@@ -31,10 +33,13 @@ enum Page {
     Devices,
     Displays,
     Headset,
+    Microphone,
     Gamepad,
 }
 
 pub struct Dashboard {
+    mic: microphone::Client,
+    meter_at: Instant,
     headset: Option<crate::battery::Battery>,
     headphones: headphones::SettingsPage,
     gamepad: gamepad::Gamepad,
@@ -66,13 +71,17 @@ impl Dashboard {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .is_none_or(|value| value.trim() != "0");
         let gamepad = gamepad::Gamepad::new();
+        let mic = microphone::Client::start(context.clone());
         let (tray, events) = Tray::start(
             context.clone(),
+            mic.clone(),
             monitor_tx.clone(),
             tray_requested,
             gamepad.shared.clone(),
         );
         let mut app = Self {
+            mic,
+            meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
             gamepad,
@@ -294,14 +303,14 @@ impl Dashboard {
                 sun(ui.painter(), rect.center(), 5.0, SUN);
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Панель задач · 8BitDo, HATOR и яркость")
+                        RichText::new("Панель задач · 8BitDo, HATOR, яркость и Fifine")
                             .strong()
                             .color(TEXT),
                     );
                     let note = match (self.tray_requested, self.tray_visible, self.tray_wheel) {
                         (false, _, _) => "Плашка и значок выключены",
                         (true, true, true) => {
-                            "Колесо над наушниками меняет громкость HATOR на 2%, над солнцем — яркость на 5%"
+                            "Колесо регулирует HATOR и Fifine на 2%, яркость на 5%. Клик по микрофону переключает звук."
                         }
                         (true, true, false) => "Значок активен. Колесо недоступно в этой сессии",
                         (true, false, _) => "Значок пока недоступен",
@@ -315,7 +324,7 @@ impl Dashboard {
                             egui::Checkbox::new(&mut self.tray_requested, "Показывать"),
                         )
                         .on_hover_text(
-                            "Заряд 8BitDo в режимах D-Input и XInput. Прочерк означает, что данных нет.",
+                            "Секции 8BitDo и HATOR скрываются, когда нет свежих данных о заряде.",
                         )
                         .changed()
                     {
@@ -383,8 +392,12 @@ impl Dashboard {
                     width,
                     battery,
                     self.headphones.preset(),
+                    self.mic.status(),
                 ) {
-                    if matches!(DEVICES[index].kind, Kind::Headset) {
+                    if matches!(DEVICES[index].kind, Kind::Microphone) {
+                        self.page = Page::Microphone;
+                        let _ = self.mic.tx.send(microphone::Action::Refresh);
+                    } else if matches!(DEVICES[index].kind, Kind::Headset) {
                         self.page = Page::Headset;
                         self.headphones.refresh(ui.ctx());
                     } else {
@@ -478,7 +491,7 @@ impl eframe::App for Dashboard {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if (matches!(self.page, Page::Displays | Page::Headset)
+        if (matches!(self.page, Page::Displays | Page::Headset | Page::Microphone)
             || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -488,6 +501,7 @@ impl eframe::App for Dashboard {
             Page::Devices => "device-dashboard",
             Page::Displays => "display-settings",
             Page::Headset => "headset-settings",
+            Page::Microphone => "microphone-settings",
             Page::Gamepad => {
                 if !self.hidden
                     && self.gamepad.show(
@@ -522,6 +536,13 @@ impl eframe::App for Dashboard {
                                     self.device_section(ui, 7..DEVICES.len(), "Компьютер", false);
                                 }
                                 Page::Displays => self.display_settings(ui),
+                                Page::Microphone => {
+                                    if !self.hidden
+                                        && fifine::show(ui, &self.mic, &mut self.meter_at)
+                                    {
+                                        self.back_to_devices()
+                                    }
+                                }
                                 Page::Headset => {
                                     if !self.hidden && self.headphones.show(ui, self.headset) {
                                         self.back_to_devices()
@@ -693,6 +714,7 @@ fn device_card(
     width: f32,
     battery: Option<crate::battery::Battery>,
     preset: Option<&str>,
+    mic: microphone::Status,
 ) -> bool {
     let card = panel().show(ui, |ui| {
         ui.set_width(width - 28.0);
@@ -741,13 +763,19 @@ fn device_card(
                 _ => {}
             }
             ui.label(RichText::new(label).size(11.0).color(MUTED));
+        } else if matches!(device.kind, Kind::Microphone) {
+            let (text, color) = fifine::summary(mic);
+            ui.label(RichText::new(text).size(11.).color(color));
         } else if !device.detail.is_empty() {
             ui.label(RichText::new(device.detail).size(11.0).color(MUTED));
         } else {
             ui.add_space(14.0);
         }
     });
-    if !matches!(device.kind, Kind::Gamepad | Kind::Headset) {
+    if !matches!(
+        device.kind,
+        Kind::Gamepad | Kind::Headset | Kind::Microphone
+    ) {
         return false;
     }
     let rect = card.response.rect;
@@ -983,7 +1011,7 @@ mod tests {
     use super::*;
     #[test]
     fn interactive_device_cards_open_settings() {
-        for (index, expected) in [(2, true), (3, true), (0, false)] {
+        for (index, expected) in [(2, true), (3, true), (4, true), (0, false)] {
             let ctx = Context::default();
             let mut clicked = false;
             for pressed in [None, Some(true), Some(false)] {
@@ -1002,7 +1030,15 @@ mod tests {
                     });
                 }
                 let mut output = ctx.run_ui(input, |ui| {
-                    clicked |= device_card(ui, &DEVICES[index], Presence::Absent, 260., None, None);
+                    clicked |= device_card(
+                        ui,
+                        &DEVICES[index],
+                        Presence::Absent,
+                        260.,
+                        None,
+                        None,
+                        microphone::Status::Missing,
+                    );
                 });
                 output.textures_delta.clear();
             }

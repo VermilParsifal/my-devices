@@ -11,8 +11,10 @@ use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
+use crate::microphone::{Action, Client};
 use crate::monitors::{Command, WHEEL_STEP};
 use crate::panel::WheelTarget;
+pub(crate) const MIC_TOGGLE: u32 = WM_APP + 4;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
 const SET_ENABLED: u32 = WM_APP + 2;
@@ -59,6 +61,7 @@ pub struct Tray {
 impl Tray {
     pub fn start(
         context: Context,
+        mic: Client,
         monitor_tx: Sender<Command>,
         enabled: bool,
         shared: std::sync::Arc<gamepad::SharedState>,
@@ -68,7 +71,7 @@ impl Tray {
         let worker = thread::Builder::new()
             .name("notification-icon".into())
             .spawn(move || {
-                let window = create_window(context, event_tx, monitor_tx, enabled, shared);
+                let window = create_window(context, event_tx, monitor_tx, enabled, shared, mic);
                 let _ = window_tx.send(window as usize);
                 if window.is_null() {
                     return;
@@ -115,6 +118,8 @@ pub fn show_running_instance() {
 }
 
 struct State {
+    mic: Client,
+    preview_mic: bool,
     owner: HWND,
     context: Context,
     event_tx: Sender<Event>,
@@ -146,6 +151,7 @@ fn create_window(
     monitor_tx: Sender<Command>,
     enabled: bool,
     shared: std::sync::Arc<gamepad::SharedState>,
+    mic: Client,
 ) -> HWND {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -175,6 +181,8 @@ fn create_window(
         });
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(State {
+                mic,
+                preview_mic: false,
                 owner: null_mut(),
                 context,
                 event_tx,
@@ -338,6 +346,10 @@ impl State {
                     ))
                     .is_ok(),
                 WheelTarget::Volume => self.volume_tx.send(detents).is_ok(),
+                WheelTarget::Microphone => {
+                    self.preview_mic = true;
+                    self.mic.tx.send(Action::Step(detents)).is_ok()
+                }
             }
     }
 }
@@ -358,6 +370,15 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        MIC_TOGGLE => {
+            with_state(|state| {
+                state.preview_mic = false;
+                let _ = state.mic.tx.send(Action::Toggle);
+            });
+            unsafe {
+                SetTimer(window, FEEDBACK_TIMER, 40, None);
+            }
+        }
         CALLBACK => match (lparam as u32) & 0xFFFF {
             WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => {
                 with_state(|state| state.notify(Event::Show));
@@ -382,6 +403,9 @@ unsafe extern "system" fn window_proc(
                 KillTimer(window, FEEDBACK_TIMER);
             }
             with_state(|state| {
+                state
+                    .panel
+                    .sync_mic(state.mic.status(), std::mem::take(&mut state.preview_mic));
                 state.panel.feedback(
                     state.volume_rx.try_iter().last(),
                     state.brightness_rx.try_iter().last(),
@@ -390,6 +414,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam == RECT_TIMER => {
             with_state(|state| {
+                state.panel.sync_mic(state.mic.status(), false);
                 state.panel.feedback(
                     state.volume_rx.try_iter().last(),
                     state.brightness_rx.try_iter().last(),
@@ -426,6 +451,7 @@ unsafe extern "system" fn window_proc(
                 KillTimer(window, DEVICE_TIMER);
             }
             with_state(|state| {
+                let _ = state.mic.tx.send(Action::Refresh);
                 if let Some(watch) = &state.watch {
                     watch.refresh();
                 }
@@ -552,7 +578,13 @@ mod tests {
         let (brightness_tx, brightness_rx) = mpsc::channel();
         let (event_tx, _) = mpsc::channel();
         let (monitor_tx, commands) = mpsc::channel();
+        let (tx, mic_rx) = mpsc::channel();
         let mut state = State {
+            mic: Client {
+                tx,
+                latest: Default::default(),
+            },
+            preview_mic: false,
             owner: null_mut(),
             watch: None,
             headset: None,
@@ -580,6 +612,10 @@ mod tests {
         };
         let icon = POINT { x: 30, y: 80 };
         let outside = POINT { x: 40, y: 80 };
+        assert!(state.route_wheel(Some(WheelTarget::Microphone), -240));
+        assert_eq!(mic_rx.try_recv().unwrap(), Action::Step(-2));
+        assert!(volume.try_recv().is_err());
+        assert!(commands.try_recv().is_err());
         assert!(state.wheel(icon, 60));
         assert!(state.route_wheel(Some(WheelTarget::Volume), 60));
         assert!(volume.try_recv().is_err());

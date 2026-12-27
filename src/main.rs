@@ -5,6 +5,7 @@ mod dashboard;
 mod devices;
 mod headset;
 mod icon;
+mod microphone;
 mod monitors;
 mod panel;
 mod tray;

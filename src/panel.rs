@@ -12,31 +12,61 @@ use windows_sys::core::w;
 
 const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
 const KEY: u32 = 0xff00ff;
-const WIDTH: i32 = 194;
-const HEADSET_DIVIDER: i32 = 75;
-const SUN_DIVIDER: i32 = 150;
+const BATTERY_WIDTH: i32 = 75;
+const CONTROL_WIDTH: i32 = 44;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelTarget {
     Volume,
     Brightness,
+    Microphone,
 }
 
-fn scaled(x: i32, width: i32) -> i32 {
-    (x * width + WIDTH / 2) / WIDTH
+struct Strip {
+    headset: Option<i32>,
+    sun: i32,
+    mic: i32,
+    width: i32,
 }
-fn zone(x: i32, width: i32) -> Option<WheelTarget> {
-    let px = |n| scaled(n, width);
-    if (px(HEADSET_DIVIDER + 1)..px(SUN_DIVIDER)).contains(&x) {
-        Some(WheelTarget::Volume)
-    } else if (px(SUN_DIVIDER + 1)..width).contains(&x) {
-        Some(WheelTarget::Brightness)
-    } else {
-        None
+impl Strip {
+    fn new(pad: bool, headset: bool) -> Self {
+        let start = i32::from(pad) * BATTERY_WIDTH;
+        let sun = start + i32::from(headset) * BATTERY_WIDTH;
+        let mic = sun + CONTROL_WIDTH;
+        Self {
+            headset: headset.then_some(start),
+            sun,
+            mic,
+            width: mic + CONTROL_WIDTH,
+        }
+    }
+    fn current() -> Self {
+        Self::new(SAMPLE.get().is_some(), HEADSET.get().is_some())
+    }
+    fn scaled(&self, x: i32, width: i32) -> i32 {
+        (x * width + self.width / 2) / self.width
+    }
+    fn zone(&self, x: i32, width: i32) -> Option<WheelTarget> {
+        let px = |n| self.scaled(n, width);
+        let start = |n| px(n + i32::from(n > 0));
+        if self
+            .headset
+            .is_some_and(|h| (start(h)..px(self.sun)).contains(&x))
+        {
+            Some(WheelTarget::Volume)
+        } else if (start(self.sun)..px(self.mic)).contains(&x) {
+            Some(WheelTarget::Brightness)
+        } else if (start(self.mic)..width).contains(&x) {
+            Some(WheelTarget::Microphone)
+        } else {
+            None
+        }
     }
 }
 
 thread_local! {
+    static MIC:Cell<Option<(bool,u32)>>=const{Cell::new(None)};
+    static MIC_PREVIEW:Cell<Option<Instant>>=const{Cell::new(None)};
     static LEVELS: Cell<[Option<(u32,Instant)>;2]> = const {Cell::new([None;2])};
     static PHASE:Cell<gamepad::BridgePhase>=const{Cell::new(gamepad::BridgePhase::WaitingController)};
     static SAMPLE: Cell<Option<Battery>> = const { Cell::new(None) };
@@ -57,6 +87,27 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 impl Panel {
+    pub fn sync_mic(&self, status: crate::microphone::Status, preview: bool) {
+        let value = match status {
+            crate::microphone::Status::Active(r) => Some((r.muted, r.percent)),
+            _ => None,
+        };
+        let old = MIC.replace(value);
+        let before = MIC_PREVIEW.get();
+        let after = if preview && value.is_some() {
+            Some(Instant::now())
+        } else if old.map(|m| m.0) != value.map(|m| m.0) {
+            None
+        } else {
+            before.filter(|at| at.elapsed() < Duration::from_secs(2))
+        };
+        MIC_PREVIEW.set(after);
+        if (old != value || before != after) && !self.hwnd.is_null() {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
+        }
+    }
     pub fn feedback(&self, volume: Option<u32>, brightness: Option<u32>) {
         let before = LEVELS.get();
         let now = Instant::now();
@@ -76,7 +127,7 @@ impl Panel {
         if !(r.top..r.bottom).contains(&point.y) || unsafe { WindowFromPoint(point) != self.hwnd } {
             return None;
         }
-        zone(point.x - r.left, r.right - r.left)
+        Strip::current().zone(point.x - r.left, r.right - r.left)
     }
 
     pub fn remove(&mut self) {
@@ -108,7 +159,7 @@ impl Panel {
                 return;
             };
             let dpi = GetDpiForWindow(bar) as i32;
-            let width = WIDTH * dpi / 96;
+            let width = Strip::new(self.sample.is_some(), self.headset.is_some()).width * dpi / 96;
             let height = (32 * dpi / 96).min(area.bottom - area.top);
             let x = edge.left - area.left - width - 4 * dpi / 96;
             let y = (area.bottom - area.top - height) / 2;
@@ -197,7 +248,7 @@ impl Panel {
             SAMPLE.set(sample);
             HEADSET.set(self.headset);
             let title = format!(
-                "8BitDo {} · HATOR {} · Яркость",
+                "8BitDo {} · HATOR {} · Яркость · Fifine Q6T",
                 label(sample),
                 label(self.headset)
             );
@@ -212,7 +263,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     unsafe {
         match msg {
             WM_PAINT => paint(hwnd),
-            WM_LBUTTONUP | WM_RBUTTONUP => {
+            WM_LBUTTONUP => {
+                let mut rect = zeroed();
+                GetClientRect(hwnd, &mut rect);
+                let x = lp as i16 as i32;
+                if Strip::current().zone(x, rect.right) == Some(WheelTarget::Microphone) {
+                    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                    if !owner.is_null() {
+                        PostMessageW(owner, crate::tray::MIC_TOGGLE, 0, 0);
+                    }
+                }
+            }
+            WM_RBUTTONUP => {
                 let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                 if !owner.is_null() {
                     PostMessageW(owner, crate::tray::CALLBACK, 0, msg as isize);
@@ -243,7 +305,8 @@ fn paint(hwnd: HWND) {
         let dc = BeginPaint(hwnd, &mut ps);
         let mut r: RECT = zeroed();
         GetClientRect(hwnd, &mut r);
-        let px = |n: i32| scaled(n, r.right);
+        let strip = Strip::current();
+        let px = |n: i32| strip.scaled(n, r.right);
         let saved = SaveDC(dc);
         let brush = GetStockObject(DC_BRUSH);
         SelectObject(dc, brush);
@@ -299,35 +362,47 @@ fn paint(hwnd: HWND) {
             WaitingController if sample.is_some() => 0xe3caab,
             WaitingController => 0xb3a394,
         };
-        draw(4, 30, 18, w!("Segoe MDL2 Assets"), icon_color, "\u{e7fc}");
-        draw(
-            29,
-            73,
-            14,
-            w!("Segoe UI Semibold"),
-            battery_color(sample),
-            &label(sample),
-        );
-        draw(
-            78,
-            105,
-            17,
-            w!("Segoe MDL2 Assets"),
-            if headset.is_some() {
-                0xe3caab
-            } else {
-                0xb3a394
-            },
-            "\u{e7f6}",
-        );
+        if sample.is_some() {
+            draw(4, 30, 18, w!("Segoe MDL2 Assets"), icon_color, "\u{e7fc}");
+            draw(
+                29,
+                73,
+                14,
+                w!("Segoe UI Semibold"),
+                battery_color(sample),
+                &label(sample),
+            );
+        }
         let [volume, brightness] = LEVELS.get();
-        let (color, text) = volume.map_or_else(
-            || (battery_color(headset), label(headset)),
-            |(v, _)| (0xf5d564, format!("{v}%")),
-        );
-        draw(104, 148, 14, w!("Segoe UI Semibold"), color, &text);
+        if let Some(left) = strip.headset {
+            draw(
+                left + 3,
+                left + 30,
+                17,
+                w!("Segoe MDL2 Assets"),
+                0xe3caab,
+                "\u{e7f6}",
+            );
+            let (color, text) = volume.map_or_else(
+                || (battery_color(headset), label(headset)),
+                |(v, _)| (0xf5d564, format!("{v}%")),
+            );
+            draw(
+                left + 29,
+                left + 73,
+                14,
+                w!("Segoe UI Semibold"),
+                color,
+                &text,
+            );
+        }
         SetDCBrushColor(dc, 0x594837);
-        for x in [HEADSET_DIVIDER, SUN_DIVIDER] {
+        for x in strip
+            .headset
+            .into_iter()
+            .chain([strip.sun, strip.mic])
+            .filter(|x| *x > 0)
+        {
             FillRect(
                 dc,
                 &RECT {
@@ -341,8 +416,8 @@ fn paint(hwnd: HWND) {
         }
         if let Some((v, _)) = brightness {
             draw(
-                151,
-                WIDTH,
+                strip.sun + 1,
+                strip.mic,
                 14,
                 w!("Segoe UI Semibold"),
                 0x79ceff,
@@ -350,12 +425,36 @@ fn paint(hwnd: HWND) {
             );
         } else {
             draw(
-                151,
-                WIDTH,
+                strip.sun + 1,
+                strip.mic,
                 17,
                 w!("Segoe MDL2 Assets"),
                 0x79ceff,
                 "\u{e706}",
+            );
+        }
+        let color = match MIC.get() {
+            Some((false, _)) => 0xb6ec85,
+            Some((true, _)) => 0x777aff,
+            None => 0x88796c,
+        };
+        if let (Some((_, v)), Some(_)) = (MIC.get(), MIC_PREVIEW.get()) {
+            draw(
+                strip.mic + 1,
+                strip.width,
+                14,
+                w!("Segoe UI Semibold"),
+                color,
+                &format!("{v}%"),
+            );
+        } else {
+            draw(
+                strip.mic + 1,
+                strip.width,
+                17,
+                w!("Segoe MDL2 Assets"),
+                color,
+                "\u{e720}",
             );
         }
         RestoreDC(dc, saved);
@@ -406,29 +505,86 @@ fn taskbar_hit_test() {
         UpdateWindow(panel.hwnd);
     }
     let rect = bounds(panel.hwnd).expect("panel creation");
-    let points = [35, 112, 165].map(|x| POINT {
-        x: rect.left + (rect.right - rect.left) * x / WIDTH,
+    let points = [35, 112, 165, 216].map(|x| POINT {
+        x: rect.left + (rect.right - rect.left) * x / Strip::current().width,
         y: (rect.top + rect.bottom) / 2,
     });
     let hit = points.map(|point| panel.wheel_target(point));
+    // Route test posts to this window, never to a live audio worker.
+    unsafe {
+        SetWindowLongPtrW(panel.hwnd, GWLP_USERDATA, panel.hwnd as isize);
+        for (i, p) in points.iter().enumerate() {
+            let lp = ((p.y - rect.top) << 16) | (p.x - rect.left);
+            SendMessageW(panel.hwnd, WM_LBUTTONUP, 0, lp as isize);
+            let mut msg = zeroed();
+            assert_eq!(
+                PeekMessageW(
+                    &mut msg,
+                    panel.hwnd,
+                    crate::tray::CALLBACK,
+                    crate::tray::CALLBACK,
+                    PM_REMOVE
+                ),
+                0
+            );
+            assert_eq!(
+                PeekMessageW(
+                    &mut msg,
+                    panel.hwnd,
+                    crate::tray::MIC_TOGGLE,
+                    crate::tray::MIC_TOGGLE,
+                    PM_REMOVE
+                ) != 0,
+                i == 3
+            );
+        }
+    }
     panel.remove();
     assert_eq!(
         hit,
         [
             None,
             Some(WheelTarget::Volume),
-            Some(WheelTarget::Brightness)
+            Some(WheelTarget::Brightness),
+            Some(WheelTarget::Microphone)
         ]
     );
     assert_eq!(panel.wheel_target(points[1]), None);
 }
 
 #[test]
+fn compact_zones() {
+    use WheelTarget::*;
+    for (pad, headset, width) in [
+        (true, true, 238),
+        (false, true, 163),
+        (true, false, 163),
+        (false, false, 88),
+    ] {
+        let s = Strip::new(pad, headset);
+        assert_eq!(s.width, width);
+        assert_eq!(s.zone(width - 22, width), Some(Microphone));
+        assert_eq!(s.zone(width - 66, width), Some(Brightness));
+        assert_eq!(
+            s.zone(20, width),
+            if pad {
+                None
+            } else if headset {
+                Some(Volume)
+            } else {
+                Some(Brightness)
+            }
+        );
+    }
+}
+#[test]
 fn wheel_zones_follow_dividers() {
     use WheelTarget::*;
-    for width in [182, 228, 273, 364] {
+    let strip = Strip::new(true, true);
+    for width in [238, 298, 357, 476] {
         assert_eq!(
-            [35, 75, 90, 130, 150, 165, WIDTH].map(|x| zone(scaled(x, width), width)),
+            [35, 75, 90, 130, 150, 165, 194, 216, strip.width]
+                .map(|x| strip.zone(strip.scaled(x, width), width)),
             [
                 None,
                 None,
@@ -436,6 +592,8 @@ fn wheel_zones_follow_dividers() {
                 Some(Volume),
                 None,
                 Some(Brightness),
+                None,
+                Some(Microphone),
                 None
             ]
         );
