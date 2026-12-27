@@ -144,6 +144,9 @@ impl Dashboard {
             .add(egui::Button::new("Обновить").min_size(vec2(100.0, 32.0)))
             .clicked()
         {
+            if self.page == Page::Devices && self.headset.is_some() {
+                self.headphones.refresh(ui.ctx());
+            }
             self.refresh();
         }
     }
@@ -201,7 +204,7 @@ impl Dashboard {
                         .on_hover_text("Изменить яркость трёх мониторов")
                         .clicked()
                     {
-                        let _ = self.monitor_tx.send(Command::Step(delta));
+                        let _ = self.monitor_tx.send(Command::Step(delta, None));
                     }
                 }
                 ui.label(RichText::new("Все мониторы").color(MUTED));
@@ -373,7 +376,14 @@ impl Dashboard {
                 } else {
                     self.battery
                 };
-                if device_card(ui, &DEVICES[index], presence, width, battery) {
+                if device_card(
+                    ui,
+                    &DEVICES[index],
+                    presence,
+                    width,
+                    battery,
+                    self.headphones.preset(),
+                ) {
                     if matches!(DEVICES[index].kind, Kind::Headset) {
                         self.page = Page::Headset;
                         self.headphones.refresh(ui.ctx());
@@ -452,6 +462,8 @@ impl eframe::App for Dashboard {
             self.loaded = true;
         }
         if !self.hidden && !self.quitting {
+            self.headphones
+                .poll(context, self.page == Page::Devices, self.headset.is_some());
             if Instant::now() >= self.next_refresh {
                 if self.page != Page::Displays {
                     let _ = self.monitor_tx.send(Command::Devices);
@@ -680,6 +692,7 @@ fn device_card(
     presence: Presence,
     width: f32,
     battery: Option<crate::battery::Battery>,
+    preset: Option<&str>,
 ) -> bool {
     let card = panel().show(ui, |ui| {
         ui.set_width(width - 28.0);
@@ -704,7 +717,7 @@ fn device_card(
             && matches!(presence, Presence::Connected | Presence::XInput))
             || (matches!(device.kind, Kind::Headset) && battery.is_some())
         {
-            let label = battery.map_or_else(
+            let mut label = battery.map_or_else(
                 || "Заряд —".to_owned(),
                 |b| {
                     format!(
@@ -718,6 +731,15 @@ fn device_card(
                     )
                 },
             );
+            match (device.kind, presence) {
+                (Kind::Gamepad, Presence::Connected) => label.push_str(" · D-Input"),
+                (Kind::Gamepad, Presence::XInput) => label.push_str(" · XInput"),
+                (Kind::Headset, _) => {
+                    label.push_str(" · EQ ");
+                    label.push_str(preset.unwrap_or("—"));
+                }
+                _ => {}
+            }
             ui.label(RichText::new(label).size(11.0).color(MUTED));
         } else if !device.detail.is_empty() {
             ui.label(RichText::new(device.detail).size(11.0).color(MUTED));
@@ -757,7 +779,7 @@ fn device_card(
 fn status(ui: &mut Ui, presence: Presence) {
     let (text, color) = match presence {
         Presence::Connected => ("Обнаружено", READY),
-        Presence::XInput => ("Подключён · XInput", READY),
+        Presence::XInput => ("Подключён", READY),
         Presence::Receiver => ("Виден приёмник", SUN),
         Presence::Absent => ("Нет подключения", MUTED),
         Presence::Unknown => ("Определение", MUTED),
@@ -980,7 +1002,7 @@ mod tests {
                     });
                 }
                 let mut output = ctx.run_ui(input, |ui| {
-                    clicked |= device_card(ui, &DEVICES[index], Presence::Absent, 260., None);
+                    clicked |= device_card(ui, &DEVICES[index], Presence::Absent, 260., None, None);
                 });
                 output.textures_delta.clear();
             }

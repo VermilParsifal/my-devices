@@ -2,6 +2,7 @@ use crate::battery::Battery;
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -11,7 +12,7 @@ use windows_sys::core::w;
 
 const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
 const KEY: u32 = 0xff00ff;
-const WIDTH: i32 = 182;
+const WIDTH: i32 = 194;
 const HEADSET_DIVIDER: i32 = 75;
 const SUN_DIVIDER: i32 = 150;
 
@@ -36,6 +37,7 @@ fn zone(x: i32, width: i32) -> Option<WheelTarget> {
 }
 
 thread_local! {
+    static LEVELS: Cell<[Option<(u32,Instant)>;2]> = const {Cell::new([None;2])};
     static PHASE:Cell<gamepad::BridgePhase>=const{Cell::new(gamepad::BridgePhase::WaitingController)};
     static SAMPLE: Cell<Option<Battery>> = const { Cell::new(None) };
     static HEADSET: Cell<Option<Battery>> = const { Cell::new(None) };
@@ -55,6 +57,19 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 impl Panel {
+    pub fn feedback(&self, volume: Option<u32>, brightness: Option<u32>) {
+        let before = LEVELS.get();
+        let now = Instant::now();
+        let after = levels(before, [volume, brightness], now);
+        if before != after {
+            LEVELS.set(after);
+            if !self.hwnd.is_null() {
+                unsafe {
+                    InvalidateRect(self.hwnd, null(), 0);
+                }
+            }
+        }
+    }
     pub fn wheel_target(&self, point: POINT) -> Option<WheelTarget> {
         self.placement?;
         let r = bounds(self.hwnd)?;
@@ -71,6 +86,7 @@ impl Panel {
             }
         }
         SAMPLE.set(None);
+        LEVELS.set([None; 2]);
         HEADSET.set(None);
         *self = Self {
             sample: self.sample,
@@ -304,14 +320,12 @@ fn paint(hwnd: HWND) {
             },
             "\u{e7f6}",
         );
-        draw(
-            104,
-            148,
-            14,
-            w!("Segoe UI Semibold"),
-            battery_color(headset),
-            &label(headset),
+        let [volume, brightness] = LEVELS.get();
+        let (color, text) = volume.map_or_else(
+            || (battery_color(headset), label(headset)),
+            |(v, _)| (0xf5d564, format!("{v}%")),
         );
+        draw(104, 148, 14, w!("Segoe UI Semibold"), color, &text);
         SetDCBrushColor(dc, 0x594837);
         for x in [HEADSET_DIVIDER, SUN_DIVIDER] {
             FillRect(
@@ -325,7 +339,25 @@ fn paint(hwnd: HWND) {
                 brush,
             );
         }
-        draw(151, 181, 17, w!("Segoe MDL2 Assets"), 0x79ceff, "\u{e706}");
+        if let Some((v, _)) = brightness {
+            draw(
+                151,
+                WIDTH,
+                14,
+                w!("Segoe UI Semibold"),
+                0x79ceff,
+                &format!("{v}%"),
+            );
+        } else {
+            draw(
+                151,
+                WIDTH,
+                17,
+                w!("Segoe MDL2 Assets"),
+                0x79ceff,
+                "\u{e706}",
+            );
+        }
         RestoreDC(dc, saved);
         EndPaint(hwnd, &ps);
     }
@@ -396,7 +428,7 @@ fn wheel_zones_follow_dividers() {
     use WheelTarget::*;
     for width in [182, 228, 273, 364] {
         assert_eq!(
-            [35, 75, 90, 130, 150, 165, 182].map(|x| zone(scaled(x, width), width)),
+            [35, 75, 90, 130, 150, 165, WIDTH].map(|x| zone(scaled(x, width), width)),
             [
                 None,
                 None,
@@ -408,4 +440,28 @@ fn wheel_zones_follow_dividers() {
             ]
         );
     }
+}
+
+fn levels(
+    previous: [Option<(u32, Instant)>; 2],
+    values: [Option<u32>; 2],
+    now: Instant,
+) -> [Option<(u32, Instant)>; 2] {
+    std::array::from_fn(|i| {
+        values[i].map(|v| (v, now)).or_else(|| {
+            previous[i].filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(2))
+        })
+    })
+}
+#[test]
+fn independent_level_timeouts() {
+    let t = Instant::now();
+    let initial = levels([None; 2], [Some(60), Some(90)], t);
+    let later = levels(initial, [Some(62), None], t + Duration::from_secs(1));
+    let expired = levels(later, [None; 2], t + Duration::from_secs(2));
+    assert_eq!(expired.map(|v| v.map(|x| x.0)), [Some(62), None]);
+    assert_eq!(
+        levels(expired, [None; 2], t + Duration::from_secs(3)),
+        [None; 2]
+    );
 }

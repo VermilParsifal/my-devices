@@ -53,7 +53,7 @@ pub enum Command {
     Devices,
     Refresh,
     Set { slot: usize, percent: u32 },
-    Step(i32),
+    Step(i32, Option<Sender<u32>>),
 }
 
 pub fn start(context: Context) -> (Sender<Command>, Receiver<Snapshot>) {
@@ -88,7 +88,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
         let wheel_on_old_snapshot = last_scan.elapsed() >= Duration::from_secs(20)
             && batch
                 .iter()
-                .any(|command| matches!(command, Command::Step(_)));
+                .any(|command| matches!(command, Command::Step(..)));
         if refresh || wheel_on_old_snapshot {
             (displays, layout) = discover();
             presence = devices::scan();
@@ -97,6 +97,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
             presence = devices::scan();
         }
         let mut desired = displays.each_ref().map(Screen::percent);
+        let mut feedback = None;
         for command in batch {
             match command {
                 Command::Set { slot, percent } => {
@@ -104,7 +105,8 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
                         *value = Some(percent.min(100));
                     }
                 }
-                Command::Step(delta) => {
+                Command::Step(delta, reply) => {
+                    feedback = reply.or(feedback);
                     for percent in desired.iter_mut().flatten() {
                         *percent = (*percent as i32).saturating_add(delta).clamp(0, 100) as u32;
                     }
@@ -122,10 +124,26 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
             layout: layout.clone(),
             devices: presence.clone(),
         };
+        if let Some(tx) = feedback
+            && let Some(value) = update.panel_brightness()
+        {
+            let _ = tx.send(value);
+        }
         if updates.send(update).is_err() {
             break;
         }
         context.request_repaint();
+    }
+}
+
+impl Snapshot {
+    fn panel_brightness(&self) -> Option<u32> {
+        let primary = self.layout.iter().find(|p| p.primary).and_then(|p| p.slot);
+        let available = |d: &Display| d.brightness.filter(|_| d.error.is_none());
+        primary
+            .and_then(|i| self.displays[..3].get(i))
+            .and_then(available)
+            .or_else(|| self.displays[..3].iter().find_map(available))
     }
 }
 
@@ -271,4 +289,23 @@ unsafe extern "system" fn enumerate(handle: HMONITOR, _: HDC, _: *mut RECT, data
         });
     }
     1
+}
+
+#[test]
+fn feedback_uses_primary_then_first_available_monitor() {
+    let mut s = Snapshot::default();
+    s.layout.push(Placement {
+        slot: Some(1),
+        source: String::new(),
+        bounds: [0; 4],
+        primary: true,
+    });
+    s.displays[0].brightness = Some(35);
+    s.displays[1].brightness = Some(60);
+    s.displays[3].brightness = Some(80);
+    assert_eq!(s.panel_brightness(), Some(60));
+    s.displays[1].error = Some(1);
+    assert_eq!(s.panel_brightness(), Some(35));
+    s.displays[0].brightness = None;
+    assert_eq!(s.panel_brightness(), None);
 }

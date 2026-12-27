@@ -20,6 +20,7 @@ const SHOW_WINDOW: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
 const DEVICE_TIMER: usize = 2;
 const RECT_TIMER: usize = 1;
+const FEEDBACK_TIMER: usize = 3;
 const MENU_SHOW: u32 = 1;
 const MENU_EXIT: u32 = 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
@@ -114,6 +115,7 @@ pub fn show_running_instance() {
 }
 
 struct State {
+    owner: HWND,
     context: Context,
     event_tx: Sender<Event>,
     monitor_tx: Sender<Command>,
@@ -129,6 +131,9 @@ struct State {
     remainder: i32,
     target: Option<WheelTarget>,
     volume_tx: Sender<i32>,
+    brightness_tx: Sender<u32>,
+    brightness_rx: Receiver<u32>,
+    volume_rx: Receiver<u32>,
 }
 
 thread_local! {
@@ -156,14 +161,21 @@ fn create_window(
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         // Never block the low-level mouse hook on Windows audio calls.
         let (volume_tx, volume_rx) = mpsc::channel();
+        let (level_tx, level_rx) = mpsc::channel();
+        let (brightness_tx, brightness_rx) = mpsc::channel();
         thread::spawn(move || {
             use crate::headset::audio::{Change, update};
             while let Ok(steps) = volume_rx.recv() {
-                let _ = update(false, Change::Step(steps));
+                if let Ok(crate::headset::audio::State::Active { volume, .. }) =
+                    update(false, Change::Step(steps))
+                {
+                    let _ = level_tx.send((volume * 100.).round() as u32);
+                }
             }
         });
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(State {
+                owner: null_mut(),
                 context,
                 event_tx,
                 monitor_tx,
@@ -179,6 +191,9 @@ fn create_window(
                 remainder: 0,
                 target: None,
                 volume_tx,
+                volume_rx: level_rx,
+                brightness_tx,
+                brightness_rx,
             })
         });
         let window = CreateWindowExW(
@@ -202,7 +217,10 @@ fn create_window(
                 ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut());
             }
             SetTimer(window, RECT_TIMER, 350, None);
-            with_state(|state| state.install(window));
+            with_state(|state| {
+                state.owner = window;
+                state.install(window)
+            });
         }
         window
     }
@@ -304,11 +322,20 @@ impl State {
         self.remainder += delta;
         let detents = self.remainder / WHEEL_DELTA as i32;
         self.remainder %= WHEEL_DELTA as i32;
+        // Poll at low latency only while the user is turning the wheel.
+        if detents != 0 && !self.owner.is_null() {
+            unsafe {
+                SetTimer(self.owner, FEEDBACK_TIMER, 40, None);
+            }
+        }
         detents == 0
             || match target {
                 WheelTarget::Brightness => self
                     .monitor_tx
-                    .send(Command::Step(detents * WHEEL_STEP))
+                    .send(Command::Step(
+                        detents * WHEEL_STEP,
+                        Some(self.brightness_tx.clone()),
+                    ))
                     .is_ok(),
                 WheelTarget::Volume => self.volume_tx.send(detents).is_ok(),
             }
@@ -350,8 +377,23 @@ unsafe extern "system" fn window_proc(
         SHOW_WINDOW => {
             with_state(|state| state.notify(Event::Show));
         }
+        WM_TIMER if wparam == FEEDBACK_TIMER => {
+            unsafe {
+                KillTimer(window, FEEDBACK_TIMER);
+            }
+            with_state(|state| {
+                state.panel.feedback(
+                    state.volume_rx.try_iter().last(),
+                    state.brightness_rx.try_iter().last(),
+                )
+            });
+        }
         WM_TIMER if wparam == RECT_TIMER => {
             with_state(|state| {
+                state.panel.feedback(
+                    state.volume_rx.try_iter().last(),
+                    state.brightness_rx.try_iter().last(),
+                );
                 if let Some(sample) = state
                     .watch
                     .as_ref()
@@ -507,9 +549,11 @@ mod tests {
     #[test]
     fn wheel_accumulates_only_over_the_icon() {
         let (volume_tx, volume) = mpsc::channel();
+        let (brightness_tx, brightness_rx) = mpsc::channel();
         let (event_tx, _) = mpsc::channel();
         let (monitor_tx, commands) = mpsc::channel();
         let mut state = State {
+            owner: null_mut(),
             watch: None,
             headset: None,
             shared: None,
@@ -530,6 +574,9 @@ mod tests {
             remainder: 0,
             target: None,
             volume_tx,
+            volume_rx: mpsc::channel().1,
+            brightness_tx,
+            brightness_rx,
         };
         let icon = POINT { x: 30, y: 80 };
         let outside = POINT { x: 40, y: 80 };
@@ -545,8 +592,11 @@ mod tests {
         assert!(state.wheel(icon, 60));
         assert!(commands.try_recv().is_err());
         assert!(state.wheel(icon, 60));
-        assert!(matches!(commands.try_recv(), Ok(Command::Step(5))));
+        assert!(matches!(commands.try_recv(), Ok(Command::Step(5, Some(_)))));
         assert!(state.wheel(icon, -240));
-        assert!(matches!(commands.try_recv(), Ok(Command::Step(-10))));
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(Command::Step(-10, Some(_)))
+        ));
     }
 }

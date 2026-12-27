@@ -12,6 +12,7 @@ const MODES: [&str; 3] = ["Выключено", "Шумоподавление", 
 
 #[derive(Default)]
 pub(super) struct SettingsPage {
+    last_read: Option<Instant>,
     pending: Option<Receiver<Result<Settings, String>>>,
     current: Option<Settings>,
     error: Option<String>,
@@ -173,7 +174,10 @@ impl SettingsPage {
             ctx.request_repaint();
         });
     }
-    pub(super) fn show(&mut self, ui: &mut Ui, battery: Option<crate::battery::Battery>) -> bool {
+    pub(super) fn preset(&self) -> Option<&'static str> {
+        self.current.map(|s| PRESETS[s.eq as usize])
+    }
+    pub(super) fn poll(&mut self, ctx: &Context, overview: bool, detected: bool) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Ok(s)) => {
@@ -184,6 +188,7 @@ impl SettingsPage {
                         self.gains = s.gains.map(|v| v.clamp(-12, 12));
                     }
                     self.current = Some(s);
+                    self.last_read = Some(Instant::now());
                     self.pending = None;
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
@@ -196,9 +201,21 @@ impl SettingsPage {
                     );
                     self.pending = None;
                     self.current = None;
+                    self.last_read = Some(Instant::now());
                 }
             }
         }
+        if overview && !detected {
+            self.last_read = None;
+        } else if overview
+            && self
+                .last_read
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(60))
+        {
+            self.start(ctx, Action::Read);
+        }
+    }
+    pub(super) fn show(&mut self, ui: &mut Ui, battery: Option<crate::battery::Battery>) -> bool {
         let mut back = false;
         ui.horizontal_wrapped(|ui| {
             back = ui.button("← Устройства").clicked();
