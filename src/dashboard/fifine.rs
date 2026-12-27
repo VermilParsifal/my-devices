@@ -102,7 +102,7 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
 
 fn sound_check(ui: &mut Ui, check: Check, muted: bool, send: impl Fn(Action)) {
     ui.set_width(ui.available_width());
-    let running = matches!(check, Check::Listening(_));
+    let running = matches!(check, Check::Listening(_) | Check::Playing(_));
     ui.horizontal_wrapped(|ui| {
         let label = if running {
             "Остановить"
@@ -132,7 +132,19 @@ fn sound_check(ui: &mut Ui, check: Check, muted: bool, send: impl Fn(Action)) {
                     ui.label("Скажи несколько слов после запуска");
                 }
                 Check::Listening(left) => {
-                    ui.colored_label(SUN, format!("Говори в микрофон · {:.0} с", left.ceil()));
+                    ui.colored_label(
+                        SUN,
+                        format!("Запись · говори в микрофон · {:.0} с", left.ceil()),
+                    );
+                }
+                Check::Playing(left) => {
+                    ui.colored_label(
+                        READY,
+                        format!("Воспроизведение · HATOR · {:.0} с", left.ceil()),
+                    );
+                }
+                Check::HeadphonesUnavailable => {
+                    ui.colored_label(OFF, "Подключи HATOR и включи звук");
                 }
                 Check::Signal(peak) => {
                     ui.colored_label(
@@ -144,24 +156,22 @@ fn sound_check(ui: &mut Ui, check: Check, muted: bool, send: impl Fn(Action)) {
                     ui.colored_label(SUN, "Слабый сигнал · ниже −60 dBFS");
                 }
                 Check::Failed => {
-                    ui.colored_label(OFF, "Не удалось измерить уровень");
+                    ui.colored_label(OFF, "Ошибка записи или воспроизведения");
                 }
             }
         }
     });
     ui.add_space(5.);
-    if let Check::Listening(left) = check {
+    if let Check::Listening(left) | Check::Playing(left) = check {
         ui.add(
             egui::ProgressBar::new(1. - left / 5.)
                 .fill(READY)
                 .desired_height(5.),
         );
     } else if check == Check::Failed && !muted {
-        ui.label(
-            "Проверь доступ к микрофону в Windows и закрой приложения, занявшие его монопольно.",
-        );
+        ui.label("Проверь доступ к микрофону в Windows и подключение наушников HATOR.");
     } else {
-        ui.small("5 секунд · без сохранения и воспроизведения звука");
+        ui.small("5 с записи → прослушивание в HATOR · без сохранения на диск");
     }
 }
 

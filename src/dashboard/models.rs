@@ -107,7 +107,11 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>, checking: b
         } else {
             MUTED
         }));
-        ui.small("Пиковый уровень Windows · без записи звука");
+        ui.small(if checking {
+            "Идёт запись с Fifine Q6T"
+        } else {
+            "Пиковый уровень Windows"
+        });
     });
 }
 

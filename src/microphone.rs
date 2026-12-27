@@ -112,6 +112,8 @@ impl Client {
                 }
                 let interval = if mic.is_none() {
                     1500
+                } else if probe.is_some() {
+                    25
                 } else if fast {
                     65
                 } else {

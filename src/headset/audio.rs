@@ -72,12 +72,9 @@ unsafe fn endpoint(flow: EDataFlow, parent: &str, change: Change) -> Result<Stat
         Ok(state)
     }
 }
+pub(crate) const HATOR: &str = r"USB\VID_379A&PID_6300&MI_00\";
 pub fn update(mic: bool, change: Change) -> Result<State> {
-    update_device(
-        if mic { eCapture } else { eRender },
-        r"USB\VID_379A&PID_6300&MI_00\",
-        change,
-    )
+    update_device(if mic { eCapture } else { eRender }, HATOR, change)
 }
 pub fn kiyo(change: Change) -> Result<State> {
     update_device(eCapture, r"USB\VID_1532&PID_0E03&MI_02\", change)
