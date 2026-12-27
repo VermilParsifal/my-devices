@@ -7,6 +7,7 @@ mod headset;
 mod icon;
 mod microphone;
 mod monitors;
+mod mouse;
 mod panel;
 mod tray;
 

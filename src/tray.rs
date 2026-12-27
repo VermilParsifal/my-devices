@@ -65,6 +65,7 @@ impl Tray {
     pub fn start(
         context: Context,
         mic: Client,
+        mouse: crate::mouse::Shared,
         monitor_tx: Sender<Command>,
         enabled: bool,
         shared: std::sync::Arc<gamepad::SharedState>,
@@ -74,7 +75,8 @@ impl Tray {
         let worker = thread::Builder::new()
             .name("notification-icon".into())
             .spawn(move || {
-                let window = create_window(context, event_tx, monitor_tx, enabled, shared, mic);
+                let window =
+                    create_window(context, event_tx, monitor_tx, enabled, shared, mic, mouse);
                 let _ = window_tx.send(window as usize);
                 if window.is_null() {
                     return;
@@ -121,6 +123,7 @@ pub fn show_running_instance() {
 }
 
 struct State {
+    mouse: crate::mouse::Shared,
     mic: Client,
     preview_mic: bool,
     owner: HWND,
@@ -156,6 +159,7 @@ fn create_window(
     enabled: bool,
     shared: std::sync::Arc<gamepad::SharedState>,
     mic: Client,
+    mouse: crate::mouse::Shared,
 ) -> HWND {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -187,6 +191,7 @@ fn create_window(
         });
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(State {
+                mouse,
                 mic,
                 preview_mic: false,
                 owner: null_mut(),
@@ -436,6 +441,9 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam == RECT_TIMER => {
             with_state(|state| {
+                state
+                    .panel
+                    .update_mouse(state.mouse.get().map(|s| s.percent));
                 state.panel.sync_mic(state.mic.status(), false);
                 state.update_levels();
                 if let Some(sample) = state
@@ -607,6 +615,7 @@ mod tests {
         let (monitor_tx, commands) = mpsc::channel();
         let (tx, mic_rx) = mpsc::channel();
         let mut state = State {
+            mouse: Default::default(),
             mic: Client {
                 tx,
                 latest: Default::default(),

@@ -1,0 +1,465 @@
+//! HATOR G61 wireless (SinoWealth 258a:002f, identity 2610).
+//! Protocol references and device-specific checks are documented in README.md.
+use std::{
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::windows::io::AsRawHandle,
+    path::PathBuf,
+    thread,
+    time::Duration,
+};
+use windows_sys::Win32::Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*};
+type Result<T> = std::result::Result<T, String>;
+const IO: &str = "Нет ответа приёмника HATOR";
+const OFF: &str = "Мышь спит или выключена";
+const FORMAT: &str = "Неизвестный формат настроек Pulsar";
+type Bank = [u8; 154];
+pub const RATES: [u16; 4] = [125, 250, 500, 1000];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Settings {
+    pub count: usize,
+    pub active: usize,
+    pub dpi: [u16; 7],
+    pub rate: usize,
+    pub colors: [[u8; 3]; 7],
+}
+impl Settings {
+    fn parse(b: &Bank) -> Result<Self> {
+        if b[..10] != [8, 0x21, 0, 0, 0, 0, 0, 0, 100, 17]
+            || b[152..] != [165, 0]
+            || !(1..=7).contains(&(b[11] & 15))
+            || !(1..=(b[11] & 15)).contains(&(b[11] >> 4))
+            || !(1..=4).contains(&(b[10] & 15))
+        {
+            return Err(FORMAT.into());
+        }
+        let mut dpi = [0; 7];
+        for (i, v) in dpi.iter_mut().enumerate() {
+            let offset = 13 + 2 * i;
+            let code = u16::from_le_bytes([b[offset], b[offset + 1]]);
+            if code > 159 {
+                return Err(FORMAT.into());
+            }
+            *v = (code + 1) * 100;
+        }
+        Ok(Self {
+            count: (b[11] & 15) as usize,
+            active: (b[11] >> 4) as usize - 1,
+            rate: (b[10] & 15) as usize - 1,
+            dpi,
+            colors: std::array::from_fn(|i| std::array::from_fn(|j| b[45 + 3 * i + j])),
+        })
+    }
+    fn patch(&self, mut b: Bank) -> Result<Bank> {
+        Self::parse(&b)?;
+        if self.count > 7 || self.active >= self.count || self.rate >= 4 {
+            return Err(FORMAT.into());
+        }
+        b[10] = b[10] & 0xf0 | (self.rate + 1) as u8;
+        b[11] = ((self.active + 1) as u8) << 4 | self.count as u8;
+        for (i, &dpi) in self.dpi.iter().enumerate() {
+            if !(100..=16000).contains(&dpi) || dpi % 100 != 0 {
+                return Err("DPI задаётся с шагом 100".into());
+            }
+            b[13 + 2 * i] = (dpi / 100 - 1) as u8;
+            b[45 + 3 * i..48 + 3 * i].copy_from_slice(&self.colors[i]);
+        }
+        Ok(b)
+    }
+}
+fn open(path: &str, len: u16) -> Result<File> {
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(|_| "Закрой программу HATOR и повтори чтение")?;
+    unsafe {
+        let mut data = 0;
+        if HidD_GetPreparsedData(f.as_raw_handle(), &mut data) == 0 {
+            return Err(IO.into());
+        }
+        let mut caps = std::mem::zeroed();
+        let status = HidP_GetCaps(data, &mut caps);
+        HidD_FreePreparsedData(data);
+        if status != HIDP_STATUS_SUCCESS
+            || caps.UsagePage != 0xff00
+            || caps.Usage != 1
+            || caps.FeatureReportByteLength != len
+        {
+            return Err(FORMAT.into());
+        }
+    }
+    Ok(f)
+}
+struct Receiver {
+    short: File,
+    block: File,
+}
+impl Receiver {
+    fn connect() -> Result<Self> {
+        let mut size = 0;
+        let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+        let paths = unsafe {
+            let mut guid = std::mem::zeroed();
+            HidD_GetHidGuid(&mut guid);
+            if CM_Get_Device_Interface_List_SizeW(&mut size, &guid, std::ptr::null(), flags)
+                != CR_SUCCESS
+                || size == 0
+            {
+                return Err(IO.into());
+            }
+            let mut list = vec![0u16; size as usize];
+            if CM_Get_Device_Interface_ListW(
+                &guid,
+                std::ptr::null(),
+                list.as_mut_ptr(),
+                size,
+                flags,
+            ) != CR_SUCCESS
+            {
+                return Err(IO.into());
+            }
+            list
+        };
+        let collection = |n| -> Result<String> {
+            let prefix = format!(r"\\?\hid#vid_258a&pid_002f&mi_01&col0{n}#");
+            let mut found = paths
+                .split(|c| *c == 0)
+                .map(|p| String::from_utf16_lossy(p).to_ascii_lowercase())
+                .filter(|path| path.starts_with(&prefix));
+            let path = found.next().ok_or("Приёмник Pulsar не подключён")?;
+            if found.next().is_some() {
+                return Err("Найдено несколько одинаковых приёмников".into());
+            }
+            Ok(path)
+        };
+        let link = Self {
+            short: open(&collection(5)?, 8)?,
+            block: open(&collection(3)?, 520)?,
+        };
+        let id = link.request::<8>(1)?;
+        if &id[2..6] != b"2610" {
+            return Err("Приёмник не подтвердил модель HATOR 2610".into());
+        }
+        link.linked()?;
+        Ok(link)
+    }
+    fn linked(&self) -> Result<()> {
+        if self.request::<8>(0x80)?[2] != 1 {
+            return Err(OFF.into());
+        }
+        Ok(())
+    }
+    fn request<const N: usize>(&self, cmd: u8) -> Result<[u8; N]> {
+        let query = [5, cmd, 0, 0, 0, 0, 0, 0];
+        send(&self.short, &query)?;
+        thread::sleep(Duration::from_millis(60));
+        let mut answer = [0; N];
+        let (file, id) = if N == 8 {
+            (&self.short, 5)
+        } else {
+            (&self.block, 8)
+        };
+        answer[0] = id;
+        if unsafe { HidD_GetFeature(file.as_raw_handle(), answer.as_mut_ptr().cast(), N as u32) }
+            == 0
+            || answer[..2] != [id, cmd]
+        {
+            return Err(IO.into());
+        }
+        Ok(answer)
+    }
+    fn battery(&self) -> Result<u8> {
+        let r = self.request::<8>(0x90)?;
+        if r[2] != 0x11 || r[3] > 100 {
+            return Err("Нет данных о заряде".into());
+        }
+        Ok(r[3])
+    }
+    fn bank(&self) -> Result<Bank> {
+        let r = self.request::<520>(0x21)?;
+        let bank = r[..154].try_into().unwrap();
+        Settings::parse(&bank)?;
+        Ok(bank)
+    }
+    fn write(&self, bank: &Bank) -> Result<()> {
+        Settings::parse(bank)?;
+        self.linked()?;
+        let mut frame = [0; 520];
+        frame[..154].copy_from_slice(bank);
+        frame[3] = 146;
+        send(&self.block, &frame)?;
+        thread::sleep(Duration::from_millis(450));
+        let after = self.bank()?;
+        self.linked()?;
+        if after != *bank {
+            return Err("Запись не подтверждена. Прочитай настройки заново.".into());
+        }
+        Ok(())
+    }
+}
+fn send(file: &File, bytes: &[u8]) -> Result<()> {
+    if unsafe {
+        HidD_SetFeature(
+            file.as_raw_handle(),
+            bytes.as_ptr().cast(),
+            bytes.len() as u32,
+        )
+    } == 0
+    {
+        return Err(IO.into());
+    }
+    Ok(())
+}
+pub fn folder() -> Result<PathBuf> {
+    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Нет папки приложения")?)
+        .join("my-devices")
+        .join("Pulsar");
+    fs::create_dir_all(&p).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+fn backup(bank: &Bank) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut f =
+        File::create_new(folder()?.join(format!("2610-{now}.bin"))).map_err(|e| e.to_string())?;
+    f.write_all(bank)
+        .and_then(|_| f.sync_all())
+        .map_err(|e| e.to_string())
+}
+#[test]
+#[ignore = "requires an awake Pulsar mouse"]
+fn live_mouse() {
+    let r = Receiver::connect().unwrap();
+    println!(
+        "{}% {:?}",
+        r.battery().unwrap(),
+        Settings::parse(&r.bank().unwrap())
+    );
+}
+#[test]
+#[ignore = "requires a receiver with sleeping or switched off Pulsar"]
+fn live_sleeping_mouse() {
+    assert_eq!(perform(&Action::Refresh).unwrap_err(), OFF);
+}
+
+use std::sync::{Arc, Mutex, mpsc};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub percent: u8,
+    pub settings: Settings,
+}
+#[derive(Clone, Default)]
+pub struct Shared(pub Arc<Mutex<Option<Snapshot>>>);
+impl Shared {
+    pub fn get(&self) -> Option<Snapshot> {
+        *self.0.lock().unwrap()
+    }
+}
+pub enum Action {
+    Refresh,
+    Apply {
+        original: Settings,
+        desired: Settings,
+    },
+}
+pub struct Client {
+    pub shared: Shared,
+    pub tx: mpsc::Sender<Action>,
+    pub rx: mpsc::Receiver<(bool, Result<Snapshot>)>,
+}
+impl Client {
+    pub fn start(ctx: eframe::egui::Context) -> Self {
+        let shared = Shared::default();
+        let latest = shared.clone();
+        let (tx, cmd) = mpsc::channel();
+        let (events, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut action = Action::Refresh;
+            let mut last_error = None;
+            let mut explicit = true;
+            loop {
+                let result = perform(&action);
+                let now = result.as_ref().ok().copied();
+                let error = result.as_ref().err().cloned();
+                let changed = latest.get() != now || error != last_error;
+                *latest.0.lock().unwrap() = now;
+                last_error = error;
+                if explicit || changed {
+                    if events
+                        .send((matches!(action, Action::Apply { .. }), result))
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+                explicit = true;
+                action = match cmd.recv_timeout(Duration::from_secs(if now.is_some() {
+                    6
+                } else {
+                    3
+                })) {
+                    Ok(a) => a,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(_) => {
+                        explicit = false;
+                        Action::Refresh
+                    }
+                };
+            }
+        });
+        Self { shared, tx, rx }
+    }
+}
+fn perform(action: &Action) -> Result<Snapshot> {
+    let r = Receiver::connect()?;
+    let percent = r.battery()?;
+    let bank = r.bank()?;
+    let current = Settings::parse(&bank)?;
+    if let Action::Apply { original, desired } = action {
+        if current != *original {
+            return Err("Настройки мыши изменились. Обнови данные перед записью.".into());
+        }
+        let next = desired.patch(bank)?;
+        if next != bank {
+            backup(&bank)?;
+            if r.bank()? != bank {
+                return Err("Настройки изменились перед записью. Обнови данные.".into());
+            }
+            r.write(&next)?;
+        }
+        return Ok(Snapshot {
+            percent,
+            settings: *desired,
+        });
+    }
+    Ok(Snapshot {
+        percent,
+        settings: current,
+    })
+}
+pub fn profile(slot: usize, save: Option<Settings>) -> Result<Settings> {
+    let path = folder()?.join(format!("profile-{slot}.bin"));
+    if let Some(s) = save {
+        let mut bytes = [0; 154];
+        bytes[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 1, 23]);
+        bytes[152] = 165;
+        fs::write(&path, s.patch(bytes)?).map_err(|e| e.to_string())?;
+    }
+    let data = fs::read(path).map_err(|_| "Нет сохранённого профиля")?;
+    Settings::parse(&data.try_into().map_err(|_| FORMAT)?)
+}
+pub fn previous() -> Result<Settings> {
+    let path = fs::read_dir(folder()?)
+        .map_err(|e| e.to_string())?
+        .flatten()
+        .map(|f| f.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|s| s.to_string_lossy().starts_with("2610-"))
+                && p.extension().is_some_and(|s| s == "bin")
+        })
+        .max()
+        .ok_or("Нет резервных копий")?;
+    let data = fs::read(path).map_err(|e| e.to_string())?;
+    Settings::parse(&data.try_into().map_err(|_| FORMAT)?)
+}
+#[test]
+fn patch_preserves_other_bytes() {
+    let mut b = [0; 154];
+    b[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 55]);
+    b[13..27].copy_from_slice(&[41, 0, 44, 0, 53, 0, 55, 0, 39, 0, 79, 0, 159, 0]);
+    b[152] = 165;
+    b[99] = 123;
+    let mut s = Settings::parse(&b).unwrap();
+    assert_eq!((s.dpi[s.active], RATES[s.rate]), (5400, 500));
+    s.dpi[3] = 5700;
+    s.rate = 3;
+    let mut expected = b;
+    expected[10] = 4;
+    expected[19] = 56;
+    assert_eq!(s.patch(b).unwrap(), expected);
+    s.count = 4;
+    s.active = 3;
+    s.colors[1] = [25, 50, 75];
+    expected[11] = 0x44;
+    expected[48..51].copy_from_slice(&[25, 50, 75]);
+    assert_eq!(s.patch(b).unwrap(), expected);
+    assert_eq!(Settings::parse(&expected).unwrap(), s);
+    s.dpi[0] = 0;
+    assert!(s.patch(b).is_err());
+    b[9] = 19;
+    assert!(Settings::parse(&b).is_err());
+}
+
+// G61 v2 stores up to 12 records. Import only unambiguous, mirrored DPI tables.
+// Never send a vendor profile file to HID or modify the vendor's data.
+pub struct G61 {
+    pub index: usize,
+    pub dpi: [u16; 7],
+    pub colors: [[u8; 3]; 7],
+}
+fn decode_g61(data: &[u8]) -> Vec<G61> {
+    const RECORD: usize = 56724;
+    const TABLE: usize = 33768;
+    const STRIDE: usize = 10496;
+    if data.len() != 12 * RECORD {
+        return vec![];
+    }
+    data.chunks_exact(RECORD)
+        .enumerate()
+        .filter_map(|(index, r)| {
+            if r[4..8] != [0x98, 0x77, 0xfb, 0xfc] || r[33932..33936] != [7, 0, 0, 0] {
+                return None;
+            }
+            let table = &r[TABLE..TABLE + 7 * 16];
+            if !(1..=2).all(|j| &r[TABLE + j * STRIDE..TABLE + j * STRIDE + table.len()] == table) {
+                return None;
+            }
+            let mut dpi = [0; 7];
+            let mut colors = [[0; 3]; 7];
+            for (i, entry) in table.chunks_exact(16).enumerate() {
+                let v = u32::from_le_bytes(entry[..4].try_into().ok()?);
+                if !(100..=16000).contains(&v) || v % 100 != 0 || entry[..4] != entry[4..8] {
+                    return None;
+                }
+                dpi[i] = v as u16;
+                colors[i].copy_from_slice(&entry[8..11]);
+            }
+            Some(G61 {
+                index: index + 1,
+                dpi,
+                colors,
+            })
+        })
+        .collect()
+}
+pub fn g61_profiles() -> Vec<G61> {
+    let Some(root) = std::env::var_os("LOCALAPPDATA") else {
+        return vec![];
+    };
+    let path = PathBuf::from(root).join("BY-COMBO3").join("pro.dct");
+    if fs::metadata(&path).map(|m| m.len()).ok() != Some(680688) {
+        return vec![];
+    }
+    fs::read(path)
+        .map(|data| decode_g61(&data))
+        .unwrap_or_default()
+}
+#[test]
+#[ignore = "requires installed G61 with local profiles"]
+fn live_g61() {
+    let p = g61_profiles();
+    assert!(!p.is_empty());
+    for s in p {
+        println!("G61 profile {} {:?}", s.index, s.dpi);
+    }
+}
+#[test]
+fn reject_invalid_g61() {
+    assert!(decode_g61(&[]).is_empty());
+    assert!(decode_g61(&vec![0; 680688]).is_empty());
+}
