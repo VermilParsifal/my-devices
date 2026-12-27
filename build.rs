@@ -4,6 +4,8 @@ mod icon;
 fn main() {
     println!("cargo:rerun-if-changed=src/kiyo.cpp");
     println!("cargo:rerun-if-changed=src/kiyo_h264.h");
+    println!("cargo:rerun-if-changed=src/kiyo_shared.h");
+    println!("cargo:rerun-if-changed=camera/common.h");
     cc::Build::new()
         .cpp(true)
         .file("src/kiyo.cpp")
@@ -16,6 +18,8 @@ fn main() {
         "oleaut32",
         "ksuser",
         "mfplat",
+        "mf",
+        "mfreadwrite",
         "mfuuid",
         "wmcodecdspuuid",
     ] {

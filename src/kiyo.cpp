@@ -11,6 +11,7 @@
 #include <atomic>
 #include <dvdmedia.h>
 #include <vector>
+#include <string>
 using Microsoft::WRL::ComPtr;
 
 // qedit.h was removed from the SDK. Keep the original ISampleGrabber ABI.
@@ -65,12 +66,14 @@ struct Media
             return hr_;                                                                                 \
     } while (0)
 #include "kiyo_h264.h"
+#include "kiyo_shared.h"
 
 // Count samples delivered by the graph, independently of UI repaint speed.
 struct __declspec(uuid("0579154A-2B53-4994-B0D0-E773148EFF85")) Counter final : IUnknown
 {
     std::unique_ptr<H264Preview> decoder;
     std::atomic<HRESULT> error{S_OK};
+    std::atomic<ULONGLONG> tick{0};
     std::atomic<ULONG> refs{1};
     std::atomic<ULONGLONG> frames{0};
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override
@@ -100,8 +103,11 @@ struct __declspec(uuid("0579154A-2B53-4994-B0D0-E773148EFF85")) Counter final : 
         HRESULT hr = decoder ? decoder->feed(time, sample) : S_OK;
         if (FAILED(hr))
             error.store(hr);
-        if (!decoder)
+        if (hr == S_OK)
+        {
+            tick.store(GetTickCount64());
             ++frames;
+        }
         return S_OK;
     }
     virtual HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE *, long)
@@ -111,6 +117,8 @@ struct __declspec(uuid("0579154A-2B53-4994-B0D0-E773148EFF85")) Counter final : 
 };
 struct Camera
 {
+    ComPtr<SharedPreview> shared;
+    std::wstring device;
     ComPtr<Counter> counter;
     ComPtr<IPin> pin;
     ComPtr<IBaseFilter> source;
@@ -128,11 +136,17 @@ struct Camera
     std::vector<long> buffer;
     ~Camera()
     {
+        if (shared)
+        {
+            shared->stop();
+            shared.Reset();
+            MFShutdown();
+        }
         if (run)
             run->Stop();
     }
 };
-static HRESULT find_kiyo(IBaseFilter **out)
+static HRESULT find_kiyo(IBaseFilter **out, std::wstring &device)
 {
     ComPtr<ICreateDevEnum> devices;
     CHECK(
@@ -151,6 +165,8 @@ static HRESULT find_kiyo(IBaseFilter **out)
                      path.bstrVal &&
                      FindStringOrdinal(FIND_FROMSTART, path.bstrVal, -1, L"vid_1532&pid_0e03&mi_00", -1,
                                        TRUE) >= 0;
+        if (match)
+            device = path.bstrVal;
         VariantClear(&path);
         if (match)
             return item->BindToObject(nullptr, nullptr, IID_PPV_ARGS(out));
@@ -160,7 +176,7 @@ static HRESULT find_kiyo(IBaseFilter **out)
 extern "C" HRESULT kiyo_open(Camera **out)
 {
     auto c = std::make_unique<Camera>();
-    CHECK(find_kiyo(&c->source));
+    CHECK(find_kiyo(&c->source, c->device));
     c->source.As(&c->image);
     c->source.As(&c->lens);
     c->source.As(&c->ks);
@@ -176,6 +192,22 @@ extern "C" HRESULT kiyo_open(Camera **out)
                               FALSE, 0, &c->pin));
     *out = c.release();
     return S_OK;
+}
+extern "C" const wchar_t *kiyo_device(Camera *c)
+{
+    return c->device.c_str();
+}
+extern "C" bool kiyo_unlocked()
+{
+    auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+    if (!desktop)
+        return false;
+    WCHAR name[128]{};
+    DWORD bytes = 0;
+    bool ok = GetUserObjectInformationW(desktop, UOI_NAME, name, sizeof(name), &bytes) &&
+              !_wcsicmp(name, L"Default");
+    CloseDesktop(desktop);
+    return ok;
 }
 extern "C" void kiyo_close(Camera *c)
 {
@@ -274,10 +306,27 @@ extern "C" int kiyo_modes(Camera *c, Mode *modes, int capacity)
     return n;
 }
 
-extern "C" HRESULT kiyo_count(Camera *c, ULONGLONG *count)
+extern "C" HRESULT kiyo_shared(Camera *c)
 {
+    TRY(MFStartup(MF_VERSION));
+    c->shared = Make<SharedPreview>();
+    return c->shared->open();
+}
+extern "C" HRESULT kiyo_count(Camera *c, ULONGLONG *count, ULONGLONG *age, Mode *mode)
+{
+    if (c->shared)
+    {
+        auto &s = *c->shared.Get();
+        std::lock_guard guard(s.mutex);
+        *count = s.count;
+        *age = s.tick ? GetTickCount64() - s.tick : 0;
+        *mode = s.mode;
+        return s.error;
+    }
     auto &cb = *c->counter.Get();
     *count = cb.decoder ? cb.decoder->decoded.load() : cb.frames.load();
+    auto tick = cb.tick.load();
+    *age = tick ? GetTickCount64() - tick : 0;
     return cb.error.load();
 }
 
@@ -351,6 +400,8 @@ extern "C" HRESULT kiyo_start(Camera *c, const Mode *requested, Mode *actual, in
 // Convert BGRX, YUY2 or decoded NV12 into a bounded RGBA preview.
 extern "C" HRESULT kiyo_frame(Camera *c, unsigned char *dst, int width, int height)
 {
+    if (c->shared)
+        return c->shared->frame(dst, width, height);
     long code;
     LONG_PTR a, b;
     while (c->events->GetEvent(&code, &a, &b, 0) == S_OK)

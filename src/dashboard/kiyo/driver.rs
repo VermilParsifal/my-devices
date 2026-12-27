@@ -41,8 +41,9 @@ pub struct Control {
     pub flags: i32,
 }
 #[repr(C)]
-#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mode {
+    #[serde(skip)]
     pub index: i32,
     pub width: i32,
     pub height: i32,
@@ -136,7 +137,10 @@ unsafe extern "C" {
     fn kiyo_close(c: *mut c_void);
     fn kiyo_modes(c: *mut c_void, modes: *mut Mode, capacity: i32) -> i32;
     fn kiyo_control(c: *mut c_void, id: i32, p: *mut Control, set: i32) -> i32;
-    fn kiyo_count(c: *mut c_void, count: *mut u64) -> i32;
+    fn kiyo_device(c: *mut c_void) -> *const u16;
+    fn kiyo_unlocked() -> bool;
+    fn kiyo_shared(c: *mut c_void) -> i32;
+    fn kiyo_count(c: *mut c_void, count: *mut u64, age: *mut u64, mode: *mut Mode) -> i32;
     fn kiyo_start(
         c: *mut c_void,
         requested: *const Mode,
@@ -152,22 +156,55 @@ impl Drop for Camera {
         unsafe { kiyo_close(self.0) }
     }
 }
-fn check(hr: i32) -> Result<(), String> {
+struct Failure {
+    message: String,
+    retry: bool,
+}
+impl Failure {
+    fn final_error(text: &str) -> Self {
+        Self {
+            message: text.into(),
+            retry: false,
+        }
+    }
+}
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            retry: true,
+        }
+    }
+}
+impl From<&str> for Failure {
+    fn from(text: &str) -> Self {
+        Self::final_error(text)
+    }
+}
+fn check(hr: i32) -> Result<(), Failure> {
     if hr >= 0 {
         return Ok(());
     }
-    Err(match hr as u32 {
+    let message: String = match hr as u32 {
+        0xC00D3EA3 => "Другое приложение перехватило камеру".into(),
         0x80070490 => "Kiyo не найдена. Проверь подключение USB.".into(),
+        0x800705AA | 0x80070020 | 0x800700AA => {
+            "Камера занята или не хватает пропускной способности USB.".into()
+        }
         0x80070005 => {
             "Нет доступа. Разреши классическим приложениям использовать камеру в Windows.".into()
         }
         _ => {
             format!("Нет ответа Kiyo ({hr:08X}). Проверь USB и закрой другие приложения с камерой.")
         }
+    };
+    Err(Failure {
+        message,
+        retry: hr as u32 != 0x80070005,
     })
 }
 impl Camera {
-    fn open() -> Result<Self, String> {
+    fn open() -> Result<Self, Failure> {
         let mut p = null_mut();
         check(unsafe { kiyo_open(&mut p) })?;
         Ok(Self(p))
@@ -184,14 +221,14 @@ impl Camera {
         let hr = unsafe { kiyo_control(self.0, id as i32, &mut p, 0) };
         (hr >= 0 && p.min <= p.max && p.value >= p.min && p.value <= p.max).then_some(p)
     }
-    fn start(&self, mode: Mode) -> Result<([usize; 2], Mode), String> {
+    fn start(&self, mode: Mode) -> Result<([usize; 2], Mode), Failure> {
         let (mut w, mut h) = (0, 0);
         let mut actual = Mode::default();
         check(unsafe { kiyo_start(self.0, &mode, &mut actual, &mut w, &mut h) })?;
         let width = w.min(800);
         Ok(([width as usize, (h * width / w).max(1) as usize], actual))
     }
-    fn frame(&self, [w, h]: [usize; 2]) -> Result<Option<Vec<u8>>, String> {
+    fn frame(&self, [w, h]: [usize; 2]) -> Result<Option<Vec<u8>>, Failure> {
         let mut pixels = vec![0; w * h * 4];
         let hr = unsafe { kiyo_frame(self.0, pixels.as_mut_ptr(), w as i32, h as i32) };
         check(hr)?;
@@ -199,21 +236,31 @@ impl Camera {
     }
 }
 pub enum Event {
+    Device(String),
     Ready(Vec<Mode>, [Option<Control>; 19]),
     Stream(Mode),
     Rate(f64),
     AutoValue(usize, i32),
     Updated(usize, Option<Control>, bool),
-    Error(String),
+    Error(String, bool),
 }
 pub struct Session {
     _lifetime: std::sync::Arc<()>,
     pub set: Sender<(usize, Control)>,
     pub events: Receiver<Event>,
-    pub frames: Receiver<([usize; 2], Vec<u8>)>,
+    pub frames: Receiver<(Instant, [usize; 2], Vec<u8>)>,
 }
 impl Session {
+    #[cfg(test)]
     pub fn new(ctx: Context, preview: Option<Mode>) -> Self {
+        Self::bound(ctx, preview, None, false)
+    }
+    pub fn bound(
+        ctx: Context,
+        preview: Option<Mode>,
+        expected: Option<String>,
+        shared: bool,
+    ) -> Self {
         let (set, commands) = mpsc::channel::<(usize, Control)>();
         let (tx, events) = mpsc::channel();
         let (video, frames) = mpsc::sync_channel(1);
@@ -232,13 +279,38 @@ impl Session {
             };
             let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             if init.is_err() {
-                notify(Event::Error("Не удалось запустить видеодрайвер".into()));
+                notify(Event::Error(
+                    "Не удалось запустить видеодрайвер".into(),
+                    false,
+                ));
                 return;
             }
-            let result = (|| -> Result<(), String> {
+            let result = (|| -> Result<(), Failure> {
+                if preview.is_some() && !unsafe { kiyo_unlocked() } {
+                    return Err("Доступ к рабочему столу закрыт".into());
+                }
                 let c = Camera::open()?;
+                let path = unsafe { windows::core::PCWSTR(kiyo_device(c.0)).to_string() }
+                    .map_err(|_| "Не удалось определить камеру")?
+                    .to_lowercase();
+                if expected.as_ref().is_some_and(|id| id != &path) {
+                    return Err(
+                        "Изменился порт или камера. Останови просмотр и обнови данные.".into(),
+                    );
+                }
+                notify(Event::Device(path));
                 let modes = c.modes();
-                let size = if let Some(m) = preview {
+                let mut shared_mode = Mode::default();
+                let size = if shared {
+                    if active.strong_count() == 0 {
+                        return Ok(());
+                    }
+                    check(unsafe { kiyo_shared(c.0) }).map_err(|mut e| {
+                        e.message = format!("my-devices Camera · {}", e.message);
+                        e
+                    })?;
+                    Some([800, 450])
+                } else if let Some(m) = preview {
                     if active.strong_count() == 0 {
                         return Ok(());
                     }
@@ -257,11 +329,16 @@ impl Session {
                 let mut measure = None;
 
                 loop {
-                    let wait = if let Some(m) = preview {
+                    let wait = if shared {
+                        Duration::from_millis(33)
+                    } else if let Some(m) = preview {
                         Duration::from_millis(1000 / m.fps().round().clamp(1., 30.) as u64)
                     } else {
                         Duration::from_secs(3600)
                     };
+                    if preview.is_some() && !unsafe { kiyo_unlocked() } {
+                        return Err("Рабочий стол заблокирован".into());
+                    }
                     match commands.recv_timeout(wait) {
                         Ok((i, mut p)) => {
                             let ok = unsafe { kiyo_control(c.0, i as i32, &mut p, 1) } >= 0;
@@ -275,15 +352,26 @@ impl Session {
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some(size) = size {
                                 let mut count = 0;
-                                let hr = unsafe { kiyo_count(c.0, &mut count) };
+                                let mut age = 0;
+                                let old = shared_mode;
+                                let hr = unsafe {
+                                    kiyo_count(c.0, &mut count, &mut age, &mut shared_mode)
+                                };
+                                if shared {
+                                    check(hr)?;
+                                    if old != shared_mode {
+                                        notify(Event::Stream(shared_mode));
+                                        measure = None;
+                                    }
+                                }
                                 if hr < 0 {
                                     return Err(format!(
                                         "Ошибка декодирования H.264 ({hr:08X}). Выбери другой формат и обнови данные."
-                                    ));
+                                    ).into());
                                 }
                                 if count != seen {
                                     seen = count;
-                                    last = Instant::now();
+                                    last = Instant::now() - Duration::from_millis(age);
                                     let (start, base) = *measure.get_or_insert((last, count));
                                     let elapsed = last.duration_since(start).as_secs_f64();
                                     if elapsed >= 1.0 {
@@ -298,11 +386,14 @@ impl Session {
                                     let Some(frame) = c.frame(size)? else {
                                         continue;
                                     };
-                                    if video.try_send((size, frame)).is_ok() {
+                                    if video.try_send((last, size, frame)).is_ok() {
                                         ctx.request_repaint();
                                     }
                                 } else if last.elapsed() > Duration::from_secs(5) {
-                                    return Err("Нет кадров. Проверь, свободна ли камера.".into());
+                                    return Err(Failure {
+                                        message: "Нет кадров. Проверь, свободна ли камера.".into(),
+                                        retry: true,
+                                    });
                                 }
                             }
                         }
@@ -312,7 +403,7 @@ impl Session {
             })();
             unsafe { CoUninitialize() };
             if let Err(e) = result {
-                notify(Event::Error(e))
+                notify(Event::Error(e.message, e.retry))
             }
         });
         Self {
@@ -328,6 +419,9 @@ impl Session {
 #[ignore = "requires a connected Kiyo and permission to start video"]
 fn live_preview() {
     let session = Session::new(Context::default(), None);
+    let Ok(Event::Device(identity)) = session.events.recv_timeout(Duration::from_secs(6)) else {
+        panic!("no device")
+    };
     let Event::Ready(modes, controls) =
         session.events.recv_timeout(Duration::from_secs(6)).unwrap()
     else {
@@ -347,12 +441,16 @@ fn live_preview() {
             assert_ne!(format, MJPG);
             continue;
         };
-        let preview = Session::new(Context::default(), Some(m));
+        let preview = Session::bound(Context::default(), Some(m), Some(identity.clone()), false);
+        assert!(matches!(
+            preview.events.recv_timeout(Duration::from_secs(6)),
+            Ok(Event::Device(id)) if id==identity
+        ));
         assert!(matches!(
             preview.events.recv_timeout(Duration::from_secs(6)),
             Ok(Event::Stream(actual)) if actual.same(m)
         ));
-        let (size, data) = preview.frames.recv_timeout(Duration::from_secs(6)).unwrap();
+        let (_, size, data) = preview.frames.recv_timeout(Duration::from_secs(6)).unwrap();
         assert_eq!(size, [800, 450]);
         assert_eq!(data.len(), 800 * 450 * 4);
         assert!(matches!(
@@ -374,4 +472,29 @@ fn live_preview() {
             }
         }
     }
+}
+
+#[test]
+#[ignore = "requires the installed virtual camera and permission to start video"]
+fn shared_preview() {
+    let m = Mode {
+        width: 1920,
+        height: 1080,
+        format: MJPG,
+        interval: 333333,
+        index: 0,
+    };
+    let s = Session::bound(Context::default(), Some(m), None, true);
+    let frame = s.frames.recv_timeout(Duration::from_secs(8));
+    let mut actual = None;
+    for e in s.events.try_iter() {
+        match e {
+            Event::Stream(m) => actual = Some(m),
+            Event::Error(e, _) => panic!("{e}"),
+            _ => (),
+        }
+    }
+    assert_eq!(frame.unwrap().1, [800, 450]);
+    println!("shared {:?}", actual);
+    assert_eq!(actual.unwrap().codec(), "NV12");
 }

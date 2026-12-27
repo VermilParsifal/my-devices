@@ -1,0 +1,20 @@
+$ErrorActionPreference="Stop"
+(Get-Process -Id $PID).PriorityClass="BelowNormal"
+Push-Location (Split-Path -Parent $PSScriptRoot)
+try {
+    $null=New-Item -ItemType Directory -Path target -Force
+    $vswhere=Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs=& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if(!$vs){throw "MSVC x64 tools not installed"}
+    $vars=Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+    $libs='ole32.lib mf.lib mfplat.lib mfreadwrite.lib mfuuid.lib mfsensorgroup.lib advapi32.lib user32.lib wtsapi32.lib'
+    foreach($task in @(
+        'camera\source.cpp /LD /Fe:target\kiyo-source.dll /link /IMPLIB:target\kiyo-source.lib /def:camera\source.def',
+        'camera\manage.cpp /Fe:target\manage-camera.exe',
+        'camera\check.cpp /Fe:target\clients.exe',
+        'camera\local.cpp /Fe:target\local-camera.exe'
+    )){
+        & cmd.exe /d /c ('call "'+$vars+'" >nul && cl /nologo /EHsc /std:c++17 /O2 /Fo:target\ '+$task+' '+$libs)
+        if($LASTEXITCODE){throw "Build failed for $task"}
+    }
+} finally {Pop-Location}

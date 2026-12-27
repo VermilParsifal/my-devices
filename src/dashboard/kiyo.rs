@@ -1,9 +1,15 @@
 use super::*;
 mod driver;
+mod profiles;
 use driver::{Control, Event, LABELS, Mode, Session};
 
 #[derive(Default)]
 pub(super) struct CameraPage {
+    device: Option<String>,
+    library: profiles::Library,
+    received: Option<Instant>,
+    retry: Option<Instant>,
+    attempts: u8,
     mic: headphones::Endpoint,
     session: Option<Session>,
     controls: [Option<Control>; 19],
@@ -13,6 +19,7 @@ pub(super) struct CameraPage {
     fps: Option<f64>,
     texture: Option<egui::TextureHandle>,
     preview: bool,
+    shared: bool,
     mirror: bool,
     ready: bool,
     error: Option<String>,
@@ -20,6 +27,10 @@ pub(super) struct CameraPage {
 impl CameraPage {
     pub fn close(&mut self) {
         self.session = None;
+        self.received = None;
+        self.retry = None;
+        self.attempts = 0;
+        self.library.cancel();
         self.texture = None;
         self.preview = false;
         self.actual = None;
@@ -30,15 +41,38 @@ impl CameraPage {
         self.close();
         self.preview = preview && self.mode.is_some();
         self.error = None;
-        self.session = Some(Session::new(
+        self.session = Some(Session::bound(
             ctx.clone(),
             self.mode.filter(|_| self.preview),
+            self.device.clone().filter(|_| self.preview),
+            self.preview && self.shared,
         ));
     }
     fn poll(&mut self, ctx: &Context) {
+        if let Some(when) = self.retry {
+            if when > Instant::now() {
+                ctx.request_repaint_after(when.saturating_duration_since(Instant::now()));
+                return;
+            }
+            let attempts = self.attempts;
+            self.open(ctx, true);
+            self.attempts = attempts;
+        }
+        if self.preview {
+            ctx.request_repaint_after(Duration::from_millis(200));
+            if self
+                .received
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
+            {
+                self.texture = None;
+                self.fps = None;
+            }
+        }
         let Some(session) = &self.session else { return };
-        for event in session.events.try_iter() {
+        let events: Vec<_> = session.events.try_iter().collect();
+        for event in events {
             match event {
+                Event::Device(id) => self.device = Some(id),
                 Event::Ready(modes, controls) => {
                     self.ready = true;
                     self.controls = controls;
@@ -55,6 +89,7 @@ impl CameraPage {
                                 .copied()
                         })
                         .or_else(|| self.modes.first().copied());
+                    self.apply_pending();
                 }
                 Event::Stream(m) => self.actual = Some(m),
                 Event::Rate(fps) => self.fps = Some(fps),
@@ -74,11 +109,22 @@ impl CameraPage {
                         ));
                     }
                 }
-                Event::Error(e) => {
+                Event::Error(e, retry) => {
                     self.ready = false;
-                    self.error = Some(e);
+                    self.library.cancel();
+                    self.received = None;
                     self.texture = None;
-                    self.preview = false;
+                    if self.preview && self.attempts < 3 && retry {
+                        let delay = 1 << self.attempts;
+                        self.attempts += 1;
+                        self.retry = Some(Instant::now() + Duration::from_secs(delay));
+                        self.error =
+                            Some(format!("{e} Повтор {}/3 через {delay} с.", self.attempts));
+                        ctx.request_repaint_after(Duration::from_secs(delay));
+                    } else {
+                        self.preview = false;
+                        self.error = Some(e);
+                    }
                     self.actual = None;
                     self.fps = None;
                     return;
@@ -86,8 +132,12 @@ impl CameraPage {
             }
         }
         if self.preview
-            && let Ok((size, bytes)) = session.frames.try_recv()
+            && let Some(session) = &self.session
+            && let Ok((stamp, size, bytes)) = session.frames.try_recv()
+            && stamp.elapsed() < Duration::from_secs(1)
         {
+            self.received = Some(stamp);
+            self.attempts = 0;
             let image = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
             match &mut self.texture {
                 Some(t) => t.set(image, Default::default()),
@@ -142,7 +192,7 @@ impl CameraPage {
                     "Веб-камера"
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.preview {
+                    if self.preview && self.texture.is_some() {
                         ui.colored_label(READY, "●  Камера включена");
                     } else {
                         ui.colored_label(MUTED, "RZ19-0232");
@@ -203,6 +253,36 @@ impl CameraPage {
             });
             ui.add_space(8.);
             ui.separator();
+            self.capture_settings(ui);
+        });
+        ui.add_space(GUTTER);
+        if !self.shared {
+            self.profiles(ui);
+        }
+        self.mic.kiyo(ui);
+        ui.add_space(GUTTER);
+        panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong("Кольцевая подсветка");
+            ui.label("Поверни кольцо по часовой стрелке, чтобы сделать свет ярче, или обратно, чтобы приглушить.");
+        });
+    }
+    fn capture_settings(&mut self, ui: &mut Ui) {
+        ui.horizontal_wrapped(|ui| {
+            let old = self.shared;
+            ui.selectable_value(&mut self.shared, false, "Razer Kiyo");
+            ui.selectable_value(&mut self.shared, true, "my-devices Camera");
+            if old != self.shared && self.preview {
+                self.open(ui.ctx(), true);
+            } else if old != self.shared && !self.ready {
+                self.open(ui.ctx(), false);
+            }
+        });
+        if self.shared {
+            ui.small(
+                "Совместный просмотр. Режим задаёт приложение, управляющее виртуальной камерой.",
+            );
+        } else {
             ui.strong("Режим захвата");
             if let Some(current) = self.mode {
                 let mut selected = current;
@@ -239,37 +319,32 @@ impl CameraPage {
             } else if self.ready {
                 ui.colored_label(SUN, "Нет доступных режимов захвата");
             }
-            ui.add_space(6.);
-            if let Some(m) = self.actual.filter(|_| self.texture.is_some()) {
-                let matched = self.mode.is_some_and(|requested| requested.same(m));
-                ui.colored_label(
-                    if matched { READY } else { SUN },
-                    format!("Камера  ·  {}", m.label()),
-                );
-                if !matched {
-                    ui.colored_label(SUN, "Драйвер согласовал другой режим");
-                }
-                if let Some(rate) = self.fps {
-                    let differs=(rate-m.fps()).abs()>m.fps()*0.1;
-                    ui.colored_label(if differs {SUN} else {READY},format!("Поступает {rate:.1} к/с  ·  превью до 30 к/с"))
-                        .on_hover_text("Число кадров потока за секунду. Отклонение от режима камеры больше 10% выделено жёлтым.");
-                } else {
-                    ui.small("Измеряем частоту потока…");
-                }
-            } else if self.preview {
-                ui.small("Ожидание первого кадра…");
-            } else {
-                ui.small("Захват остановлен. Включи предпросмотр для проверки режима.");
+        }
+        ui.add_space(6.);
+        if let Some(m) = self.actual.filter(|_| self.texture.is_some()) {
+            let matched = self.shared || self.mode.is_some_and(|requested| requested.same(m));
+            ui.colored_label(
+                if matched { READY } else { SUN },
+                format!("Камера  ·  {}", m.label()),
+            );
+            if !matched {
+                ui.colored_label(SUN, "Драйвер согласовал другой режим");
             }
-        });
-        ui.add_space(GUTTER);
-        self.mic.kiyo(ui);
-        ui.add_space(GUTTER);
-        panel().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.strong("Кольцевая подсветка");
-            ui.label("Поверни кольцо по часовой стрелке, чтобы сделать свет ярче, или обратно, чтобы приглушить.");
-        });
+            if let Some(t) = self.received {
+                ui.small(format!("Возраст кадра · {} мс", t.elapsed().as_millis()));
+            }
+            if let Some(rate) = self.fps {
+                let differs = (rate - m.fps()).abs() > m.fps() * 0.1;
+                ui.colored_label(if differs {SUN} else {READY},format!("Поступает {rate:.1} к/с  ·  превью до 30 к/с"))
+                        .on_hover_text("Число кадров потока за секунду. Отклонение от режима камеры больше 10% выделено жёлтым.");
+            } else {
+                ui.small("Измеряем частоту потока…");
+            }
+        } else if self.preview {
+            ui.small("Ожидание первого кадра…");
+        } else {
+            ui.small("Захват остановлен. Включи предпросмотр для проверки режима.");
+        }
     }
     fn settings(&mut self, ui: &mut Ui) {
         if !self.ready {
@@ -560,4 +635,28 @@ fn model(p: &Painter, rect: Rect) {
     for i in -3..=3 {
         p.circle_filled(at(i as f32 * 5., 40.), 1.5 * s, dark);
     }
+}
+
+#[test]
+fn stale_frames_and_close_clear_recovery() {
+    let ctx = Context::default();
+    let mut page = CameraPage {
+        preview: true,
+        received: Some(Instant::now() - Duration::from_secs(2)),
+        fps: Some(60.),
+        texture: Some(ctx.load_texture(
+            "stale",
+            egui::ColorImage::new([1, 1], vec![Color32::BLACK]),
+            Default::default(),
+        )),
+        ..Default::default()
+    };
+    page.poll(&ctx);
+    assert!(page.texture.is_none() && page.fps.is_none());
+    page.retry = Some(Instant::now());
+    page.attempts = 2;
+    page.close();
+    page.poll(&ctx);
+    assert!(page.retry.is_none() && page.session.is_none() && !page.preview);
+    assert_eq!(page.attempts, 0);
 }
