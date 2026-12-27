@@ -82,18 +82,22 @@ impl Link for Port {
     fn exchange(&mut self, mut p: Packet) -> Result<Packet, String> {
         self.transfer(&mut p, true, 900)?;
         let mut r = [0; 64];
-        self.transfer(
-            &mut r,
-            false,
-            if matches!(word(&p, 2), 6 | 0x104) {
-                4000
-            } else {
-                1000
-            },
-        )?;
-        if r[..4] != [2, 4, 4, 0] || r[4..6] != p[2..4] {
-            return Err("Неожиданный ответ. Закрой Ultimate Software и прочитай заново.".into());
+        let cmd = word(&p, 2);
+        let timeout = if matches!(cmd, 6 | 0x104) { 4000 } else { 1200 };
+        let deadline = std::time::Instant::now() + Duration::from_millis(timeout);
+        loop {
+            let remaining = deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .as_millis() as u32;
+            if remaining == 0 {
+                return Err(format!("Нет подтверждения команды {cmd:#06x}"));
+            }
+            self.transfer(&mut r, false, remaining)
+                .map_err(|e| format!("{e} (команда {cmd:#06x})"))?;
+            if r[..4] == [2, 4, 4, 0] && r[4..6] == p[2..4] && (cmd != 2 || r[14..18] == p[14..18])
+            {
+                return Ok(r);
+            }
         }
-        Ok(r)
     }
 }

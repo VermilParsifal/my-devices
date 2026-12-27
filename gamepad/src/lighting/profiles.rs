@@ -215,7 +215,7 @@ pub(super) fn create(
     profile: Profile,
 ) -> Result<Snapshot, String> {
     let fresh = read(dev)?;
-    if fresh.raw != old.raw {
+    if !fresh.matches_settings(&old.raw) {
         return Err("Данные изменились. Нажми «Прочитать» ещё раз.".into());
     }
     let (next, spans) = prepare(&fresh, s, &profile)?;
@@ -224,7 +224,7 @@ pub(super) fn create(
     } = profile
     {
         copy_macros(dev, &fresh, src, s)?;
-        if read(dev)?.raw != fresh.raw {
+        if !read(dev)?.matches_settings(&fresh.raw) {
             return Err("Профиль изменился при копировании".into());
         }
     }

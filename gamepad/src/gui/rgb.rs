@@ -3,6 +3,7 @@ use crate::lighting::{self, Preset, Profile, Request, Rgb, Snapshot};
 
 const EFFECTS: [&str; 4] = ["След", "Огонь", "24 LED", "Выкл."];
 type Library = [Option<Preset>; 3];
+type Active = Option<(usize, [u8; 2])>;
 fn path() -> std::path::PathBuf {
     config::app_dir().join("lighting.json")
 }
@@ -20,6 +21,10 @@ pub(super) struct Editor {
     pixel: usize,
     loaded: bool,
     connected: bool,
+    test_preset: Option<usize>,
+    active: Option<Active>,
+    check: Option<mpsc::Receiver<Option<Active>>>,
+    next_check: Option<Instant>,
     snap: Option<Snapshot>,
     pending: Option<mpsc::Receiver<Result<Snapshot, String>>>,
     saving: Option<usize>,
@@ -69,7 +74,9 @@ impl Editor {
         match result {
             Ok(s) => {
                 if self.snap.is_none() {
-                    self.effect = (s.theme - 2) as usize;
+                    if (2..=5).contains(&s.theme) {
+                        self.effect = (s.theme - 2) as usize;
+                    }
                 }
                 for i in 0..3 {
                     if s.enabled(i) {
@@ -97,7 +104,30 @@ impl Editor {
             }
         }
     }
-    pub fn show(&mut self, ui: &mut egui::Ui, xinput: bool) {
+    pub fn test_levels(&self) -> [u8; 2] {
+        if let Some(i) = self.test_preset {
+            return self.presets[i].motors.map(|v| v.unwrap_or(60));
+        }
+        self.active.flatten().map_or([60; 2], |(_, levels)| levels)
+    }
+    pub fn test_controls(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.test_preset, None, "Авто");
+            for i in 0..3 {
+                ui.selectable_value(&mut self.test_preset, Some(i), format!("Пресет {}", i + 1));
+            }
+        });
+        let source = match (self.test_preset, self.active.flatten()) {
+            (Some(i), _) => format!("Пресет {}", i + 1),
+            (None, Some((i, _))) => format!("Слот {}", i + 1),
+            _ => "По умолчанию".into(),
+        };
+        let [l, r] = self.test_levels();
+        ui.small(format!(
+            "{source}   ·   Левый {l}%   ·   Правый {r}%   ·   0,5 с"
+        ));
+    }
+    pub fn update(&mut self, ui: &mut egui::Ui, xinput: bool, profiles: bool) {
         if !self.loaded {
             self.loaded = true;
             self.new_names = std::array::from_fn(|i| format!("Профиль {}", i + 1));
@@ -117,27 +147,63 @@ impl Editor {
         if xinput != self.connected {
             self.connected = xinput;
             self.snap = None;
-            if xinput {
-                self.start(Request::Read, "Профили прочитаны".into())
+            self.active = None;
+            self.check = None;
+            self.next_check = None;
+            self.error = false;
+        }
+        if !xinput {
+            return;
+        }
+        if profiles && self.snap.is_none() && !self.error && self.pending.is_none() {
+            self.start(Request::Read, "Профили прочитаны".into())
+        }
+        if let Some(rx) = &self.check {
+            if let Ok(active) = rx.try_recv() {
+                self.active = active;
+                self.check = None;
             }
         }
+        let now = Instant::now();
+        if self.check.is_none()
+            && self.pending.is_none()
+            && self.next_check.is_none_or(|at| at <= now)
+        {
+            let (tx, rx) = mpsc::channel();
+            self.check = Some(rx);
+            self.next_check = Some(now + Duration::from_millis(1200));
+            std::thread::spawn(move || {
+                let _ = tx.send(lighting::active_motors().ok());
+            });
+        }
+    }
+    pub fn show(&mut self, ui: &mut egui::Ui) {
+        let xinput = self.connected;
         let busy = self.pending.is_some();
         ui.horizontal(|ui| {
             if busy {
                 ui.spinner();
                 ui.label("Обмен с геймпадом…");
             } else if let Some(s) = &self.snap {
-                let slot = if s.active() == 3 {
+                let index = self
+                    .active
+                    .map_or(s.active(), |v| v.map_or(3, |(slot, _)| slot));
+                let slot = if index == 3 {
                     "стандартный".into()
                 } else {
-                    format!("слот {}", s.active() + 1)
+                    format!("слот {}", index + 1)
                 };
-                ui.colored_label(
-                    ACCENT_GREEN,
-                    format!("XInput · {slot} · {}", EFFECTS[(s.theme - 2) as usize]),
-                );
+                let effect = match s.theme {
+                    2..=5 => EFFECTS[(s.theme - 2) as usize].to_owned(),
+                    code => format!("Режим {code}"),
+                };
+                ui.colored_label(ACCENT_GREEN, format!("XInput · {slot} · {effect}"));
             } else {
-                ui.weak("Для записи нужен XInput");
+                ui.weak(if xinput {
+                    "XInput · нет данных"
+                } else {
+                    "Для записи нужен XInput"
+                });
             }
             if ui
                 .add_enabled(!busy, egui::Button::new("Прочитать"))
@@ -167,6 +233,7 @@ impl Editor {
                     .clicked()
                 {
                     self.selected = i;
+                    self.test_preset = Some(i);
                     self.slot = i;
                     self.skip_rgb = false;
                     self.skip_motors = false;
@@ -235,7 +302,8 @@ impl Editor {
             {
                 let mut value = motor.unwrap_or(100);
                 if level(ui, label, &mut value) {
-                    *motor = Some(value)
+                    *motor = Some(value);
+                    self.test_preset = Some(i);
                 }
             }
             if p.motors.contains(&None) {
@@ -451,7 +519,9 @@ impl Editor {
                 }
             }
         } else {
-            ui.weak("Переключи геймпад в XInput для записи в аппаратный профиль.");
+            if !self.connected {
+                ui.weak("Переключи геймпад в XInput для записи в аппаратный профиль.");
+            }
         }
     }
 }
@@ -470,6 +540,26 @@ fn color(ui: &mut egui::Ui, label: &str, rgb: &mut Rgb) {
     ui.label(label);
     ui.color_edit_button_srgb(rgb);
     ui.monospace(format!("#{:02X}{:02X}{:02X}", rgb[0], rgb[1], rgb[2]));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn test_motor_source() {
+        let mut editor = Editor::default();
+        assert_eq!(editor.test_levels(), [60, 60]);
+        editor.active = Some(Some((0, [88, 88])));
+        assert_eq!(editor.test_levels(), [88, 88]);
+        editor.test_preset = Some(1);
+        editor.presets[1].motors = [Some(40), Some(70)];
+        assert_eq!(editor.test_levels(), [40, 70]);
+        editor.presets[1].motors = [Some(0), None];
+        assert_eq!(editor.test_levels(), [0, 60]);
+        editor.active = Some(None);
+        editor.test_preset = None;
+        assert_eq!(editor.test_levels(), [60, 60]);
+    }
 }
 
 fn preview(ui: &mut egui::Ui, p: &Preset, effect: usize, selected: usize) -> Option<usize> {

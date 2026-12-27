@@ -67,7 +67,6 @@ pub enum Shortcut {
 pub struct Gamepad {
     rgb: rgb::Editor,
     tab: Tab,
-    strength: u8,
     pulse: Option<Pulse>,
     xbox: Xbox,
     using_xbox: bool,
@@ -111,7 +110,6 @@ impl Gamepad {
         Self {
             tab: Tab::Bindings,
             rgb: rgb::Editor::default(),
-            strength: 60,
             pulse: None,
             xbox: Xbox::new(),
             using_xbox: false,
@@ -331,6 +329,8 @@ impl Gamepad {
         self.status = self.shared.snapshot();
         (self.raw, self.hz) = self.shared.live_telemetry();
         self.using_xbox = xinput && self.raw.is_none();
+        self.rgb
+            .update(ui, self.using_xbox, self.tab == Tab::Lighting);
         if self.using_xbox {
             self.raw = self.xbox.sample();
         }
@@ -486,7 +486,7 @@ impl Gamepad {
         back
     }
     fn test_motor(&mut self, motor: Motor) {
-        let pulse = Pulse::new(motor, self.strength);
+        let pulse = Pulse::new(motor, self.rgb.test_levels());
         if self.shared.live_telemetry().0.is_some() && !self.paused {
             *self.shared.test_rumble.lock().unwrap() = Some(pulse);
         } else if !self.using_xbox || !self.xbox.play(pulse) {
@@ -563,11 +563,7 @@ impl Gamepad {
         });
         ui.add_space(8.);
         card(ui, "Тест вибрации", |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Сила");
-                ui.add(egui::Slider::new(&mut self.strength, 1..=100).suffix("%"));
-                ui.label(RichText::new("0,5 с").color(TEXT_DIM));
-            });
+            self.rgb.test_controls(ui);
             ui.add_enabled_ui(
                 self.raw.is_some() && (self.using_xbox || !self.paused),
                 |ui| {
@@ -739,7 +735,7 @@ impl Gamepad {
         ui.add_space(4.);
         match self.tab {
             Tab::Lighting => card(ui, "Подсветка и вибрация", |ui| {
-                self.rgb.show(ui, self.using_xbox)
+                self.rgb.show(ui)
             }),
             Tab::Drivers => self.draw_drivers_panel(ui),
             Tab::Settings => self.general(ui),

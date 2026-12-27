@@ -15,6 +15,8 @@ pub use bridge::{BridgePhase, SharedState};
 pub use gui::{Gamepad, Shortcut};
 
 use std::sync::Arc;
+// Battery and profile commands share the receiver's HID reply queue.
+pub static RECEIVER_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use windows_sys::core::w;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
 use windows_sys::Win32::System::Threading::CreateMutexW;

@@ -11,12 +11,12 @@ pub enum Motor {
 }
 
 impl Motor {
-    pub fn levels(self, strength: u8) -> (u8, u8) {
-        let power = (strength.min(100) as u16 * 255 / 100) as u8;
+    pub fn levels(self, strength: [u8; 2]) -> (u8, u8) {
+        let [left, right] = strength.map(|v| (v.min(100) as u16 * 255 / 100) as u8);
         match self {
-            Self::Left => (power, 0),
-            Self::Right => (0, power),
-            Self::Both => (power, power),
+            Self::Left => (left, 0),
+            Self::Right => (0, right),
+            Self::Both => (left, right),
         }
     }
 }
@@ -24,11 +24,11 @@ impl Motor {
 #[derive(Clone, Copy)]
 pub struct Pulse {
     pub motor: Motor,
-    pub strength: u8,
+    pub strength: [u8; 2],
     pub until: Instant,
 }
 impl Pulse {
-    pub fn new(motor: Motor, strength: u8) -> Self {
+    pub fn new(motor: Motor, strength: [u8; 2]) -> Self {
         Self {
             motor,
             strength,
@@ -169,10 +169,11 @@ mod tests {
     use super::*;
     #[test]
     fn isolates_motors_and_expires() {
-        assert_eq!(Motor::Left.levels(100), (255, 0));
-        assert_eq!(Motor::Right.levels(50), (0, 127));
-        assert_eq!(Motor::Both.levels(20), (51, 51));
-        let pulse = Pulse::new(Motor::Right, 100);
+        assert_eq!(Motor::Left.levels([40, 70]), (102, 0));
+        assert_eq!(Motor::Right.levels([40, 70]), (0, 178));
+        assert_eq!(Motor::Both.levels([40, 70]), (102, 178));
+        assert_eq!(Motor::Both.levels([0, 100]), (0, 255));
+        let pulse = Pulse::new(Motor::Right, [0, 100]);
         assert_eq!(pulse.output(pulse.until - DURATION), Some((0, 255)));
         assert_eq!(pulse.output(pulse.until), None);
     }

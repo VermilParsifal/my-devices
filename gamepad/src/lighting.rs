@@ -75,6 +75,10 @@ fn blocks(slot: usize) -> [(usize, usize); 3] {
     ]
 }
 impl Snapshot {
+    // Bytes 18..20 follow the physical profile button even during a transfer.
+    fn matches_settings(&self, other: &Record) -> bool {
+        self.raw[..18] == other[..18] && self.raw[20..] == other[20..]
+    }
     pub fn active(&self) -> usize {
         word(&self.raw, 18) as usize
     }
@@ -148,8 +152,10 @@ trait Link {
 }
 fn theme(dev: &mut impl Link) -> Result<u8, String> {
     let r = dev.exchange(frame(0x41, 0, 0, 0, &[]))?;
-    if word(&r, 6) != 1 || !(2..=5).contains(&r[18]) {
-        return Err("Неизвестный режим подсветки".into());
+    // Some firmware reports an additional theme (e.g. 6). Preserve the
+    // opaque value for verification without sending it as a command.
+    if word(&r, 6) != 1 {
+        return Err("Неполный ответ о режиме подсветки".into());
     }
     Ok(r[18])
 }
@@ -238,7 +244,7 @@ fn plan(
 
 fn save(dev: &mut impl Link, old: &Snapshot, slot: usize, p: &Preset) -> Result<Snapshot, String> {
     let fresh = read(dev)?;
-    if fresh.raw != old.raw {
+    if !fresh.matches_settings(&old.raw) {
         return Err("Профиль изменился. Нажми «Прочитать» и проверь слот.".into());
     }
     let (next, spans) = plan(&fresh, slot, p)?;
@@ -269,7 +275,7 @@ fn apply(
         Ok(())
     })?;
     let after = read(dev)?;
-    if after.raw != next || after.theme != fresh.theme {
+    if !after.matches_settings(&next) || after.theme != fresh.theme {
         return Err("Проверка после записи не прошла. Прочитай профиль заново.".into());
     }
     Ok(after)
@@ -299,7 +305,32 @@ pub enum Request {
     Create(Box<Snapshot>, usize, Profile),
     Theme(u8),
 }
+pub fn active_motors() -> Result<Option<(usize, [u8; 2])>, String> {
+    let _receiver = crate::RECEIVER_IO.lock().unwrap_or_else(|e| e.into_inner());
+    let mut dev = port::Port::open()?;
+    let mut snapshot = Snapshot {
+        raw: [0; SIZE],
+        theme: 0,
+    };
+    for (off, n) in [(0, 20), (116, 36)] {
+        let req = frame(2, 0, off, n, &[]);
+        let r = dev.exchange(req)?;
+        if word(&r, 6) as usize != n || r[14..18] != req[14..18] {
+            return Err("Неполный ответ профиля".into());
+        }
+        snapshot.raw[off..off + n].copy_from_slice(&r[18..18 + n]);
+        if !snapshot.enabled(snapshot.active()) {
+            return Ok(None);
+        }
+    }
+    let slot = snapshot.active();
+    Ok(Some((
+        slot,
+        snapshot.preset(slot).motors.map(|v| v.unwrap_or(60)),
+    )))
+}
 pub fn run(job: Request) -> Result<Snapshot, String> {
+    let _receiver = crate::RECEIVER_IO.lock().unwrap_or_else(|e| e.into_inner());
     let mut dev = port::Port::open()?;
     match job {
         Request::Read => read(&mut dev),
@@ -628,6 +659,7 @@ mod tests {
     #[ignore = "read only: requires connected Ultimate 2 Wireless in XInput"]
     fn live_rgb_read() {
         let snap = run(Request::Read).unwrap();
+        println!("Active motor settings: {:?}", active_motors().unwrap());
         println!(
             "theme {}, slot {}, enabled {:?}",
             snap.theme,

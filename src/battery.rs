@@ -76,6 +76,9 @@ fn open(path: &str, write: bool) -> Option<File> {
 }
 
 fn read_receiver(path: &str) -> Option<Battery> {
+    let _receiver = gamepad::RECEIVER_IO
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     // Only send status queries to the vendor collection, never keyboard or game input.
     let file = open(path, true)?;
     let mut caps: HIDP_CAPS = unsafe { std::mem::zeroed() };
