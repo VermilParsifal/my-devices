@@ -14,6 +14,8 @@ const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
 const KEY: u32 = 0xff00ff;
 const BATTERY_WIDTH: i32 = 75;
 const CONTROL_WIDTH: i32 = 44;
+const PREVIEW_TIME: Duration = Duration::from_millis(800);
+const PREVIEW_TIMER: usize = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelTarget {
@@ -122,10 +124,13 @@ impl Panel {
         } else if old.map(|m| m.0) != value.map(|m| m.0) {
             None
         } else {
-            before.filter(|at| at.elapsed() < Duration::from_secs(2))
+            before.filter(|at| at.elapsed() < PREVIEW_TIME)
         };
         MIC_PREVIEW.set(after);
         if (old != value || before != after) && !self.hwnd.is_null() {
+            if before != after {
+                schedule_preview(self.hwnd);
+            }
             unsafe {
                 InvalidateRect(self.hwnd, null(), 0);
             }
@@ -140,6 +145,7 @@ impl Panel {
         if before != after || changed {
             LEVELS.set(after);
             if !self.hwnd.is_null() {
+                schedule_preview(self.hwnd);
                 unsafe {
                     InvalidateRect(self.hwnd, null(), 0);
                 }
@@ -164,6 +170,7 @@ impl Panel {
         SAMPLE.set(None);
         MOUSE.set(None);
         LEVELS.set([None; 2]);
+        MIC_PREVIEW.set(None);
         HEADSET.set(None);
         *self = Self {
             mouse: self.mouse,
@@ -299,10 +306,39 @@ impl Panel {
     }
 }
 
+// Expire previews independently of the slower tray refresh.
+fn schedule_preview(hwnd: HWND) {
+    let first = LEVELS
+        .get()
+        .into_iter()
+        .flatten()
+        .map(|(_, at)| at)
+        .chain(MIC_PREVIEW.get())
+        .min();
+    unsafe {
+        KillTimer(hwnd, PREVIEW_TIMER);
+        if let Some(at) = first {
+            let remaining = PREVIEW_TIME.saturating_sub(at.elapsed());
+            SetTimer(hwnd, PREVIEW_TIMER, remaining.as_millis() as u32 + 1, None);
+        }
+    }
+}
+
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     unsafe {
         match msg {
             WM_PAINT => paint(hwnd),
+            WM_TIMER if wp == PREVIEW_TIMER => {
+                let now = Instant::now();
+                LEVELS.set(levels(LEVELS.get(), [None; 2], now));
+                MIC_PREVIEW.set(
+                    MIC_PREVIEW
+                        .get()
+                        .filter(|at| now.duration_since(*at) < PREVIEW_TIME),
+                );
+                schedule_preview(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
             WM_LBUTTONUP => {
                 let mut rect = zeroed();
                 GetClientRect(hwnd, &mut rect);
@@ -341,15 +377,26 @@ fn label(sample: Option<Battery>) -> String {
     sample.map_or_else(|| "—".into(), |b| format!("{}%", b.percent))
 }
 
-fn battery_color(sample: Option<Battery>) -> u32 {
-    match sample {
-        Some(b) if b.charging => 0xb6ec85,
-        Some(b) if b.percent <= 20 => 0x777aff,
-        Some(_) => 0xfff6eb,
-        None => 0xb3a394,
-    }
-}
+// Win32 COLORREF stores the red channel in the low byte.
+const ICON: u32 = 0xe3caab;
+const MUTED_RED: u32 = 0x777aff;
+const MIC_GRAY: u32 = 0xc6bdb4;
 
+fn battery_color(sample: Option<Battery>) -> u32 {
+    let Some(b) = sample else { return 0xb3a394 };
+    // Stops at 20%, 40%, 60%, 80% and 100%. Power is shown separately.
+    let stops = [MUTED_RED, 0x68afff, 0x77dbf5, 0x91e8bd, 0xb6ec85];
+    let pos = u32::from(b.percent.clamp(20, 100)) - 20;
+    let index = (pos / 20).min(3) as usize;
+    let t = pos - index as u32 * 20;
+    let mut color = 0;
+    for shift in [0, 8, 16] {
+        let a = (stops[index] >> shift) & 255;
+        let b = (stops[index + 1] >> shift) & 255;
+        color |= ((a * (20 - t) + b * t + 10) / 20) << shift;
+    }
+    color
+}
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = zeroed();
@@ -402,24 +449,50 @@ fn paint(hwnd: HWND) {
             SelectObject(dc, old);
             DeleteObject(font);
         };
+        let device = |left: i32, icon: &str, tint, charging: bool, color, text: &str| {
+            let offset = if charging { 4 } else { 0 };
+            draw(
+                left + 2,
+                left + 31 - offset,
+                17,
+                w!("Segoe MDL2 Assets"),
+                tint,
+                icon,
+            );
+            if charging {
+                draw(
+                    left + 23,
+                    left + 36,
+                    12,
+                    w!("Segoe MDL2 Assets"),
+                    ICON,
+                    "\u{e945}",
+                );
+            }
+            draw(
+                left + 29 + offset,
+                left + 73,
+                14,
+                w!("Segoe UI Semibold"),
+                color,
+                text,
+            );
+        };
         let sample = SAMPLE.get();
         let headset = HEADSET.get();
         use gamepad::BridgePhase::*;
         let icon_color = match PHASE.get() {
             MouseMode => 0xf5d564,
             Paused => 0x79ceff,
-            VigemMissing => 0x777aff,
-            Connected => 0xb6ec85,
-            WaitingController if sample.is_some() => 0xe3caab,
-            WaitingController => 0xb3a394,
+            VigemMissing => MUTED_RED,
+            Connected | WaitingController => ICON,
         };
-        if sample.is_some() {
-            draw(4, 30, 18, w!("Segoe MDL2 Assets"), icon_color, "\u{e7fc}");
-            draw(
-                29,
-                73,
-                14,
-                w!("Segoe UI Semibold"),
+        if let Some(b) = sample {
+            device(
+                0,
+                "\u{e7fc}",
+                icon_color,
+                b.charging,
                 battery_color(sample),
                 &label(sample),
             );
@@ -428,78 +501,29 @@ fn paint(hwnd: HWND) {
         if let (Some(left), Some(battery)) = (strip.mouse, MOUSE.get()) {
             let (color, text) = match battery {
                 Power::Level(b) => (battery_color(Some(b)), label(Some(b))),
-                Power::ChargingWithoutLevel => (0xb6ec85, "Заряд".into()),
+                Power::ChargingWithoutLevel => (ICON, "Заряд".into()),
             };
-            draw(
-                left + 3,
-                left + 30,
-                17,
-                w!("Segoe MDL2 Assets"),
-                0xe3caab,
-                "\u{e962}",
-            );
-            draw(
-                left + 29,
-                left + 73,
-                14,
-                w!("Segoe UI Semibold"),
-                color,
-                &text,
-            );
+            device(left, "\u{e962}", ICON, battery.charging(), color, &text);
         }
         if let Some(left) = strip.headset {
-            draw(
-                left + 3,
-                left + 30,
-                17,
-                w!("Segoe MDL2 Assets"),
-                if MUTED.get() { 0x777aff } else { 0xe3caab },
-                "\u{e7f6}",
-            );
+            let tint = if MUTED.get() { MUTED_RED } else { ICON };
             let (color, text) = volume.map_or_else(
                 || (battery_color(headset), label(headset)),
                 |(v, _)| {
-                    if MUTED.get() {
-                        (0x777aff, format!("{v}%"))
-                    } else {
-                        (0xf5d564, format!("{v}%"))
-                    }
+                    (
+                        if MUTED.get() { MUTED_RED } else { 0xf5d564 },
+                        format!("{v}%"),
+                    )
                 },
             );
-            draw(
-                left + 29,
-                left + 73,
-                14,
-                w!("Segoe UI Semibold"),
+            device(
+                left,
+                "\u{e7f6}",
+                tint,
+                headset.is_some_and(|b| b.charging),
                 color,
                 &text,
             );
-        }
-        // Use a small vector bolt so the indicator also works without emoji fonts.
-        for (left, power) in [
-            (Some(0), sample.map(Power::Level)),
-            (strip.mouse, MOUSE.get()),
-            (strip.headset, headset.map(Power::Level)),
-        ] {
-            if let Some(x) = left
-                && power.is_some_and(Power::charging)
-            {
-                let points = [
-                    (27, 3),
-                    (31, 3),
-                    (28, 8),
-                    (32, 8),
-                    (24, 17),
-                    (26, 11),
-                    (23, 11),
-                ]
-                .map(|(dx, dy)| POINT {
-                    x: px(x + dx),
-                    y: px(dy),
-                });
-                SetDCBrushColor(dc, 0x64d5f5);
-                Polygon(dc, points.as_ptr(), points.len() as i32);
-            }
         }
         SetDCBrushColor(dc, 0x594837);
         for x in strip
@@ -526,7 +550,7 @@ fn paint(hwnd: HWND) {
                 strip.mic,
                 14,
                 w!("Segoe UI Semibold"),
-                0x79ceff,
+                ICON,
                 &format!("{v}%"),
             );
         } else {
@@ -535,13 +559,13 @@ fn paint(hwnd: HWND) {
                 strip.mic,
                 17,
                 w!("Segoe MDL2 Assets"),
-                0x79ceff,
+                ICON,
                 "\u{e706}",
             );
         }
         let color = match MIC.get() {
-            Some((false, _)) => 0xb6ec85,
-            Some((true, _)) => 0x777aff,
+            Some((false, _)) => MIC_GRAY,
+            Some((true, _)) => MUTED_RED,
             None => 0x88796c,
         };
         if let (Some((_, v)), Some(_)) = (MIC.get(), MIC_PREVIEW.get()) {
@@ -570,6 +594,22 @@ fn paint(hwnd: HWND) {
 
 #[cfg(test)]
 #[test]
+fn charge_palette_is_continuous_and_independent_of_power() {
+    let color = |percent, charging| battery_color(Some(Battery { percent, charging }));
+    assert_eq!(color(0, false), MUTED_RED);
+    assert_eq!(color(20, true), MUTED_RED);
+    assert_eq!(color(100, true), 0xb6ec85);
+    for p in 21..=100 {
+        let c = color(p, false);
+        assert_eq!(c, color(p, true));
+        assert_ne!(c, color(p - 1, false));
+        for shift in [0, 8, 16] {
+            assert!(((c >> shift) & 255).abs_diff((color(p - 1, false) >> shift) & 255) <= 4);
+        }
+    }
+}
+
+#[test]
 fn battery_updates_are_independent() {
     let mut panel = Panel::default();
     let pad = Some(Battery {
@@ -588,7 +628,7 @@ fn battery_updates_are_independent() {
         charging: true,
     });
     assert!(panel.update_headset(powered));
-    assert_eq!(battery_color(panel.headset), 0xb6ec85);
+    assert_eq!(battery_color(panel.headset), MUTED_RED);
     assert!(panel.update_headset(headphones));
     panel.update_mouse(headphones.map(Power::Level));
     panel.update_mouse(powered.map(Power::Level));
@@ -753,20 +793,24 @@ fn levels(
     now: Instant,
 ) -> [Option<(u32, Instant)>; 2] {
     std::array::from_fn(|i| {
-        values[i].map(|v| (v, now)).or_else(|| {
-            previous[i].filter(|(_, at)| now.duration_since(*at) < Duration::from_secs(2))
-        })
+        values[i]
+            .map(|v| (v, now))
+            .or_else(|| previous[i].filter(|(_, at)| now.duration_since(*at) < PREVIEW_TIME))
     })
 }
 #[test]
 fn independent_level_timeouts() {
     let t = Instant::now();
     let initial = levels([None; 2], [Some(60), Some(90)], t);
-    let later = levels(initial, [Some(62), None], t + Duration::from_secs(1));
-    let expired = levels(later, [None; 2], t + Duration::from_secs(2));
+    let later = levels(initial, [Some(62), None], t + Duration::from_millis(400));
+    assert_eq!(
+        levels(later, [None; 2], t + Duration::from_millis(799)),
+        later
+    );
+    let expired = levels(later, [None; 2], t + Duration::from_millis(800));
     assert_eq!(expired.map(|v| v.map(|x| x.0)), [Some(62), None]);
     assert_eq!(
-        levels(expired, [None; 2], t + Duration::from_secs(3)),
+        levels(expired, [None; 2], t + Duration::from_millis(1200)),
         [None; 2]
     );
 }
