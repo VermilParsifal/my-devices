@@ -121,7 +121,15 @@ impl Effects {
             ui.horizontal(|ui| {
                 let mut on = self.on(i);
                 if ui
-                    .add_sized([148., 22.], egui::Checkbox::new(&mut on, label))
+                    .allocate_ui_with_layout(
+                        vec2(158., 26.),
+                        egui::Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_width(158.);
+                            ui.checkbox(&mut on, label)
+                        },
+                    )
+                    .inner
                     .changed()
                 {
                     self.enable(i, on);
@@ -132,12 +140,14 @@ impl Effects {
                     22..=25 => 0..=45,
                     _ => 0..=100,
                 };
-                ui.spacing_mut().slider_width = (ui.available_width() - 116.).clamp(50., 230.);
+                let previous = ui.spacing().interact_size.x;
+                size_slider(ui, false);
                 let slider = egui::Slider::new(&mut self.values[i], range).suffix("%");
                 if ui.add(slider).changed() {
                     self.enable(i, true);
                 }
-                if ui.small_button("Сброс").clicked() {
+                ui.spacing_mut().interact_size.x = previous;
+                if reset_button(ui, self.on(i) || self.values[i] != 0, "0%") {
                     self.values[i] = 0;
                     self.enable(i, false);
                 }

@@ -575,10 +575,64 @@ fn options(modes: &[Mode], selected: Mode, axis: usize) -> Vec<Mode> {
     choices
 }
 
+const RESET_WIDTH: f32 = 28.;
+const AUTO_WIDTH: f32 = 60.;
+
+// Reserve the same space for numeric editing, including suffixes like "6500 K".
+fn size_slider(ui: &mut Ui, auto_column: bool) {
+    let gap = ui.spacing().item_spacing.x;
+    let auto = if auto_column { AUTO_WIDTH + gap } else { 0. };
+    ui.spacing_mut().interact_size.x = 64.;
+    ui.spacing_mut().slider_width =
+        (ui.available_width() - 64. - RESET_WIDTH - auto - 2. * gap).max(48.);
+}
+
+fn reset_button(ui: &mut Ui, enabled: bool, default: impl std::fmt::Display) -> bool {
+    let hint = format!("Сбросить до значения по умолчанию · {default}");
+    let r = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(vec2(RESET_WIDTH, 24.)),
+    );
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, &hint));
+    let c = r.rect.center();
+    let color = if !enabled {
+        Color32::from_rgb(107, 129, 147)
+    } else if r.hovered() {
+        SUN
+    } else {
+        Color32::from_rgb(179, 207, 228)
+    };
+    let stroke = Stroke::new(1.6, color);
+    let arc = (0..=24)
+        .map(|j| {
+            let a = 3.30 + 5.30 * j as f32 / 24.;
+            c + vec2(a.cos(), a.sin()) * 5.7
+        })
+        .collect::<Vec<_>>();
+    let tip = arc[0];
+    ui.painter().add(egui::Shape::line(arc, stroke));
+    ui.painter().add(egui::Shape::line(
+        vec![tip + vec2(-0.6, -4.), tip, tip + vec2(4., -0.7)],
+        stroke,
+    ));
+    r.on_disabled_hover_text(&hint)
+        .on_hover_text(&hint)
+        .clicked()
+}
+
 fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
     let mut send = false;
     ui.horizontal(|ui| {
-        let label = ui.add_sized([139., 26.], egui::Label::new(LABELS[id]).halign(Align::Min));
+        let label = ui
+            .allocate_ui_with_layout(
+                vec2(131., 26.),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(131.);
+                    ui.label(LABELS[id])
+                },
+            )
+            .inner;
         if id < 17 {
             label.on_hover_text(format!(
                 "Диапазон {}…{} · шаг {} · по умолчанию {}",
@@ -599,8 +653,8 @@ fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
             }
         } else {
             let auto = p.caps & 1 != 0;
-            ui.spacing_mut().slider_width =
-                (ui.available_width() - if auto { 171. } else { 108. }).max(55.);
+            let previous = ui.spacing().interact_size.x;
+            size_slider(ui, true);
             let r = ui.add_enabled(
                 p.flags != 1 && p.caps & 2 != 0,
                 egui::Slider::new(&mut p.value, p.min..=p.max)
@@ -614,24 +668,29 @@ fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
                     }),
             );
             send = r.drag_stopped() || (r.changed() && !r.dragged());
-            if auto {
-                let mut enabled = p.flags == 1;
-                if ui
-                    .add_enabled(p.caps & 2 != 0, egui::Checkbox::new(&mut enabled, "Авто"))
-                    .changed()
-                {
-                    p.flags = if enabled { 1 } else { 2 };
-                    send = true;
-                }
-            }
-            if ui
-                .add_enabled(
-                    p.flags != 1 && p.caps & 2 != 0 && p.value != p.initial,
-                    egui::Button::new("↺"),
-                )
-                .on_hover_text(format!("По умолчанию · {}", p.initial))
-                .clicked()
-            {
+            ui.spacing_mut().interact_size.x = previous;
+            ui.allocate_ui_with_layout(
+                vec2(AUTO_WIDTH, 24.),
+                egui::Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(AUTO_WIDTH);
+                    if auto {
+                        let mut enabled = p.flags == 1;
+                        if ui
+                            .add_enabled(p.caps & 2 != 0, egui::Checkbox::new(&mut enabled, "Авто"))
+                            .changed()
+                        {
+                            p.flags = if enabled { 1 } else { 2 };
+                            send = true;
+                        }
+                    }
+                },
+            );
+            if reset_button(
+                ui,
+                p.flags != 1 && p.caps & 2 != 0 && p.value != p.initial,
+                p.initial,
+            ) {
                 p.value = p.initial;
                 send = true;
             }
@@ -824,4 +883,45 @@ fn stale_frames_and_close_clear_recovery() {
     page.poll(&ctx);
     assert!(page.retry.is_none() && page.session.is_none() && !page.preview);
     assert_eq!(page.attempts, 0);
+}
+
+#[test]
+fn camera_reset_icons_align_with_and_without_auto() {
+    let ctx = Context::default();
+    for width in [410., 500.] {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 300.))),
+                ..Default::default()
+            },
+            |ui| {
+                for (id, value, caps) in [(16, 94, 3), (13, 100, 2), (7, 5270, 3), (1, 128, 2)] {
+                    let mut p = Control {
+                        max: 10000,
+                        value,
+                        caps,
+                        flags: 2,
+                        step: 1,
+                        ..Default::default()
+                    };
+                    assert!(!row(ui, id, &mut p));
+                }
+            },
+        );
+        output.textures_delta.clear();
+        let tips: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Path(path) if path.points.len() == 25 => Some(path.points[0].x),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tips.len(), 4);
+        assert!(
+            tips.iter()
+                .all(|x| (x - tips[0]).abs() < 1. && *x < width - 12.),
+            "{tips:?}"
+        );
+    }
 }
