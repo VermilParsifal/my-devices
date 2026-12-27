@@ -40,7 +40,61 @@ fn decode_hid(report: &[u8]) -> Option<Battery> {
     })
 }
 
-fn sample() -> Option<Battery> {
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PadState {
+    #[default]
+    Absent,
+    Receiver,
+    Connected(Option<Battery>),
+}
+impl PadState {
+    pub fn battery(self) -> Option<Battery> {
+        match self {
+            Self::Connected(b) => b,
+            _ => None,
+        }
+    }
+    fn from_paths<'a>(paths: impl Iterator<Item = &'a [u16]>) -> Self {
+        let mut state = Self::Absent;
+        for path in paths {
+            let path = String::from_utf16_lossy(path).to_ascii_lowercase();
+            if path.starts_with(r"\\?\hid#vid_2dc8&pid_6013&")
+                || path.starts_with(r"\\?\hid#vid_2dc8&pid_6013#")
+            {
+                if state == Self::Absent {
+                    state = Self::Receiver;
+                }
+                continue;
+            }
+            let battery = if path.starts_with(r"\\?\hid#vid_2dc8&pid_6012#") {
+                read_dinput(&path)
+            } else if path.starts_with(r"\\?\hid#vid_2dc8&pid_310b&mi_") {
+                read_receiver(&path)
+            } else {
+                continue;
+            };
+            state = Self::Connected(battery);
+            if battery.is_some() {
+                break;
+            }
+        }
+        state
+    }
+}
+
+fn read_dinput(path: &str) -> Option<Battery> {
+    let file = open(path, false)?;
+    let mut report = [0; 128];
+    for _ in 0..4 {
+        let n = transfer(&file, &mut report, false)?;
+        if let Some(b) = decode_hid(&report[..n]) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn sample() -> PadState {
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
     unsafe {
         let mut guid = std::mem::zeroed();
@@ -50,36 +104,17 @@ fn sample() -> Option<Battery> {
         if CM_Get_Device_Interface_List_SizeW(&mut len, &guid, null(), flags) != CR_SUCCESS
             || len == 0
         {
-            return None;
+            return PadState::Absent;
         }
         let mut paths = vec![0u16; len as usize];
         if CM_Get_Device_Interface_ListW(&guid, null(), paths.as_mut_ptr(), len, flags)
             != CR_SUCCESS
         {
-            return None;
+            return PadState::Absent;
         }
-        paths
-            .split(|c| *c == 0)
-            .filter(|p| !p.is_empty())
-            .find_map(|p| {
-                let path = String::from_utf16_lossy(p).to_ascii_lowercase();
-                if path.starts_with(r"\\?\hid#vid_2dc8&pid_6012#") {
-                    let file = open(&path, false)?;
-                    let mut report = [0; 128];
-                    for _ in 0..4 {
-                        let n = transfer(&file, &mut report, false)?;
-                        if let Some(b) = decode_hid(&report[..n]) {
-                            return Some(b);
-                        }
-                    }
-                } else if path.starts_with(r"\\?\hid#vid_2dc8&pid_310b&mi_") {
-                    return read_receiver(&path);
-                }
-                None
-            })
+        PadState::from_paths(paths.split(|c| *c == 0).filter(|p| !p.is_empty()))
     }
 }
-
 fn open(path: &str, write: bool) -> Option<File> {
     OpenOptions::new()
         .read(true)
@@ -115,11 +150,14 @@ fn read_receiver(path: &str) -> Option<Battery> {
     if query(&file, 0x20)? == 0 {
         return None;
     }
-    let raw = query(&file, 0x21)?;
+    receiver_level(query(&file, 0x21)?)
+}
+
+fn receiver_level(raw: u8) -> Option<Battery> {
     let percent = raw & 127;
     (1..=100).contains(&percent).then_some(Battery {
         percent,
-        charging: raw & 128 != 0 && percent < 100,
+        charging: raw & 128 != 0,
     })
 }
 
@@ -193,7 +231,7 @@ fn transfer(file: &File, report: &mut [u8], write: bool) -> Option<usize> {
 
 pub struct Watch {
     wake: Sender<()>,
-    pub updates: Receiver<Option<Battery>>,
+    pub updates: Receiver<PadState>,
 }
 
 impl Watch {
@@ -202,34 +240,42 @@ impl Watch {
     }
     pub fn start(shared: std::sync::Arc<gamepad::SharedState>) -> Option<Self> {
         Self::with_reader(move || {
-            let status = shared.snapshot();
-            status
-                .battery_pct
-                .map(|percent| Battery {
+            // Poll only the in-memory bridge at UI speed. Keep USB queries slow.
+            let current = {
+                let s = shared.status.lock().unwrap();
+                s.battery_pct.map(|percent| Battery {
                     percent,
-                    charging: status.charging,
+                    charging: s.charging,
                 })
-                .or_else(sample)
+            };
+            if let Some(b) = current {
+                return (PadState::Connected(Some(b)), Duration::from_millis(300));
+            }
+            let state = sample();
+            (
+                state,
+                Duration::from_secs(if state.battery().is_some() { 5 } else { 2 }),
+            )
         })
     }
 
-    fn with_reader(mut read: impl FnMut() -> Option<Battery> + Send + 'static) -> Option<Self> {
+    fn with_reader(
+        mut read: impl FnMut() -> (PadState, Duration) + Send + 'static,
+    ) -> Option<Self> {
         let (wake, requests) = mpsc::channel();
         let (tx, updates) = mpsc::channel();
         thread::Builder::new()
             .name("gamepad-battery".into())
             .spawn(move || {
-                let mut previous = None;
+                let mut previous = PadState::Absent;
                 loop {
-                    let current = read();
+                    let (current, delay) = read();
                     if current != previous && tx.send(current).is_err() {
                         break;
                     }
                     previous = current;
-                    let delay = if current.is_some() { 5 } else { 2 };
-                    if requests.recv_timeout(Duration::from_secs(delay))
-                        == Err(mpsc::RecvTimeoutError::Disconnected)
-                    {
+
+                    if requests.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Disconnected) {
                         break;
                     }
                 }
@@ -242,6 +288,32 @@ impl Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receiver_is_distinct_from_absence_and_never_implies_power() {
+        let path: Vec<_> = r"\\?\HID#VID_2DC8&PID_6013&MI_00#test"
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            PadState::from_paths(std::iter::once(path.as_slice())),
+            PadState::Receiver
+        );
+        assert_eq!(PadState::from_paths(std::iter::empty()), PadState::Absent);
+        assert_eq!(PadState::Receiver.battery(), None);
+    }
+    #[test]
+    fn charging_can_change_at_constant_full_level() {
+        for charging in [false, true, false] {
+            let mut packet = [0u8; 34];
+            packet[0] = 1;
+            packet[14] = 100 | (u8::from(charging) << 7);
+            let expected = Some(Battery {
+                percent: 100,
+                charging,
+            });
+            assert_eq!(decode_hid(&packet), expected);
+            assert_eq!(receiver_level(packet[14]), expected);
+        }
+    }
     #[test]
     fn reads_dinput_charging_bit() {
         let mut packet = [0u8; 15];
@@ -274,9 +346,18 @@ mod tests {
             percent: 100,
             charging: false,
         });
-        let mut readings = [full, None, full].into_iter();
-        let watch = Watch::with_reader(move || readings.next().unwrap_or(None)).unwrap();
-        for expected in [full, None, full] {
+        let states = [
+            PadState::Connected(full),
+            PadState::Receiver,
+            PadState::Connected(full),
+            PadState::Absent,
+        ];
+        let mut readings = states.into_iter();
+        let watch = Watch::with_reader(move || {
+            (readings.next().unwrap_or_default(), Duration::from_secs(5))
+        })
+        .unwrap();
+        for expected in states {
             assert_eq!(
                 watch.updates.recv_timeout(Duration::from_secs(1)).unwrap(),
                 expected
@@ -286,8 +367,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires only the 8BitDo receiver with controller docked or off"]
+    fn live_receiver_without_controller() {
+        assert_eq!(sample(), PadState::Receiver);
+    }
+
+    #[test]
     #[ignore = "requires a connected controller"]
     fn live_battery() {
-        println!("{:?}", sample().expect("no live battery reading"));
+        println!("{:?}", sample().battery().expect("no live battery reading"));
     }
 }

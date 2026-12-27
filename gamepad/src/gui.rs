@@ -139,6 +139,10 @@ impl Gamepad {
         }
     }
 
+    pub fn select_settings(&mut self) {
+        self.tab = Tab::Settings;
+    }
+
     pub fn enter(&mut self) {
         self.nvidia = nvidia_bindings();
         self.recording = None;
@@ -386,10 +390,10 @@ impl Gamepad {
                         |(pct, charging)| {
                             format!(
                                 "Заряд {pct}%{}",
-                                if charging && pct < 100 {
+                                if charging {
                                     " · Заряжается"
                                 } else {
-                                    ""
+                                    " · Не заряжается"
                                 }
                             )
                         },
@@ -1427,6 +1431,38 @@ mod tests {
         }
     }
     #[test]
+    fn taskbar_opens_settings_with_live_charging_flag() {
+        let shared = SharedState::new(Config::default());
+        shared.update_status(|s| {
+            s.battery_pct = Some(100);
+            s.charging = true;
+        });
+        let mut page = Gamepad::from_session(shared, None);
+        page.select_settings();
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    Pos2::ZERO,
+                    Vec2::new(1120., 820.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                page.show(ui, None, false);
+            },
+        );
+        output.textures_delta.clear();
+        for label in ["Заряд 100% · Заряжается", "Общие настройки"] {
+            assert!(
+                output.shapes.iter().any(|s| {
+                    matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == label)
+                }),
+                "{label}"
+            );
+        }
+    }
+    #[test]
     fn settings_render_live_charge_and_frequency_at_both_widths() {
         let shared = SharedState::new(Config::default());
         shared.update_status(|s| s.battery_pct = Some(67));
@@ -1463,7 +1499,7 @@ mod tests {
                 })
                 .collect();
             for label in [
-                "Заряд 67%",
+                "Заряд 67% · Не заряжается",
                 "978 Гц",
                 "Дополнительные кнопки",
                 "Состояние геймпада",

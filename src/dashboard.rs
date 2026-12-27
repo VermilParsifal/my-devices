@@ -459,6 +459,11 @@ impl eframe::App for Dashboard {
                     self.show(context);
                     self.open_gamepad();
                 }
+                Event::GamepadSettings => {
+                    self.show(context);
+                    self.open_gamepad();
+                    self.gamepad.select_settings();
+                }
                 Event::Shortcut(cmd) => self.gamepad.shortcut(cmd),
                 Event::Battery(sample) => self.battery = sample,
                 Event::Headset(sample) => self.headset = sample,
@@ -885,6 +890,8 @@ fn device_card(
                             } else {
                                 " · На зарядке"
                             }
+                        } else if matches!(device.kind, Kind::Gamepad) && !b.charging {
+                            " · Не заряжается"
                         } else if b.charging {
                             " · Заряжается"
                         } else {
@@ -911,11 +918,7 @@ fn device_card(
                 },
             ));
         } else if matches!((device.kind, presence), (Kind::Gamepad, Presence::Receiver)) {
-            ui.label(
-                RichText::new("На доке заряд недоступен")
-                    .size(11.)
-                    .color(MUTED),
-            );
+            ui.label(RichText::new("На доке или выключен").size(11.).color(MUTED));
         } else if matches!(device.kind, Kind::Microphone) {
             let (text, color) = fifine::summary(mic);
             ui.label(RichText::new(text).size(11.).color(color));

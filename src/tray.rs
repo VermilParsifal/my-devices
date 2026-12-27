@@ -18,6 +18,7 @@ pub(crate) const MIC_TOGGLE: u32 = WM_APP + 4;
 pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
 pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
 pub(crate) const MOUSE_SYNC: u32 = WM_APP + 7;
+pub(crate) const PAD_SETTINGS: u32 = WM_APP + 8;
 use crate::headset::audio::Change;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
@@ -50,6 +51,7 @@ const PAD_BASE: usize = 10;
 pub enum Event {
     MouseSync,
     Gamepad,
+    GamepadSettings,
     Shortcut(Shortcut),
     Battery(Option<crate::battery::Battery>),
     Headset(Option<crate::battery::Battery>),
@@ -392,6 +394,9 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        PAD_SETTINGS => {
+            with_state(|state| state.notify(Event::GamepadSettings));
+        }
         MOUSE_SYNC => {
             with_state(|state| state.notify(Event::MouseSync));
         }
@@ -457,7 +462,7 @@ unsafe extern "system" fn window_proc(
                     .and_then(|watch| watch.updates.try_iter().last())
                 {
                     state.panel.update(sample);
-                    state.notify(Event::Battery(sample));
+                    state.notify(Event::Battery(sample.battery()));
                 }
                 let level = state
                     .headset
