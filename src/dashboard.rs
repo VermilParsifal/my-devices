@@ -885,7 +885,13 @@ fn device_card(
                 ui.label(RichText::new(device.name).size(16.0).strong().color(TEXT));
             },
         );
-        ui.horizontal(|ui| status(ui, presence));
+        ui.horizontal(|ui| {
+            if matches!((device.kind, presence), (Kind::Gamepad, Presence::Receiver)) {
+                status_label(ui, "На док-станции", SUN);
+            } else {
+                status(ui, presence);
+            }
+        });
         if (matches!(device.kind, Kind::Gamepad)
             && matches!(presence, Presence::Connected | Presence::XInput))
             || (matches!(device.kind, Kind::Headset | Kind::Mouse) && battery.is_some())
@@ -933,8 +939,6 @@ fn device_card(
                     MUTED
                 },
             ));
-        } else if matches!((device.kind, presence), (Kind::Gamepad, Presence::Receiver)) {
-            ui.label(RichText::new("На доке или выключен").size(11.).color(MUTED));
         } else if matches!(device.kind, Kind::Microphone) {
             let (text, color) = fifine::summary(mic);
             ui.label(RichText::new(text).size(11.).color(color));
@@ -984,6 +988,10 @@ fn status(ui: &mut Ui, presence: Presence) {
         Presence::Absent => ("Нет подключения", MUTED),
         Presence::Unknown => ("Определение", MUTED),
     };
+    status_label(ui, text, color);
+}
+
+fn status_label(ui: &mut Ui, text: &str, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(6.0), Sense::hover());
     ui.painter().circle_filled(rect.center(), 2.5, color);
     ui.label(RichText::new(text).size(11.0).color(color));
