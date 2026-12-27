@@ -39,6 +39,7 @@ pub(super) struct CameraPage {
     output: Option<u32>,
     mirror: bool,
     ready: bool,
+    refocusing: bool,
     error: Option<String>,
 }
 impl CameraPage {
@@ -76,6 +77,7 @@ impl CameraPage {
     pub fn close(&mut self) {
         self.comparison = None;
         self.session = None;
+        self.refocusing = false;
         self.received = None;
         self.age_sample = None;
         self.retry = None;
@@ -154,6 +156,18 @@ impl CameraPage {
                         && p.flags == 1
                     {
                         p.value = value;
+                    }
+                }
+                Event::Refocused(p, ok) => {
+                    self.refocusing = false;
+                    if let Some(p) = p {
+                        self.controls[16] = Some(p);
+                    }
+                    if !ok {
+                        self.error = Some(
+                            "Камера не подтвердила перезапуск автофокуса. Проверь режим «Авто»."
+                                .into(),
+                        );
                     }
                 }
                 Event::Updated(i, p, ok) => {
@@ -531,7 +545,37 @@ impl CameraPage {
             }
             panel().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.heading(title);
+                ui.horizontal(|ui| {
+                    ui.heading(title);
+                    if ids.contains(&16)
+                        && let Some(focus) = self.controls[16]
+                        && focus.caps & 3 == 3
+                    {
+                        ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                            let label = if self.refocusing {
+                                "Фокусировка…"
+                            } else {
+                                "Перефокусировать"
+                            };
+                            if ui
+                                .add_enabled(
+                                    focus.can_refocus() && !self.refocusing,
+                                    egui::Button::new(label),
+                                )
+                                .on_disabled_hover_text("Для повторной фокусировки включи «Авто».")
+                                .on_hover_text("Перезапустить автофокус на работающей камере")
+                                .clicked()
+                            {
+                                self.error = None;
+                                self.refocusing =
+                                    self.session.as_ref().is_some_and(Session::refocus);
+                                if !self.refocusing {
+                                    self.error = Some("Камера недоступна. Обнови данные.".into());
+                                }
+                            }
+                        });
+                    }
+                });
                 ui.add_space(5.);
                 for &i in ids {
                     if let Some(p) = &mut self.controls[i]
@@ -539,7 +583,7 @@ impl CameraPage {
                         && let Some(session) = &self.session
                     {
                         self.error = None;
-                        let _ = session.set.send((i, *p));
+                        session.apply((i, *p));
                     }
                 }
                 if ids.contains(&13) && self.controls[13].is_some_and(|p| p.value == p.min) {

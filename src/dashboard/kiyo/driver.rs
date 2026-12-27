@@ -225,6 +225,47 @@ impl Camera {
         let hr = unsafe { kiyo_control(self.0, id as i32, &mut p, 0) };
         (hr >= 0 && p.min <= p.max && p.value >= p.min && p.value <= p.max).then_some(p)
     }
+    fn refocus(&self) -> (Option<Control>, bool) {
+        // Run on the camera worker. Never use a cached lens position or interrupt
+        // the restore step when the page closes or a preset is queued.
+        let Some(mut focus) = self.read(16) else {
+            return (None, false);
+        };
+        if !focus.can_refocus() {
+            return (Some(focus), false);
+        }
+        let original = focus;
+        focus.value = focus.focus_nudge();
+        focus.flags = 2;
+        let held = unsafe { kiyo_control(self.0, 16, &mut focus, 1) } >= 0;
+        std::thread::sleep(Duration::from_millis(150));
+        let moved = held
+            && self
+                .read(16)
+                .is_some_and(|p| p.flags == 2 && p.value == focus.value);
+        // Kiyo ignores the value supplied with AUTO. Restore it in manual mode
+        // first so a static scene cannot leave the lens at the offset position.
+        focus.value = original.value;
+        let mut restored = false;
+        for _ in 0..3 {
+            let ok = unsafe { kiyo_control(self.0, 16, &mut focus, 1) } >= 0;
+            std::thread::sleep(Duration::from_millis(80));
+            if ok && self.read(16).is_some_and(|p| p.value == original.value) {
+                restored = true;
+                break;
+            }
+        }
+        focus = original;
+        for _ in 0..3 {
+            let ok = unsafe { kiyo_control(self.0, 16, &mut focus, 1) } >= 0;
+            let read = self.read(16);
+            if ok && read.is_some_and(|p| p.flags == 1) {
+                return (read, moved && restored);
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        (self.read(16), false)
+    }
     fn start(&self, mode: Mode) -> Result<([usize; 2], Mode), Failure> {
         let (mut w, mut h) = (0, 0);
         let mut actual = Mode::default();
@@ -250,15 +291,42 @@ pub enum Event {
     Rate(f64),
     AutoValue(usize, i32),
     Updated(usize, Option<Control>, bool),
+    Refocused(Option<Control>, bool),
     Error(String, bool),
 }
+enum Command {
+    Set(usize, Control),
+    Refocus,
+}
+
+impl Control {
+    fn focus_nudge(self) -> i32 {
+        let step = self.step.max(1);
+        let offset = (40 / step).max(1) * step;
+        if self.value.saturating_sub(offset) >= self.min {
+            self.value.saturating_sub(offset)
+        } else {
+            self.value.saturating_add(offset).min(self.max)
+        }
+    }
+    pub fn can_refocus(self) -> bool {
+        self.flags == 1 && self.caps & 3 == 3
+    }
+}
+
 pub struct Session {
     _lifetime: std::sync::Arc<()>,
-    pub set: Sender<(usize, Control)>,
+    set: Sender<Command>,
     pub events: Receiver<Event>,
     pub frames: Receiver<(Instant, [usize; 2], Vec<Color32>)>,
 }
 impl Session {
+    pub fn apply(&self, (id, control): (usize, Control)) -> bool {
+        self.set.send(Command::Set(id, control)).is_ok()
+    }
+    pub fn refocus(&self) -> bool {
+        self.set.send(Command::Refocus).is_ok()
+    }
     #[cfg(test)]
     pub fn new(ctx: Context, preview: Option<Mode>) -> Self {
         Self::bound(ctx, preview, None, false)
@@ -269,7 +337,7 @@ impl Session {
         expected: Option<String>,
         shared: bool,
     ) -> Self {
-        let (set, commands) = mpsc::channel::<(usize, Control)>();
+        let (set, commands) = mpsc::channel::<Command>();
         let (tx, events) = mpsc::channel();
         let (video, frames) = mpsc::sync_channel(1);
         let lifetime = std::sync::Arc::new(());
@@ -350,7 +418,11 @@ impl Session {
                         return Err("Рабочий стол заблокирован".into());
                     }
                     match commands.recv_timeout(wait) {
-                        Ok((i, mut p)) => {
+                        Ok(Command::Refocus) => {
+                            let (read, ok) = c.refocus();
+                            notify(Event::Refocused(read, ok));
+                        }
+                        Ok(Command::Set(i, mut p)) => {
                             let ok = unsafe { kiyo_control(c.0, i as i32, &mut p, 1) } >= 0;
                             let read = c.read(i);
                             let matches = read.is_some_and(|v| {
@@ -513,4 +585,81 @@ fn shared_preview() {
     assert_eq!(frame.unwrap().1, [800, 450]);
     println!("shared {:?}", actual);
     assert_eq!(actual.unwrap().codec(), "NV12");
+}
+
+#[test]
+fn focus_nudge_stays_in_range() {
+    for value in 0..=255 {
+        let focus = Control {
+            value,
+            min: 0,
+            max: 255,
+            step: 1,
+            ..Default::default()
+        };
+        let offset = focus.focus_nudge();
+        assert!((0..=255).contains(&offset));
+        assert_eq!(offset.abs_diff(value), 40);
+    }
+}
+
+#[test]
+fn refocus_requires_auto_and_manual_support() {
+    for caps in 0..=3 {
+        for flags in [1, 2] {
+            let focus = Control {
+                caps,
+                flags,
+                ..Default::default()
+            };
+            assert_eq!(focus.can_refocus(), caps == 3 && flags == 1);
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires permission to start Kiyo and restart active autofocus"]
+fn restart_active_autofocus() {
+    let m = Mode {
+        width: 1920,
+        height: 1080,
+        format: MJPG,
+        interval: 333333,
+        index: 0,
+    };
+    let session = Session::bound(Context::default(), Some(m), None, true);
+    let wait = Duration::from_secs(7);
+    session.frames.recv_timeout(wait).expect("no preview");
+    let initial = session
+        .events
+        .try_iter()
+        .find_map(|e| match e {
+            Event::Ready(_, p) => p[16],
+            _ => None,
+        })
+        .expect("focus unavailable");
+    println!("initial {initial:?}");
+    assert!(initial.can_refocus());
+    std::thread::sleep(Duration::from_millis(1200));
+    while session.events.try_recv().is_ok() {}
+    assert!(session.refocus());
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < wait);
+        if let Event::Refocused(p, ok) = session.events.recv_timeout(wait).unwrap() {
+            println!("restored {p:?}");
+            assert!(ok && p.unwrap().flags == 1);
+            break;
+        }
+    }
+    for _ in 0..2 {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < wait);
+            if let Event::AutoValue(16, value) = session.events.recv_timeout(wait).unwrap() {
+                println!("auto lens {value}");
+                break;
+            }
+        }
+    }
 }

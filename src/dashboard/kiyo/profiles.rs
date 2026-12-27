@@ -221,11 +221,7 @@ impl CameraPage {
             Ok(changes) => {
                 self.mirror = p.mirror;
                 for pair in changes {
-                    if self
-                        .session
-                        .as_ref()
-                        .is_none_or(|s| s.set.send(pair).is_err())
-                    {
+                    if self.session.as_ref().is_none_or(|s| !s.apply(pair)) {
                         self.error = Some("Камера недоступна. Проверь настройки.".into());
                         break;
                     }
