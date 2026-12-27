@@ -1,4 +1,6 @@
 #include "common.h"
+#include "effects.h"
+#include "compare.h"
 #include <ks.h>
 #include <ksmedia.h>
 #include <wtsapi32.h>
@@ -103,12 +105,17 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
     {
         for (auto &slot : slots)
             slot.Reset();
+        processor = {};
+        compare.key.clear();
+        nextCheck = 0;
         requests.clear();
         output.Reset();
         input.Reset();
     }
     UINT32 width = 0, height = 0;
     DWORD effects = 0;
+    kiyo::Processor processor;
+    kiyo::Publisher compare;
     ULONGLONG nextCheck = 0;
     HRESULT failure = S_OK;
     HRESULT start(IMFMediaSource *physical, IMFMediaType *desired, IMFMediaEventQueue *queue)
@@ -215,9 +222,14 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                 if (lastFrame >= nextCheck)
                 {
                     effects = outputSettings() & (mirrorFlag | monoFlag);
-                    nextCheck = lastFrame + 150;
+                    kiyo::Config setting;
+                    if (!kiyo::load(setting))
+                        setting = {};
+                    processor.configure(setting);
+                    compare.refresh();
+                    nextCheck = lastFrame + 100;
                 }
-                if (effects)
+                if (effects || processor.c.active() || !compare.key.empty())
                 {
                     BYTE *pixels = nullptr;
                     DWORD size = 0;
@@ -227,7 +239,16 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                         data->Unlock();
                         return MF_E_INVALIDMEDIATYPE;
                     }
-                    transformNV12(pixels, width, height, effects);
+                    try
+                    {
+                        compare.send(pixels, width, height);
+                        processor.process(pixels, width, height, effects);
+                    }
+                    catch (...)
+                    {
+                        data->Unlock();
+                        return E_OUTOFMEMORY;
+                    }
                     TRY(data->Unlock());
                 }
                 TRY(MFCreateSample(&delivery));

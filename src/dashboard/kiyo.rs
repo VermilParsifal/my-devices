@@ -1,5 +1,7 @@
 use super::*;
+mod cube;
 mod driver;
+mod effects;
 mod port;
 mod profiles;
 use driver::{Control, Event, LABELS, Mode, Session};
@@ -14,6 +16,10 @@ pub(super) struct CameraPage {
     port_note: Option<String>,
     status: u32,
     library: profiles::Library,
+    tab: usize,
+    filter_tab: usize,
+    effects: effects::Effects,
+    comparison: Option<effects::Compare>,
     received: Option<Instant>,
     age_sample: Option<(Instant, u128)>,
     retry: Option<Instant>,
@@ -66,6 +72,7 @@ impl CameraPage {
         }
     }
     pub fn close(&mut self) {
+        self.comparison = None;
         self.session = None;
         self.received = None;
         self.age_sample = None;
@@ -178,7 +185,7 @@ impl CameraPage {
         }
         if self.preview
             && let Some(session) = &self.session
-            && let Ok((stamp, size, pixels)) = session.frames.try_recv()
+            && let Ok((stamp, size, mut pixels)) = session.frames.try_recv()
             && stamp.elapsed() < Duration::from_secs(1)
         {
             self.received = Some(stamp);
@@ -188,6 +195,9 @@ impl CameraPage {
                 .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(1))
             {
                 self.age_sample = Some((Instant::now(), stamp.elapsed().as_millis()));
+            }
+            if let Some(cmp) = &mut self.comparison {
+                cmp.read(&mut pixels);
             }
             let image = egui::ColorImage::new(size, pixels);
             match &mut self.texture {
@@ -204,6 +214,7 @@ impl CameraPage {
         if self.output.is_none() {
             self.output = Some(unsafe { driver::kiyo_output() });
             self.shared = true;
+            self.effects = effects::Effects::load();
         }
         if !self.port_busy && self.session.is_none() {
             self.open(ui.ctx(), false)
@@ -316,6 +327,7 @@ impl CameraPage {
                     self.open(ui.ctx(), !self.preview);
                 }
                 ui.checkbox(&mut self.mirror, "Зеркало превью");
+                self.before_button(ui);
             });
             ui.add_space(8.);
             ui.separator();
@@ -486,11 +498,8 @@ impl CameraPage {
         if !self.ready {
             return;
         }
-        if self.shared {
-            self.profiles(ui);
-            if !self.ready {
-                return;
-            }
+        if self.shared && !self.effect_tabs(ui) {
+            return;
         }
         for (title, ids) in [
             ("Объектив", &[16usize, 13, 10, 11, 12, 15][..]),
@@ -702,19 +711,23 @@ fn camera_layout_fits_and_does_not_start_capture() {
         (524., true),
     ] {
         page.shared = shared;
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
-                ..Default::default()
-            },
-            |ui| {
-                page.view(ui);
-                page.settings(ui);
-                assert!(ui.min_rect().width() <= width + 1., "{:?}", ui.min_rect());
-            },
-        );
-        output.textures_delta.clear();
-        assert!(page.session.is_none());
+        for tab in 0usize..=if shared { 6 } else { 0 } {
+            page.tab = if tab > 4 { 1 } else { tab };
+            page.filter_tab = tab.saturating_sub(4usize);
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    page.view(ui);
+                    page.settings(ui);
+                    assert!(ui.min_rect().width() <= width + 1., "{:?}", ui.min_rect());
+                },
+            );
+            output.textures_delta.clear();
+            assert!(page.session.is_none());
+        }
     }
 }
 fn model(p: &Painter, rect: Rect) {

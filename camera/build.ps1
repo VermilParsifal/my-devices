@@ -12,9 +12,12 @@ try {
         'camera\source.cpp /LD /Fe:target\kiyo-source.dll /link /IMPLIB:target\kiyo-source.lib /def:camera\source.def',
         'camera\manage.cpp /Fe:target\manage-camera.exe',
         'camera\check.cpp /Fe:target\clients.exe',
+        'camera\effects_test.cpp /Fe:target\effects_test.exe',
         'camera\local.cpp /Fe:target\local-camera.exe'
     )){
         & cmd.exe /d /c ('call "'+$vars+'" >nul && cl /nologo /EHsc /std:c++17 /O2 /Fo:target\ '+$task+' '+$libs)
         if($LASTEXITCODE){throw "Build failed for $task"}
     }
+    & ./target/effects_test.exe
+    if($LASTEXITCODE){throw "Effects test failed"}
 } finally {Pop-Location}

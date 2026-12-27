@@ -68,6 +68,9 @@ struct Media
     } while (0)
 #include "kiyo_h264.h"
 #include "kiyo_shared.h"
+#include "../camera/effects.h"
+#include "../camera/compare.h"
+#include <commdlg.h>
 
 // Count samples delivered by the graph, independently of UI repaint speed.
 struct __declspec(uuid("0579154A-2B53-4994-B0D0-E773148EFF85")) Counter final : IUnknown
@@ -521,4 +524,62 @@ extern "C" DWORD kiyo_status(Camera *c)
         type == DEVPROP_TYPE_BOOLEAN && value)
         state |= 2;
     return state;
+}
+
+extern "C" HRESULT kiyo_effects(kiyo::Config *config, size_t bytes, int write)
+{
+    if (bytes != sizeof(*config))
+        return E_INVALIDARG;
+    if (write == 2)
+        return config->valid() ? S_OK : E_INVALIDARG;
+    if (write)
+        return kiyo::save(*config);
+    if (!kiyo::load(*config))
+        *config = {};
+    return S_OK;
+}
+
+extern "C" int kiyo_choose_cube(WCHAR *name, DWORD length)
+{
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = GetActiveWindow();
+    dialog.lpstrFilter = L"3D LUT (*.cube)\0*.cube\0";
+    dialog.lpstrFile = name;
+    dialog.nMaxFile = length;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    return GetOpenFileNameW(&dialog) != 0;
+}
+extern "C" kiyo::Compare *kiyo_compare_open()
+try
+{
+    auto handle = std::make_unique<kiyo::Compare>();
+    return handle->init() ? handle.release() : nullptr;
+}
+catch (...)
+{
+    return nullptr;
+}
+extern "C" void kiyo_compare_close(kiyo::Compare *handle)
+{
+    delete handle;
+}
+extern "C" int kiyo_compare_read(kiyo::Compare *handle, BYTE *dst)
+{
+    auto v = handle->view;
+    if (InterlockedExchange(&v->busy, 1))
+        return 0;
+    bool ready = v->ready != 0;
+    if (ready)
+    {
+        for (int y = 0; y < 450; y++)
+            for (int x = 0; x < 800; x++)
+            {
+                int uv = (450 + y / 2) * 800 + (x & ~1);
+                yuv_pixel(dst, 298 * (v->pixels[y * 800 + x] - 16), v->pixels[uv] - 128,
+                          v->pixels[uv + 1] - 128);
+            }
+    }
+    InterlockedExchange(&v->busy, 0);
+    return ready;
 }
