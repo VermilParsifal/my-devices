@@ -2,6 +2,7 @@
 #include "effects.h"
 #include <cassert>
 #include <chrono>
+#include <random>
 using namespace kiyo;
 
 void set(Config &c, Field i, int v)
@@ -19,8 +20,104 @@ void cube(Config &c)
                 for (int channel : {r, g, b})
                     c.cube[i++] = 255 - (channel * 255 + 8) / 16;
 }
+// Compare both the visible output and history carried over to the next frame.
+static void checkDetails()
+{
+    std::mt19937 random(987);
+    for (int w : {8, 30, 32, 34, 50, 96, 1280, 1920})
+    {
+        constexpr int h = 36;
+        for (int mode = 0; mode < 8; ++mode)
+        {
+            Config config;
+            set(config, Temporal, mode & 1 ? 100 : 57);
+            set(config, Spatial, mode & 2 ? 0 : 100);
+            set(config, Skin, mode & 2 ? 100 : 30);
+            set(config, Sharp, mode & 1 ? 100 : 17);
+            set(config, Contrast, mode & 4 ? 100 : 0);
+            Processor reference, fast;
+            reference.useAvx2 = false;
+            reference.configure(config);
+            fast.configure(config);
+            for (int frame = 0; frame < 4; ++frame)
+            {
+                std::vector<BYTE> pixels(w * h * 3 / 2);
+                for (auto &v : pixels)
+                    v = BYTE(random());
+                const BYTE u[] = {74, 75, 127, 128}, v[] = {132, 133, 179, 180};
+                for (int i = w * h; i < int(pixels.size()); i += 2)
+                {
+                    pixels[i] = u[random() % 4];
+                    pixels[i + 1] = v[random() % 4];
+                }
+                auto expected = pixels;
+                reference.process(expected.data(), w, h, 0);
+                fast.process(pixels.data(), w, h, 0);
+                assert(pixels == expected && reference.previous == fast.previous);
+            }
+        }
+    }
+}
+
+static void checkGrade()
+{
+    std::mt19937 random(721);
+    for (int mode = 0; mode < 4; mode++)
+    {
+        Config config;
+        cube(config);
+        set(config, Lut, 80);
+        set(config, Red, -15);
+        if (mode & 1)
+            set(config, Gamma, 25);
+        if (mode & 2)
+            set(config, Warmth, -25);
+        Processor fx;
+        fx.configure(config);
+        constexpr int w = 128, h = 64, n = w * h;
+        std::vector<BYTE> pixels(n * 3 / 2);
+        for (auto &v : pixels)
+            v = BYTE(random());
+        auto expected = pixels;
+        fx.process(pixels.data(), w, h, 0);
+        // Independent scalar interpolation with the original rounding order.
+        for (int i = 0; i < n; i++)
+            if (fx.tone)
+                expected[i] = fx.curve[expected[i]];
+        for (int i = 0; i < n / 4; ++i)
+        {
+            int uv = n + i * 2;
+            unsigned pair = expected[uv] + 256u * expected[uv + 1];
+            if (fx.color)
+                pair = fx.colors[pair];
+            int u = pair & 255, v = pair >> 8;
+            int top = i / (w / 2) * 2 * w + i % (w / 2) * 2;
+            unsigned totalU = 0, totalV = 0;
+            for (int j : {top, top + 1, top + w, top + w + 1})
+            {
+                int y = expected[j], luma = 0;
+                for (int corner = 0; corner < 8; corner++)
+                {
+                    int a = corner & 1, b = (corner >> 1) & 1, d = corner >> 2;
+                    int weight =
+                        (a ? y % 8 : 8 - y % 8) * (b ? u % 8 : 8 - u % 8) * (d ? v % 8 : 8 - v % 8);
+                    auto q = fx.grid[y / 8 + a + 33 * (u / 8 + b + 33 * (v / 8 + d))];
+                    luma += weight * (q & 255);
+                    totalU += weight * ((q >> 20) & 255);
+                    totalV += weight * ((q >> 40) & 255);
+                }
+                expected[j] = BYTE((luma + 256) >> 9);
+            }
+            expected[uv] = BYTE((totalU + 1024) >> 11);
+            expected[uv + 1] = BYTE((totalV + 1024) >> 11);
+        }
+        assert(pixels == expected);
+    }
+}
 int main()
 {
+    checkDetails();
+    checkGrade();
     Config c;
     Processor fx;
     assert(c.valid());

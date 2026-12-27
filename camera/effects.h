@@ -1,5 +1,6 @@
 #pragma once
 #include "output.h"
+#include "detail_avx2.h"
 #include <array>
 #include <cmath>
 #include <vector>
@@ -117,6 +118,7 @@ inline YUV rgb(int r, int g, int b)
 }
 struct Processor
 {
+    bool useAvx2 = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != FALSE;
     Config c;
     bool dirty = true, tone = false, color = false, geometry = false, details = false, graded = false;
     int w = 0, h = 0;
@@ -142,25 +144,34 @@ struct Processor
                     grid[i++] = Packed(a.y) + (Packed(a.u) << 20) + (Packed(a.v) << 40);
                 }
     }
-    void applyGrade(BYTE *p)
+    static Packed lerp8(Packed lo, Packed hi, unsigned weight)
     {
+        // Unsigned modulo arithmetic preserves the packed result even for hi < lo.
+        return (lo << 3) + (hi - lo) * weight;
+    }
+    template <bool toneOn, bool colorOn> void applyGrade(BYTE *p)
+    {
+        // Fold the two lookup passes into grading. Each NV12 block shares UV.
         for (int y = 0; y < h; y += 2)
             for (int x = 0; x < w; x += 2)
             {
-                int i = y * w + x, uv = w * h + y / 2 * w + x, u = p[uv], v = p[uv + 1];
+                const int i = y * w + x, uv = w * h + y / 2 * w + x;
+                unsigned pair = p[uv] + 256u * p[uv + 1];
+                if constexpr (colorOn)
+                    pair = colors[pair];
+                unsigned u = pair & 255, v = pair >> 8;
                 auto base = grid.data() + 33 * ((u >> 3) + 33 * (v >> 3));
-                int b = u & 7, d = v & 7;
-                Packed sum = 0;
-                for (int j : {i, i + 1, i + w, i + w + 1})
-                {
-                    auto q = base + (p[j] >> 3);
-                    int a = p[j] & 7;
-                    auto row = [&](int k) { return q[k] * (8 - a) + q[k + 1] * a; };
-                    auto plane = [&](int k) { return row(k) * (8 - b) + row(k + 33) * b; };
-                    Packed r = plane(0) * (8 - d) + plane(1089) * d;
+                unsigned b = u & 7, d = v & 7;
+                auto pixel = [&](int j) {
+                    unsigned value = toneOn ? curve[p[j]] : p[j];
+                    auto q = base + (value >> 3);
+                    auto row = [&](int k) { return lerp8(q[k], q[k + 1], value & 7); };
+                    auto plane = [&](int k) { return lerp8(row(k), row(k + 33), b); };
+                    Packed r = lerp8(plane(0), plane(1089), d);
                     p[j] = BYTE((r + 256) >> 9);
-                    sum += r & ~Packed(0xfffff);
-                }
+                    return r & ~Packed(0xfffff);
+                };
+                Packed sum = pixel(i) + pixel(i + 1) + pixel(i + w) + pixel(i + w + 1);
                 p[uv] = BYTE(((sum >> 20) + 1024) >> 11);
                 p[uv + 1] = BYTE(((sum >> 40) + 1024) >> 11);
             }
@@ -287,20 +298,28 @@ struct Processor
             if (previous.size() != size_t(n))
                 previous.assign(p, p + n);
             else
-                for (int i = 0; i < n; i++)
+            {
+                int i = useAvx2 ? simd::temporal(p, previous.data(), n, temp) : 0;
+                for (; i < n; i++)
                 {
                     int d = previous[i] - p[i];
                     int weight = std::max(0, 32 - std::abs(d)) * temp;
                     previous[i] = p[i] = BYTE(p[i] + d * weight / 4000);
                 }
+            }
         }
         if (!details)
             return;
         memcpy(scratch.data(), p, n);
         const int smooth = c[Spatial], skin = c[Skin], sharp = c[Sharp], local = c[Contrast];
         for (int y = 1; y < h - 1; y++)
-            for (int x = 1; x < w - 1; x++)
-            {
+        {
+            const int end = useAvx2 && w >= 32 ? simd::detailRow(p + y * w, scratch.data() + y * w,
+                                                                 p + n + y / 2 * w, w, smooth, skin,
+                                                                 sharp, y >= 8 && y < h - 8 ? local : 0)
+                                               : 8;
+            // Preserve the scalar border rule and handle non-vector-width tails.
+            auto scalar = [&](int x) {
                 const int i = y * w + x;
                 const BYTE *s = scratch.data() + i;
                 int center = *s, edge = center - ((s[-1] + s[1] + s[-w] + s[w] + 2) >> 2);
@@ -319,7 +338,12 @@ struct Processor
                     v += std::clamp(center - base, -48, 48) * local / 200;
                 }
                 p[i] = clip(v);
-            }
+            };
+            for (int x = 1; x < std::min(8, w - 1); ++x)
+                scalar(x);
+            for (int x = end; x < w - 1; ++x)
+                scalar(x);
+        }
     }
     YUV grade(int y, int u, int v) const
     {
@@ -374,18 +398,33 @@ struct Processor
             }
             if (details || c[Temporal])
                 detail(p);
-            if (tone)
-                for (int i = 0; i < n; i++)
-                    p[i] = curve[p[i]];
-            if (color)
-                for (int i = n; i < n + n / 2; i += 2)
-                {
-                    auto uv = colors[p[i] + 256 * p[i + 1]];
-                    p[i] = BYTE(uv);
-                    p[i + 1] = BYTE(uv >> 8);
-                }
             if (graded)
-                applyGrade(p);
+            {
+                if (tone)
+                {
+                    if (color)
+                        applyGrade<true, true>(p);
+                    else
+                        applyGrade<true, false>(p);
+                }
+                else if (color)
+                    applyGrade<false, true>(p);
+                else
+                    applyGrade<false, false>(p);
+            }
+            else
+            {
+                if (tone)
+                    for (int i = 0; i < n; i++)
+                        p[i] = curve[p[i]];
+                if (color)
+                    for (int i = n; i < n + n / 2; i += 2)
+                    {
+                        auto uv = colors[p[i] + 256 * p[i + 1]];
+                        p[i] = BYTE(uv);
+                        p[i + 1] = BYTE(uv >> 8);
+                    }
+            }
             if (geometry)
                 remap(p);
         }

@@ -8,6 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=camera/common.h");
     println!("cargo:rerun-if-changed=camera/output.h");
     println!("cargo:rerun-if-changed=camera/effects.h");
+    println!("cargo:rerun-if-changed=camera/detail_avx2.h");
     println!("cargo:rerun-if-changed=camera/compare.h");
     println!("cargo:rerun-if-changed=src/kiyo_port.cpp");
     println!("cargo:rerun-if-changed=camera/binding.h");
