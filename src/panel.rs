@@ -429,6 +429,7 @@ fn label(sample: Option<Battery>) -> String {
 }
 
 // Win32 COLORREF stores the red channel in the low byte.
+const PANEL_BG: u32 = 0x31261b;
 const ICON: u32 = 0xe3caab;
 const MUTED_RED: u32 = 0x777aff;
 const MIC_GRAY: u32 = 0xc6bdb4;
@@ -459,17 +460,51 @@ fn dock_pixels(size: u32) -> image::RgbaImage {
     icon
 }
 
-fn draw_dock(dc: HDC, width: i32, height: i32, size: i32) {
+// Draw on a 20-point grid, then downsample once per DPI and state.
+fn kiyo_pixels(size: u32, covered: bool) -> image::RgbaImage {
+    let ink = if covered { MUTED_RED } else { ICON };
+    let pixels = image::RgbaImage::from_fn(160, 160, |x, y| {
+        let x = (x as f32 + 0.5) / 8.0 - 10.0;
+        let y = (y as f32 + 0.5) / 8.0 - 8.5;
+        let radius = x.hypot(y);
+        let ring = (5.9..7.5).contains(&radius);
+        let lens = (2.35..3.5).contains(&radius) || (x + 0.65).hypot(y + 0.65) < 0.92;
+        let stand = (y >= 6.8 && y <= 9.2 && x.abs() < 2.2)
+            || ((x.abs() - 5.1).max(0.0)).hypot(y - 9.6) < 0.85;
+        let lit = if covered && (x + y).abs() < 2.6 && x.hypot(y) < 10.6 {
+            (x + y).abs() < 1.1 && x.hypot(y) < 10.1
+        } else {
+            ring || lens || stand
+        };
+        let [r, g, b, _] = if lit { ink } else { PANEL_BG }.to_le_bytes();
+        image::Rgba([b, g, r, 255])
+    });
+    image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
+}
+
+#[derive(Clone, Copy)]
+enum PanelIcon {
+    Dock,
+    Kiyo,
+    Covered,
+}
+
+fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size: i32) {
     thread_local! {
-        static CACHE: std::cell::RefCell<image::RgbaImage> = Default::default();
+        static CACHE: std::cell::RefCell<[image::RgbaImage;3]> = Default::default();
     }
     let size = size.min(width).min(height);
     if size <= 0 {
         return;
     }
-    CACHE.with_borrow_mut(|icon| {
+    CACHE.with_borrow_mut(|icons| {
+        let icon = &mut icons[kind as usize];
         if icon.width() != size as u32 {
-            *icon = dock_pixels(size as u32);
+            *icon = match kind {
+                PanelIcon::Dock => dock_pixels(size as u32),
+                PanelIcon::Kiyo => kiyo_pixels(size as u32, false),
+                PanelIcon::Covered => kiyo_pixels(size as u32, true),
+            };
         }
         let mut info: BITMAPINFO = unsafe { zeroed() };
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
@@ -480,7 +515,7 @@ fn draw_dock(dc: HDC, width: i32, height: i32, size: i32) {
         unsafe {
             SetDIBitsToDevice(
                 dc,
-                (width - size) / 2,
+                left + (width - size) / 2,
                 (height - size) / 2,
                 size as u32,
                 size as u32,
@@ -494,6 +529,18 @@ fn draw_dock(dc: HDC, width: i32, height: i32, size: i32) {
             );
         }
     });
+}
+
+#[test]
+fn kiyo_icon_at_common_scales() {
+    for size in [20, 25, 30, 40] {
+        let live = kiyo_pixels(size, false);
+        let covered = kiyo_pixels(size, true);
+        assert_eq!(live.get_pixel(0, 0).0, [0x31, 0x26, 0x1b, 255]);
+        assert!(live.get_pixel(size / 2, size / 10)[0] > 160);
+        assert!(live.get_pixel(size / 2, size * 9 / 10)[0] > 160);
+        assert!(covered.get_pixel(size / 2 - 1, size * 17 / 40)[2] > 160);
+    }
 }
 
 #[test]
@@ -520,7 +567,7 @@ fn paint(hwnd: HWND) {
         SelectObject(dc, GetStockObject(NULL_PEN));
         SetDCBrushColor(dc, KEY);
         FillRect(dc, &r, brush);
-        SetDCBrushColor(dc, 0x31261b);
+        SetDCBrushColor(dc, PANEL_BG);
         RoundRect(dc, 0, 0, r.right + 1, r.bottom + 1, px(14), px(14));
         SetBkMode(dc, TRANSPARENT as i32);
         let draw = |left, right, size, face, color, label: &str| {
@@ -609,7 +656,7 @@ fn paint(hwnd: HWND) {
         if strip.pad == PadState::Receiver {
             // A controller resting on a cradle. The receiver alone cannot
             // distinguish docking from switching off the controller.
-            draw_dock(dc, px(CONTROL_WIDTH), r.bottom, px(24));
+            draw_icon(dc, PanelIcon::Dock, 0, px(CONTROL_WIDTH), r.bottom, px(24));
         } else if strip.pad == PadState::Connected(None) {
             draw(
                 0,
@@ -697,23 +744,12 @@ fn paint(hwnd: HWND) {
             );
         }
         if let Some(left) = strip.camera {
-            let paused = CAMERA.get() == 2;
-            draw(
-                left + 1,
-                strip.width,
-                17,
-                w!("Segoe MDL2 Assets"),
-                if paused { MUTED_RED } else { ICON },
-                "\u{e714}",
-            );
-            if paused {
-                let pen = CreatePen(PS_SOLID, px(2), MUTED_RED);
-                let old = SelectObject(dc, pen);
-                MoveToEx(dc, px(left + 14), r.bottom / 2 + px(8), null_mut());
-                LineTo(dc, px(left + 30), r.bottom / 2 - px(8));
-                SelectObject(dc, old);
-                DeleteObject(pen);
-            }
+            let kind = if CAMERA.get() == 2 {
+                PanelIcon::Covered
+            } else {
+                PanelIcon::Kiyo
+            };
+            draw_icon(dc, kind, px(left), r.right - px(left), r.bottom, px(20));
         }
         let color = match MIC.get() {
             Some((false, _)) => MIC_GRAY,
