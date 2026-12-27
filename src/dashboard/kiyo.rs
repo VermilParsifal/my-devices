@@ -158,6 +158,7 @@ impl CameraPage {
                         p.value = value;
                     }
                 }
+                Event::Focusing => self.refocusing = true,
                 Event::Refocused(p, ok) => {
                     self.refocusing = false;
                     if let Some(p) = p {

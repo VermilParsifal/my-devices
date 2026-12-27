@@ -241,6 +241,14 @@ extern "C" const wchar_t *kiyo_device(Camera *c)
 {
     return c->device.c_str();
 }
+extern "C" bool kiyo_focusing()
+{
+    HANDLE busy = OpenEventW(SYNCHRONIZE, FALSE, LR"(Global\MyDevicesKiyoAutoFocus-0E03)");
+    if (!busy)
+        return false;
+    CloseHandle(busy);
+    return true;
+}
 extern "C" bool kiyo_unlocked()
 {
     auto desktop = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);

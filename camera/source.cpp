@@ -4,6 +4,7 @@
 #include "cover.h"
 #include <ks.h>
 #include <ksmedia.h>
+#include "autofocus.h"
 #include <wtsapi32.h>
 #include <mutex>
 #include <deque>
@@ -195,6 +196,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
     }
     void releaseReader(std::unique_lock<std::mutex> &lock)
     {
+        autofocus.close();
         session = nullptr;
         ComPtr<IMFSourceReader> old;
         old.Swap(reader);
@@ -290,6 +292,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
     }
     UINT32 width = 0, height = 0;
     DWORD effects = 0;
+    kiyo::AutoFocus autofocus;
     kiyo::Processor processor;
     kiyo::Still still;
     kiyo::Publisher compare, preview;
@@ -367,6 +370,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
         std::lock_guard lock(mutex);
         if (closing)
             return S_OK;
+        autofocus.arm(input.Get());
         session = callback.Get();
         reader = r;
         lastFrame = GetTickCount64();
@@ -438,7 +442,8 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                     SetThreadpoolTimer(clock, nullptr, 0, 0);
                     still = {};
                 }
-                if (masked || effects || processor.c.active() || !compare.key.empty())
+                const bool focus = autofocus.due(lastFrame);
+                if (focus || masked || effects || processor.c.active() || !compare.key.empty())
                 {
                     BYTE *pixels = nullptr;
                     DWORD size = 0;
@@ -450,6 +455,8 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                     }
                     try
                     {
+                        if (focus)
+                            autofocus.frame(pixels, width, height, lastFrame);
                         compare.send(pixels, width, height);
                         processor.process(pixels, width, height, effects);
                         if (masked)

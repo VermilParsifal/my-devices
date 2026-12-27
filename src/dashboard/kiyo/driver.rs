@@ -143,6 +143,7 @@ unsafe extern "C" {
     fn kiyo_control(c: *mut c_void, id: i32, p: *mut Control, set: i32) -> i32;
     fn kiyo_status(c: *mut c_void) -> u32;
     fn kiyo_device(c: *mut c_void) -> *const u16;
+    fn kiyo_focusing() -> bool;
     fn kiyo_unlocked() -> bool;
     fn kiyo_shared(c: *mut c_void) -> i32;
     fn kiyo_count(c: *mut c_void, count: *mut u64, age: *mut u64, mode: *mut Mode) -> i32;
@@ -252,6 +253,7 @@ pub enum Event {
     Rate(f64),
     AutoValue(usize, i32),
     Updated(usize, Option<Control>, bool),
+    Focusing,
     Refocused(Option<Control>, bool),
     Error(String, bool),
 }
@@ -351,7 +353,16 @@ impl Session {
                 } else {
                     None
                 };
-                notify(Event::Ready(modes, std::array::from_fn(|i| c.read(i))));
+                let mut controls = std::array::from_fn(|i| c.read(i));
+                let mut busy = unsafe { kiyo_focusing() };
+                if busy && let Some(p) = &mut controls[16] {
+                    // Do not save the temporary manual sweep as a manual preset.
+                    p.flags = 1;
+                }
+                notify(Event::Ready(modes, controls));
+                if busy {
+                    notify(Event::Focusing);
+                }
                 let mut last = Instant::now();
                 let mut seen = 0;
                 let mut measure = None;
@@ -364,14 +375,42 @@ impl Session {
                     None => Duration::from_secs(3600),
                 };
                 let mut scan = None;
+                let mut startup = preview.is_some() && !shared;
+                let mut first_frame = None;
+                let mut poll_focus = Instant::now();
                 let mut next_frame = Instant::now() + period;
                 loop {
-                    let wait = next_frame.saturating_duration_since(Instant::now());
+                    if (preview.is_none() || shared) && Instant::now() >= poll_focus {
+                        poll_focus = Instant::now() + Duration::from_millis(150);
+                        let running = unsafe { kiyo_focusing() };
+                        if running != busy {
+                            busy = running;
+                            if busy {
+                                notify(Event::Focusing);
+                            } else {
+                                notify(Event::Refocused(c.read(16), true));
+                            }
+                        }
+                    }
+                    let wait = if preview.is_none() {
+                        Duration::from_millis(300)
+                    } else {
+                        next_frame.saturating_duration_since(Instant::now())
+                    };
                     if preview.is_some() && !unsafe { kiyo_unlocked() } {
                         return Err("Рабочий стол заблокирован".into());
                     }
                     match commands.recv_timeout(wait) {
                         Ok(Command::Refocus) => {
+                            startup = false;
+                            if busy {
+                                continue;
+                            }
+                            if shared && unsafe { kiyo_focusing() } {
+                                busy = true;
+                                notify(Event::Focusing);
+                                continue;
+                            }
                             if scan.is_none() {
                                 scan = size.and_then(|_| focus::Scan::new(&c));
                                 if scan.is_none() {
@@ -381,7 +420,7 @@ impl Session {
                         }
                         Ok(Command::Set(i, mut p)) => {
                             if scan.take().is_some() {
-                                notify(Event::Refocused(c.read(16), false));
+                                notify(Event::Refocused(c.read(16), true));
                             }
                             let ok = unsafe { kiyo_control(c.0, i as i32, &mut p, 1) } >= 0;
                             let read = c.read(i);
@@ -392,6 +431,9 @@ impl Session {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if size.is_none() {
+                                continue;
+                            }
                             next_frame += period;
                             if next_frame <= Instant::now() {
                                 next_frame = Instant::now() + period;
@@ -432,6 +474,16 @@ impl Session {
                                     let Some(frame) = c.frame(size)? else {
                                         continue;
                                     };
+                                    if startup
+                                        && first_frame.get_or_insert_with(Instant::now).elapsed()
+                                            >= Duration::from_millis(600)
+                                    {
+                                        startup = false;
+                                        scan = focus::Scan::new(&c);
+                                        if scan.is_some() {
+                                            notify(Event::Focusing);
+                                        }
+                                    }
                                     if let Some(ok) =
                                         scan.as_mut().and_then(|s| s.advance(&frame, size, last))
                                     {
@@ -511,8 +563,12 @@ fn live_preview() {
             preview.events.recv_timeout(Duration::from_secs(5)),
             Ok(Event::Ready(..))
         ));
-        let Ok(Event::Rate(rate)) = preview.events.recv_timeout(Duration::from_secs(5)) else {
-            panic!("missing FPS")
+        let rate = loop {
+            match preview.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                Event::Focusing => continue,
+                Event::Rate(rate) => break rate,
+                _ => panic!("missing FPS"),
+            }
         };
         println!("{} measured {rate:.1}", m.label());
         assert!(rate > 0.);
@@ -520,7 +576,7 @@ fn live_preview() {
         drop(set);
         loop {
             match events.recv_timeout(Duration::from_secs(5)) {
-                Ok(Event::AutoValue(..)) => continue,
+                Ok(Event::AutoValue(..) | Event::Focusing | Event::Refocused(..)) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
                 _ => panic!("stream did not close cleanly"),
             }
@@ -590,8 +646,7 @@ fn restart_active_autofocus() {
         .expect("focus unavailable");
     println!("initial {initial:?}");
     assert!(initial.can_refocus());
-    std::thread::sleep(Duration::from_millis(1200));
-    while session.events.try_recv().is_ok() {}
+    wait_for_startup_focus(&session);
     assert!(session.refocus());
     let start = Instant::now();
     loop {
@@ -611,5 +666,45 @@ fn restart_active_autofocus() {
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+fn wait_for_startup_focus(session: &Session) {
+    let start = Instant::now();
+    let mut started = false;
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(15));
+        match session.events.recv_timeout(Duration::from_secs(6)).unwrap() {
+            Event::Focusing => {
+                assert!(!started);
+                started = true;
+            }
+            Event::Refocused(p, ok) => {
+                println!("startup {:?} auto {:?}, verified {ok}", start.elapsed(), p);
+                assert!(started && ok && p.is_some_and(|p| p.flags == 1));
+                break;
+            }
+            Event::Error(e, _) => panic!("{e}"),
+            _ => (),
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires Kiyo in auto mode, installed Virtual Kiyo and permission for two streams in sequence"]
+fn kiyo_startup_focus() {
+    for shared in [false, true] {
+        let mode = Mode {
+            width: 1920,
+            height: 1080,
+            format: MJPG,
+            interval: 333333,
+            index: 0,
+        };
+        println!("shared {shared}");
+        let session = Session::bound(Context::default(), Some(mode), None, shared);
+        wait_for_startup_focus(&session);
+        drop(session);
     }
 }
