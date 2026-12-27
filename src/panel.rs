@@ -465,7 +465,7 @@ fn paint(hwnd: HWND) {
                     left + 36,
                     12,
                     w!("Segoe MDL2 Assets"),
-                    ICON,
+                    0x54dcff, // #FFDC54
                     "\u{e945}",
                 );
             }
