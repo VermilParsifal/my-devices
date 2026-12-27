@@ -10,12 +10,20 @@ const ON: u32 = 0x20200911;
 type Packet = [u8; 64];
 type Record = [u8; SIZE];
 pub type Rgb = [u8; 3];
+fn full_brightness() -> u8 {
+    100
+}
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub struct Preset {
     pub dynamic: [Rgb; 2],
     pub fire: [Rgb; 2],
     pub speed: u8,
     pub pixels: [Rgb; 24],
+    #[serde(default = "full_brightness")]
+    pub brightness: u8,
+    // A legacy RGB-only preset must never reset either physical motor.
+    #[serde(default)]
+    pub motors: [Option<u8>; 2],
 }
 impl Default for Preset {
     fn default() -> Self {
@@ -24,6 +32,27 @@ impl Default for Preset {
             fire: [[255, 144, 54], [120, 32, 0]],
             speed: 7,
             pixels: [[64, 190, 255]; 24],
+            brightness: 100,
+            motors: [None; 2],
+        }
+    }
+}
+impl Preset {
+    pub fn dim(&self, rgb: Rgb) -> Rgb {
+        rgb.map(|v| ((u16::from(v) * u16::from(self.brightness.min(100)) + 50) / 100) as u8)
+    }
+    pub fn effective(&self) -> Self {
+        Self {
+            brightness: 100,
+            dynamic: self.dynamic.map(|c| self.dim(c)),
+            fire: self.fire.map(|c| self.dim(c)),
+            pixels: self.pixels.map(|c| self.dim(c)),
+            ..*self
+        }
+    }
+    pub fn inherit_motors(&mut self, source: &Self) {
+        for (level, original) in self.motors.iter_mut().zip(source.motors) {
+            *level = level.or(original);
         }
     }
 }
@@ -65,6 +94,15 @@ impl Snapshot {
     }
     pub fn preset(&self, s: usize) -> Preset {
         let mut p = Preset::default();
+        let base = 116 + s * 12;
+        if flag(&self.raw, base) == ON {
+            for (k, level) in p.motors.iter_mut().enumerate() {
+                let v = f32::from_bits(flag(&self.raw, base + 4 + k * 4));
+                if (0.0..=1.0).contains(&v) {
+                    *level = Some((v * 100.).round() as u8);
+                }
+            }
+        }
         let [(d, _), (f, _), (c, _)] = blocks(s);
         let rgb = |i: usize| [self.raw[i + 2], self.raw[i + 1], self.raw[i]];
         if flag(&self.raw, d) == ON {
@@ -148,9 +186,36 @@ fn plan(
     if !(1..=15).contains(&p.speed) {
         return Err("Скорость должна быть от 1 до 15".into());
     }
+    if p.brightness > 100 || p.motors.iter().flatten().any(|&v| v > 100) {
+        return Err("Яркость и сила вибрации должны быть от 0 до 100%".into());
+    }
+    let p = p.effective();
+    let current = before.preset(slot);
     let mut next = before.raw;
     let mut spans = vec![];
+    let base = 116 + slot * 12;
+    for (k, level) in p.motors.iter().enumerate() {
+        if let Some(v) = level {
+            // Never quantize the other motor when editing a rounded percentage.
+            if *level == current.motors[k] {
+                continue;
+            }
+            if current.motors[k].is_none() {
+                return Err("Геймпад не вернул настройки вибрации этого слота".into());
+            }
+            let at = base + 4 + k * 4;
+            next[at..at + 4].copy_from_slice(&(*v as f32 / 100.).to_le_bytes());
+            spans.push(at..at + 4);
+        }
+    }
     for (k, (o, len)) in blocks(slot).into_iter().enumerate() {
+        if match k {
+            0 => p.dynamic == current.dynamic,
+            1 => p.fire == current.fire && p.speed == current.speed,
+            _ => p.pixels == current.pixels,
+        } {
+            continue;
+        }
         let colors: &[Rgb] = match k {
             0 => &p.dynamic,
             1 => &p.fire,
@@ -448,6 +513,9 @@ mod tests {
         assert_eq!(crc(b"123456789"), 0x4b37);
         for s in 0..3 {
             let mut dev = Mock::new();
+            for (offset, _) in blocks(s) {
+                dev.raw[offset..offset + 4].copy_from_slice(&ON.to_le_bytes());
+            }
             let orig = read(&mut dev).unwrap();
             let mut p = Preset::default();
             p.pixels[23] = [11, 22, 33];
@@ -483,8 +551,70 @@ mod tests {
         assert!(dev.writes.is_empty() && !dev.paused && dev.commits == 0);
     }
     #[test]
+    fn each_motor_writes_only_its_own_float_in_each_slot() {
+        for slot in 0..3 {
+            let mut dev = Mock::new();
+            let base = 116 + slot * 12;
+            dev.raw[base..base + 4].copy_from_slice(&ON.to_le_bytes());
+            for offset in [base + 4, base + 8] {
+                dev.raw[offset..offset + 4].copy_from_slice(&0.204f32.to_le_bytes());
+            }
+            let old = read(&mut dev).unwrap();
+            let mut draft = old.preset(slot);
+            assert_eq!(draft.motors, [Some(20); 2]);
+            assert!(plan(&old, slot, &draft).unwrap().1.is_empty());
+            for motor in 0..2 {
+                let at = base + 4 + 4 * motor;
+                let value = [0, 100][motor];
+                draft.motors[motor] = Some(value);
+                let (next, ranges) = plan(&old, slot, &draft).unwrap();
+                assert_eq!(ranges.len(), 1);
+                assert_eq!(ranges[0], at..at + 4);
+                let mut expected = old.raw;
+                expected[at..at + 4].copy_from_slice(&(value as f32 / 100.).to_le_bytes());
+                assert_eq!(next, expected);
+                draft.motors[motor] = Some(20);
+            }
+            draft.motors = [Some(23), Some(94)];
+            let after = save(&mut dev, &old, slot, &draft).unwrap();
+            assert_eq!(dev.writes, [(base + 4, 4), (base + 8, 4)]);
+            assert_eq!(after.preset(slot), draft);
+        }
+    }
+    #[test]
+    fn brightness_preserves_original_colors_and_legacy_motor_settings() {
+        let mut dev = Mock::new();
+        let p = Preset::default();
+        let mut legacy = serde_json::to_value(p).unwrap();
+        for key in ["brightness", "motors"] {
+            legacy.as_object_mut().unwrap().remove(key);
+        }
+        let mut draft: Preset = serde_json::from_value(legacy).unwrap();
+        assert_eq!(draft, p);
+        dev.raw[116..120].copy_from_slice(&ON.to_le_bytes());
+        dev.raw[120..124].copy_from_slice(&0.2f32.to_le_bytes());
+        dev.raw[124..128].copy_from_slice(&0.6f32.to_le_bytes());
+        let old = read(&mut dev).unwrap();
+        draft.inherit_motors(&old.preset(0));
+        assert_eq!(draft.motors, [Some(20), Some(60)]);
+        draft.brightness = 50;
+        assert_eq!(draft.dim([255, 0, 8]), [128, 0, 4]);
+        draft.brightness = 0;
+        let after = save(&mut dev, &old, 0, &draft).unwrap();
+        assert_eq!(after.preset(0), draft.effective());
+        assert_eq!(&after.raw[..1208], &old.raw[..1208]);
+        assert_eq!(after.preset(0).pixels, [[0; 3]; 24]);
+        let mut restored: Preset =
+            serde_json::from_slice(&serde_json::to_vec(&draft).unwrap()).unwrap();
+        restored.brightness = 100;
+        assert_eq!(restored.effective().pixels, p.pixels);
+        assert_eq!(restored.effective().dynamic, p.dynamic);
+        assert_eq!(restored.effective().fire, p.fire);
+    }
+    #[test]
     fn restores_input_on_error_and_checks_unrelated_settings() {
         let mut dev = Mock::new();
+        dev.raw[1208..1212].copy_from_slice(&ON.to_le_bytes());
         let orig = read(&mut dev).unwrap();
         dev.fail = true;
         assert!(save(&mut dev, &orig, 0, &Preset::default()).is_err());

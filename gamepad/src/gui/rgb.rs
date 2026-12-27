@@ -22,12 +22,23 @@ pub(super) struct Editor {
     connected: bool,
     snap: Option<Snapshot>,
     pending: Option<mpsc::Receiver<Result<Snapshot, String>>>,
+    saving: Option<usize>,
+    skip_rgb: bool,
+    skip_motors: bool,
     message: String,
     success: String,
     error: bool,
 }
 
 impl Editor {
+    fn store(&mut self, i: usize) -> std::io::Result<()> {
+        let mut library = self.local;
+        library[i] = Some(self.presets[i]);
+        std::fs::write(path(), serde_json::to_vec_pretty(&library)?)?;
+        self.local = library;
+        self.dirty[i] = false;
+        Ok(())
+    }
     fn start(&mut self, job: Request, success: String) {
         if self.pending.is_some() {
             return;
@@ -53,6 +64,7 @@ impl Editor {
             Err(_) => Err("Обмен с геймпадом прерван".to_owned()),
         };
         self.pending = None;
+        let saving = self.saving.take();
         self.error = result.is_err();
         match result {
             Ok(s) => {
@@ -60,12 +72,24 @@ impl Editor {
                     self.effect = (s.theme - 2) as usize;
                 }
                 for i in 0..3 {
-                    if !self.dirty[i] && self.local[i].is_none() && s.enabled(i) {
-                        self.presets[i] = s.preset(i)
+                    if s.enabled(i) {
+                        let device = s.preset(i);
+                        if !self.dirty[i] && self.local[i].is_none() {
+                            self.presets[i] = device
+                        } else {
+                            self.presets[i].inherit_motors(&device);
+                        }
                     }
                 }
                 self.snap = Some(s);
                 self.message = std::mem::take(&mut self.success);
+                if let Some(i) = saving {
+                    if let Err(e) = self.store(i) {
+                        self.error = true;
+                        self.message =
+                            format!("Геймпад обновлён. Не удалось сохранить пресет на ПК: {e}");
+                    }
+                }
             }
             Err(e) => {
                 self.snap = None;
@@ -144,6 +168,8 @@ impl Editor {
                 {
                     self.selected = i;
                     self.slot = i;
+                    self.skip_rgb = false;
+                    self.skip_motors = false;
                     self.message.clear();
                 }
             }
@@ -202,18 +228,28 @@ impl Editor {
                 ui.weak("Выключение действует сразу на оба кольца.");
             }
         });
+        ui.separator();
+        ui.push_id(("levels", i), |ui| {
+            level(ui, "Яркость", &mut p.brightness);
+            for (motor, label) in p.motors.iter_mut().zip(["Левый мотор", "Правый мотор"])
+            {
+                let mut value = motor.unwrap_or(100);
+                if level(ui, label, &mut value) {
+                    *motor = Some(value)
+                }
+            }
+            if p.motors.contains(&None) {
+                ui.small("Если не задать силу мотора, сохранится значение из профиля геймпада.");
+            }
+        });
         if *p != old {
             self.dirty[i] = true;
             self.message.clear()
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Сохранить на ПК").clicked() {
-                let mut library = self.local;
-                library[i] = Some(self.presets[i]);
-                match std::fs::write(path(), serde_json::to_vec_pretty(&library).unwrap()) {
+                match self.store(i) {
                     Ok(()) => {
-                        self.local = library;
-                        self.dirty[i] = false;
                         self.error = false;
                         self.message = format!("Пресет {} сохранён на ПК", i + 1);
                     }
@@ -239,46 +275,105 @@ impl Editor {
                 }
             }
         });
-        ui.small("Эффект общий. В пресете хранятся цвета трёх режимов и скорость огня.");
+        ui.small("Эффект общий. Яркость и сила моторов сохраняются для каждого пресета.");
         ui.separator();
         if let Some(s) = &self.snap {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Записать в");
                 for k in 0..3 {
-                    ui.selectable_value(&mut self.slot, k, format!("Слот {}", k + 1));
+                    if ui
+                        .selectable_value(&mut self.slot, k, format!("Слот {}", k + 1))
+                        .changed()
+                    {
+                        self.skip_rgb = false;
+                        self.skip_motors = false;
+                        self.message.clear();
+                    }
                 }
             });
             let slot = self.slot;
             if s.enabled(slot) {
                 ui.label(format!("Профиль {} · {}", slot + 1, s.name(slot)));
                 let original = s.preset(slot);
-                let different = original != self.presets[i];
+                let draft = self.presets[i];
+                let rgb_changed = Preset {
+                    motors: original.motors,
+                    ..draft.effective()
+                } != original;
+                let motors_changed = draft
+                    .motors
+                    .iter()
+                    .zip(original.motors)
+                    .any(|(&v, old)| v.is_some() && v != old);
+                let different = rgb_changed || motors_changed;
+                let mut desired = draft;
+                if different {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("Обновить");
+                        if rgb_changed {
+                            let mut yes = !self.skip_rgb;
+                            ui.checkbox(&mut yes, "Подсветку");
+                            self.skip_rgb = !yes;
+                        }
+                        if motors_changed {
+                            let mut yes = !self.skip_motors;
+                            ui.checkbox(&mut yes, "Вибрацию");
+                            self.skip_motors = !yes;
+                        }
+                    });
+                }
+                if self.skip_rgb {
+                    desired = Preset {
+                        motors: draft.motors,
+                        ..original
+                    }
+                }
+                if self.skip_motors {
+                    desired.motors = [None; 2]
+                }
+                let can_save = rgb_changed && !self.skip_rgb || motors_changed && !self.skip_motors;
                 let snapshot = s.clone();
                 ui.horizontal_wrapped(|ui| {
                     if ui
-                        .add_enabled(different, egui::Button::new("Взять цвета из слота"))
-                        .on_hover_text("Заменить текущий черновик цветами и скоростью из слота")
+                        .add_enabled(different, egui::Button::new("Загрузить из слота"))
+                        .on_hover_text(
+                            "Загрузить цвета и силу моторов. Цвета геймпада уже учитывают яркость.",
+                        )
                         .clicked()
                     {
-                        self.presets[i] = original;
+                        self.presets[i] = self.local[slot]
+                            .filter(|p| {
+                                Preset {
+                                    motors: original.motors,
+                                    ..p.effective()
+                                } == original
+                            })
+                            .map(|p| Preset {
+                                motors: original.motors,
+                                ..p
+                            })
+                            .unwrap_or(original);
+                        self.skip_rgb = false;
+                        self.skip_motors = false;
                         self.dirty[i] = true;
                         self.message.clear()
                     }
                     if ui
                         .add_enabled(
-                            different,
+                            can_save,
                             egui::Button::new(
-                                RichText::new(format!("Записать RGB в слот {}", slot + 1))
+                                RichText::new(format!("Записать в слот {}", slot + 1))
                                     .color(BG_DARK),
                             )
                             .fill(ACCENT_AMBER),
                         )
                         .clicked()
                     {
+                        self.saving = Some(i);
                         self.start(
-                            Request::Save(Box::new(snapshot), slot, self.presets[i]),
+                            Request::Save(Box::new(snapshot), slot, desired),
                             format!(
-                                "Слот {} · RGB записан, остальные настройки сверены",
+                                "Слот {} обновлён и проверен. Пресет сохранён на ПК.",
                                 slot + 1
                             ),
                         );
@@ -331,7 +426,7 @@ impl Editor {
                         true
                     }
                 };
-                ui.small("Цвета из редактора можно записать отдельно после создания.");
+                ui.small("Яркость и вибрацию можно записать отдельно после создания.");
                 let valid_name = !name.trim().is_empty()
                     && name.trim().encode_utf16().count() <= 16
                     && !name.chars().any(char::is_control);
@@ -359,6 +454,16 @@ impl Editor {
             ui.weak("Переключи геймпад в XInput для записи в аппаратный профиль.");
         }
     }
+}
+
+fn level(ui: &mut egui::Ui, label: &str, value: &mut u8) -> bool {
+    ui.horizontal(|ui| {
+        ui.add_sized([110., 23.], egui::Label::new(label));
+        ui.spacing_mut().slider_width = (ui.available_width() - 72.).clamp(80., 260.);
+        let response = ui.add(egui::Slider::new(value, 0..=100).suffix("%"));
+        response.changed() || response.clicked()
+    })
+    .inner
 }
 
 fn color(ui: &mut egui::Ui, label: &str, rgb: &mut Rgb) {
@@ -392,7 +497,7 @@ fn preview(ui: &mut egui::Ui, p: &Preset, effect: usize, selected: usize) -> Opt
                 2 => p.pixels[j],
                 _ => [0; 3],
             };
-            let [r, g, b] = rgb;
+            let [r, g, b] = p.dim(rgb);
             let mut stroke = Stroke::new(1., BORDER);
             if effect == 2 {
                 let response = ui

@@ -454,7 +454,7 @@ impl Gamepad {
             )
             .show(ui, |ui| {
                 if self.tab == Tab::Lighting {
-                    ui.label("Подсветка сохраняется отдельно от назначений геймпада.");
+                    ui.label("Профили сохраняются отдельно от назначений геймпада.");
                 } else {
                     self.draw_footer(ui);
                 }
@@ -708,7 +708,7 @@ impl Gamepad {
         ui.horizontal(|ui| {
             for (tab, name) in [
                 (Tab::Bindings, "Назначения"),
-                (Tab::Lighting, "Подсветка"),
+                (Tab::Lighting, "Профили"),
                 (Tab::Settings, "Настройки"),
                 (Tab::Drivers, "Драйверы"),
             ] {
@@ -738,7 +738,7 @@ impl Gamepad {
         });
         ui.add_space(4.);
         match self.tab {
-            Tab::Lighting => card(ui, "Подсветка стиков", |ui| {
+            Tab::Lighting => card(ui, "Подсветка и вибрация", |ui| {
                 self.rgb.show(ui, self.using_xbox)
             }),
             Tab::Drivers => self.draw_drivers_panel(ui),
@@ -1408,7 +1408,11 @@ mod tests {
             })
             .collect();
         for title in [
-            "Подсветка стиков",
+            "Профили",
+            "Подсветка и вибрация",
+            "Яркость",
+            "Левый мотор",
+            "Правый мотор",
             "Пресет 1",
             "Пресет 2",
             "Пресет 3",
