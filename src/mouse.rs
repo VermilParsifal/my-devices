@@ -16,6 +16,7 @@ const IO: &str = "Нет ответа приёмника HATOR";
 const OFF: &str = "Мышь спит или выключена";
 const FORMAT: &str = "Неизвестный формат настроек Pulsar";
 type Bank = [u8; 154];
+// Keep the legacy index for reading old profiles. Pulsar starts at code 2.
 pub const RATES: [u16; 4] = [125, 250, 500, 1000];
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Settings {
@@ -61,6 +62,9 @@ impl Settings {
         Self::parse(&b)?;
         if self.count > 7 || self.active >= self.count || self.rate >= 4 {
             return Err(FORMAT.into());
+        }
+        if self.rate == 0 && b[10] & 15 != 1 {
+            return Err("Pulsar поддерживает 250, 500 и 1000 Гц".into());
         }
         b[10] = b[10] & 0xf0 | (self.rate + 1) as u8;
         b[11] = ((self.active + 1) as u8) << 4 | self.count as u8;
@@ -390,33 +394,55 @@ fn decode_power(report: [u8; 8]) -> Option<Power> {
         _ => None,
     }
 }
-// Require two percentage points of growth without a drop to reject single-step jitter.
+// G61 traces on external power: 85 -> 95 on insertion and 99 -> 88 on removal.
+const POWER_INTERVAL: Duration = Duration::from_millis(750);
+const POWER_JUMP: u8 = 5;
 #[derive(Default)]
 struct ChargeTrend {
     previous: Option<u8>,
     growth: u8,
     last_rise: Option<Instant>,
+    plugged: bool,
 }
 impl ChargeTrend {
     fn observe(&mut self, percent: u8, now: Instant) -> bool {
         let previous = self.previous.replace(percent);
+        if percent == 100 {
+            *self = Self {
+                previous: Some(percent),
+                ..Default::default()
+            };
+            return false;
+        }
         if self
             .last_rise
             .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(240))
         {
             self.growth = 0;
             self.last_rise = None;
+            self.plugged = false;
         }
         if let Some(old) = previous {
-            if percent < old || percent == 100 {
+            if percent.saturating_sub(old) >= POWER_JUMP {
+                self.plugged = true;
+                self.last_rise = Some(now);
+            } else if old.saturating_sub(percent) >= POWER_JUMP || (percent < old && !self.plugged)
+            {
                 self.growth = 0;
                 self.last_rise = None;
+                self.plugged = false;
             } else if percent > old {
                 self.growth = self.growth.saturating_add(percent - old);
                 self.last_rise = Some(now);
             }
         }
-        self.growth >= 2
+        self.plugged || self.growth >= 2
+    }
+    fn update(&mut self, power: &mut Power) {
+        match power {
+            Power::Level(b) => b.charging = self.observe(b.percent, Instant::now()),
+            Power::ChargingWithoutLevel => *self = Self::default(),
+        }
     }
 }
 pub struct Client {
@@ -442,14 +468,15 @@ impl Client {
             let mut explicit = true;
             let mut colors = ColorSync::default();
             let mut trend = ChargeTrend::default();
-            loop {
+            let mut receiver = None;
+            'worker: loop {
                 if let Action::Bindings(layout, expected, reply) = &action {
                     let _ = reply.send(bindings::apply(layout, *expected));
                 }
                 let mut result = if let Action::Stage(packet) = action {
                     let snapshot = latest
                         .get()
-                        .or_else(|| perform_with_stage(&Action::Refresh, None).ok());
+                        .or_else(|| perform_with_stage(&Action::Refresh, None, &mut receiver).ok());
                     if let Some(snapshot) = snapshot
                         && let Some(i) = stage_report(packet, snapshot.settings)
                     {
@@ -461,17 +488,19 @@ impl Client {
                         continue;
                     }
                 } else {
-                    let result = perform_with_stage(&action, live_stage).and_then(|snapshot| {
-                        if let Action::Apply {
-                            follow: enabled, ..
-                        } = action
-                            && enabled != follow
-                        {
-                            save_follow(enabled)?;
-                            follow = enabled;
-                        }
-                        Ok(snapshot)
-                    });
+                    let result = perform_with_stage(&action, live_stage, &mut receiver).and_then(
+                        |snapshot| {
+                            if let Action::Apply {
+                                follow: enabled, ..
+                            } = action
+                                && enabled != follow
+                            {
+                                save_follow(enabled)?;
+                                follow = enabled;
+                            }
+                            Ok(snapshot)
+                        },
+                    );
                     let bank = result.as_ref().ok().map(|s| s.settings);
                     if result.as_ref().is_ok_and(|s| s.confirmed) {
                         live_stage = bank.map(|s| s.active);
@@ -489,7 +518,7 @@ impl Client {
                 }
 
                 match result.as_mut().map(|s| &mut s.battery) {
-                    Ok(Power::Level(b)) => b.charging = trend.observe(b.percent, Instant::now()),
+                    Ok(power) => trend.update(power),
                     _ => trend = ChargeTrend::default(),
                 }
                 let now = result.as_ref().ok().copied();
@@ -513,17 +542,43 @@ impl Client {
                 } else {
                     Duration::from_secs(if now.is_some() { 6 } else { 3 })
                 };
-                action = match cmd.recv_timeout(wait) {
-                    Ok(a) => a,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    Err(_) => {
-                        explicit = false;
-                        colors
-                            .pending
-                            .take()
-                            .map(Action::SyncColor)
-                            .unwrap_or(Action::Refresh)
+                // Interleave short 0x90 reads on the same worker. Don't delay DPI
+                // writes or reset the full settings/connection check deadline.
+                let deadline = Instant::now() + wait;
+                let mut current = now;
+                action = loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let quick =
+                        remaining > POWER_INTERVAL && current.is_some() && colors.pending.is_none();
+                    match cmd.recv_timeout(if quick { POWER_INTERVAL } else { remaining }) {
+                        Ok(a) => break a,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'worker,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
+                    if quick && let (Some(r), Some(snapshot)) = (&receiver, &mut current) {
+                        let Ok(reply) = r.read_once::<8>(0x90) else {
+                            continue;
+                        };
+                        let Some(mut power) = decode_power(reply) else {
+                            continue;
+                        };
+                        trend.update(&mut power);
+                        if snapshot.battery != power {
+                            snapshot.battery = power;
+                            *latest.0.lock().unwrap() = Some(*snapshot);
+                            if events.send((false, Ok(*snapshot))).is_err() {
+                                break 'worker;
+                            }
+                            ctx.request_repaint();
+                        }
+                        continue;
+                    }
+                    explicit = false;
+                    break colors
+                        .pending
+                        .take()
+                        .map(Action::SyncColor)
+                        .unwrap_or(Action::Refresh);
                 };
             }
         });
@@ -532,7 +587,7 @@ impl Client {
 }
 #[cfg(test)]
 fn perform(action: &Action) -> Result<Snapshot> {
-    perform_with_stage(action, None)
+    perform_with_stage(action, None, &mut None)
 }
 #[derive(Default)]
 struct ColorSync {
@@ -569,8 +624,13 @@ fn sync_color(bank: &Bank, expected: Settings, index: usize) -> Result<Option<Ba
     live.body = Some(live.colors[index]);
     live.patch(*bank).map(Some)
 }
-fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snapshot> {
-    let r = Receiver::connect()?;
+fn perform_with_stage(
+    action: &Action,
+    live_stage: Option<usize>,
+    receiver: &mut Option<Receiver>,
+) -> Result<Snapshot> {
+    *receiver = None;
+    let r = receiver.insert(Receiver::connect()?);
     let battery = r.battery()?;
     let bank = r.bank()?;
     let mut current = Settings::parse(&bank)?;
@@ -765,6 +825,22 @@ fn g61_power_type_distinguishes_status_from_percentage() {
     assert_eq!(report(0x10, 0), None);
 }
 #[test]
+fn pulsar_external_power_jumps_are_immediate_and_resist_jitter() {
+    let mut t = ChargeTrend::default();
+    for (percent, expected) in [
+        (85, false),
+        (95, true),
+        (97, true),
+        (98, true),
+        (97, true),
+        (99, true),
+        (88, false),
+        (87, false),
+    ] {
+        assert_eq!(t.observe(percent, Instant::now()), expected);
+    }
+}
+#[test]
 fn pulsar_charge_trend_requires_growth_and_expires() {
     let t = Instant::now();
     let mut trend = ChargeTrend::default();
@@ -913,6 +989,12 @@ fn patch_preserves_other_bytes() {
     b[99] = 123;
     let mut s = Settings::parse(&b).unwrap();
     assert_eq!((s.dpi[s.active], RATES[s.rate]), (5400, 500));
+    s.rate = 0;
+    assert!(s.patch(b).is_err());
+    for rate in 1..=3 {
+        s.rate = rate;
+        assert_eq!(s.patch(b).unwrap()[10], rate as u8 + 1);
+    }
     s.dpi[3] = 5700;
     s.rate = 3;
     let mut expected = b;

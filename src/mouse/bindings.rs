@@ -7,6 +7,8 @@ type Report = [u8; 520];
 const ORDER: [usize; 6] = [0, 1, 2, 4, 3, 5];
 pub const LEFT: Slot = [17, 1, 0, 0];
 pub const DPI_CYCLE: Slot = [0x41, 0, 0, 0];
+// G61 Cfg.ini K8_1 = 08 AC, encoded by OemDrv as 0x0450.
+const RATE_CYCLE: Slot = [0x50, 4, 0, 0];
 pub const ACTIONS: &[(&str, Slot)] = &[
     ("Левый клик", LEFT),
     ("Правый клик", [17, 2, 0, 0]),
@@ -63,10 +65,12 @@ pub(super) fn decode(report: &Report) -> Option<Keys> {
 }
 fn encode(mut report: Report, keys: Keys) -> Report {
     report[3] = 80;
-    // The 2610 receiver can return an empty 0x22 bank. Sending zero for
-    // physical slot 7 disables the underside DPI button on the Pulsar.
-    if report[8..88].iter().all(|&byte| byte == 0) {
-        report[32..36].copy_from_slice(&DPI_CYCLE);
+    // The six editable buttons and both underside switches share a report.
+    // Restore missing slots independently, preserving any nonzero assignments.
+    for (offset, key) in [(32, DPI_CYCLE), (36, RATE_CYCLE)] {
+        if report[offset..offset + 4] == [0; 4] {
+            report[offset..offset + 4].copy_from_slice(&key);
+        }
     }
     for (i, key) in ORDER.into_iter().zip(keys) {
         report[8 + i * 4..12 + i * 4].copy_from_slice(&key)
@@ -184,7 +188,11 @@ mod tests {
         blank[..2].copy_from_slice(&[8, 34]);
         let packet = encode(blank, Layout::default().keys);
         assert_eq!(&packet[28..36], &[33, 0, 62, 0, 0x41, 0, 0, 0]);
-        assert_eq!(packet[36..88], blank[36..88]);
+        assert_eq!(&packet[36..40], &[0x50, 4, 0, 0]);
+        assert_eq!(packet[40..88], blank[40..88]);
+        let mut partial = packet;
+        partial[36..40].fill(0);
+        assert_eq!(encode(partial, Layout::default().keys), packet);
     }
     #[test]
     fn order_and_preservation() {

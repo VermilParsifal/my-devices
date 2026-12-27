@@ -633,6 +633,7 @@ impl Editor {
                     format!("Будут перезаписаны слоты макросов № {}.", ids.join(", ")),
                 );
             }
+            ui.small("Нижние кнопки переключают DPI и частоту опроса отдельно. При записи пустые назначения этих кнопок восстанавливаются.");
             ui.horizontal_wrapped(|ui| {
                 if self.confirm {
                     ui.colored_label(

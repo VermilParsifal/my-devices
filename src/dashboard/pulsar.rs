@@ -1,8 +1,10 @@
 use super::*;
 mod buttons;
+mod rate;
 use crate::mouse::{self, Action, Client, RATES, Settings};
 pub(super) struct Editor {
     pub client: Client,
+    rate: rate::Meter,
     original: Option<Settings>,
     draft: Option<Settings>,
     message: String,
@@ -32,6 +34,7 @@ impl Editor {
             saved_follow: follow,
             default_stage: mouse::default_stage(),
             client: Client::start(ctx),
+            rate: Default::default(),
             original: None,
             draft: None,
             message: String::new(),
@@ -163,7 +166,7 @@ impl Editor {
                         },
                         format!("{} из {}", c.active + 1, c.count),
                     ),
-                    ("Опрос", format!("{} Гц", RATES[c.rate])),
+                    ("Опрос в памяти", format!("{} Гц", RATES[c.rate])),
                 ]) {
                     panel().show(col, |ui| {
                         ui.set_width(ui.available_width());
@@ -213,6 +216,7 @@ impl Editor {
             if self.tab == 0 {
                 let mut default = self.default_stage;
                 stages(ui, &mut edit, &mut default);
+                self.rate.show(ui);
                 if default != self.default_stage {
                     match mouse::save_default_stage(default) {
                         Ok(()) => self.default_stage = default,
@@ -443,15 +447,30 @@ fn stages(ui: &mut Ui, s: &mut Settings, default: &mut Option<usize>) {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("Частота опроса").strong());
-            for (i, hz) in RATES.iter().enumerate() {
-                if ui
-                    .selectable_label(i == s.rate, RichText::new(format!("{hz} Гц")).color(TEXT))
-                    .clicked()
-                {
-                    s.rate = i
+            for (i, color) in [
+                (1, Color32::from_rgb(36, 100, 183)),
+                (2, Color32::from_rgb(21, 117, 80)),
+                (3, Color32::from_rgb(176, 55, 68)),
+            ] {
+                let active = i == s.rate;
+                let button = egui::Button::new(
+                    RichText::new(format!("{} Гц", RATES[i])).color(Color32::WHITE),
+                )
+                .min_size(egui::vec2(72., 26.))
+                .fill(if active { color } else { color.gamma_multiply(0.62) })
+                .stroke(if active {
+                    egui::Stroke::new(1.5, TEXT)
+                } else {
+                    egui::Stroke::NONE
+                });
+                if ui.add(button).clicked() {
+                    s.rate = i;
                 }
             }
         });
+        if s.rate == 0 {
+            ui.colored_label(SUN, "В старом профиле указано 125 Гц. Выбери частоту от 250 Гц.");
+        }
         ui.add_space(6.);
         ui.separator();
         ui.horizontal_wrapped(|ui| {
