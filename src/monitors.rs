@@ -1,5 +1,6 @@
 use std::mem::{size_of, zeroed};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -68,6 +69,12 @@ pub fn start(context: Context) -> (Sender<Command>, Receiver<Snapshot>) {
     (command_tx, update_rx)
 }
 
+// The tray reads the monitor worker's last snapshot without another DDC request.
+static PANEL_LEVEL: AtomicU32 = AtomicU32::new(50);
+pub fn panel_level() -> u32 {
+    PANEL_LEVEL.load(Ordering::Relaxed)
+}
+
 fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapshot>) {
     let mut displays = [(); DISPLAY_COUNT].map(|()| Screen::default());
     let mut layout = Vec::new();
@@ -130,10 +137,11 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
             layout: layout.clone(),
             devices: presence.clone(),
         };
-        if let Some(tx) = feedback
-            && let Some(value) = update.panel_brightness()
-        {
-            let _ = tx.send(value);
+        if let Some(value) = update.panel_brightness() {
+            PANEL_LEVEL.store(value, Ordering::Relaxed);
+            if let Some(tx) = feedback {
+                let _ = tx.send(value);
+            }
         }
         if updates.send(update).is_err() {
             break;

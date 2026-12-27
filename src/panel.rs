@@ -116,6 +116,7 @@ impl Strip {
 }
 
 thread_local! {
+    static SUN_LEVEL:Cell<u32>=const{Cell::new(50)};
     static CAMERA:Cell<i32>=const{Cell::new(0)};
     static MOUSE:Cell<Link<Power>>=const{Cell::new(Link::Absent)};
     static MUTED:Cell<bool>=const{Cell::new(false)};
@@ -178,7 +179,8 @@ impl Panel {
         let before = LEVELS.get();
         let now = Instant::now();
         let after = levels(before, [volume, brightness], now);
-        if before != after || changed {
+        let level = crate::monitors::panel_level();
+        if SUN_LEVEL.replace(level) != level || before != after || changed {
             LEVELS.set(after);
             if !self.hwnd.is_null() {
                 schedule_preview(self.hwnd);
@@ -432,7 +434,6 @@ fn label(sample: Option<Battery>) -> String {
 const PANEL_BG: u32 = 0x31261b;
 const ICON: u32 = 0xe3caab;
 const MUTED_RED: u32 = 0x777aff;
-const MIC_GRAY: u32 = 0xc6bdb4;
 
 fn battery_color(sample: Option<Battery>) -> u32 {
     let Some(b) = sample else { return 0xb3a394 };
@@ -487,11 +488,36 @@ enum PanelIcon {
     Dock,
     Kiyo,
     Covered,
+    Sun,
+}
+
+fn sun_pixels(size: u32, level: u32) -> image::RgbaImage {
+    // Fold the eight rays into one octant. Rounded tips grow from a dot.
+    let tip = 5.4 + level.min(100) as f32 * 0.033;
+    let pixels = image::RgbaImage::from_fn(160, 160, |x, y| {
+        let x = ((x as f32 + 0.5) / 8.0 - 10.0).abs();
+        let y = ((y as f32 + 0.5) / 8.0 - 10.0).abs();
+        let (u, v) = (x.max(y), x.min(y));
+        let (along, across) = if v > u * (std::f32::consts::SQRT_2 - 1.0) {
+            (
+                (u + v) * std::f32::consts::FRAC_1_SQRT_2,
+                (u - v) * std::f32::consts::FRAC_1_SQRT_2,
+            )
+        } else {
+            (u, v)
+        };
+        let ray = (along - along.clamp(5.4, tip)).hypot(across) <= 0.78;
+        let ring = (2.5..3.9).contains(&x.hypot(y));
+        let [r, g, b, _] = if ray || ring { ICON } else { PANEL_BG }.to_le_bytes();
+        image::Rgba([b, g, r, 255])
+    });
+    image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
 }
 
 fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size: i32) {
     thread_local! {
-        static CACHE: std::cell::RefCell<[image::RgbaImage;3]> = Default::default();
+        static CACHE: std::cell::RefCell<[image::RgbaImage;4]> = Default::default();
+        static CACHED_SUN: Cell<u32> = const { Cell::new(101) };
     }
     let size = size.min(width).min(height);
     if size <= 0 {
@@ -499,8 +525,11 @@ fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size:
     }
     CACHE.with_borrow_mut(|icons| {
         let icon = &mut icons[kind as usize];
-        if icon.width() != size as u32 {
+        let level = SUN_LEVEL.get();
+        let changed = matches!(kind, PanelIcon::Sun) && CACHED_SUN.replace(level) != level;
+        if changed || icon.width() != size as u32 {
             *icon = match kind {
+                PanelIcon::Sun => sun_pixels(size as u32, level),
                 PanelIcon::Dock => dock_pixels(size as u32),
                 PanelIcon::Kiyo => kiyo_pixels(size as u32, false),
                 PanelIcon::Covered => kiyo_pixels(size as u32, true),
@@ -529,6 +558,19 @@ fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size:
             );
         }
     });
+}
+
+#[test]
+fn sun_rays_grow_at_common_scales() {
+    for size in [20, 25, 30, 40] {
+        let mut previous = 0;
+        for level in (0..=100).step_by(5) {
+            let icon = sun_pixels(size, level);
+            let ink: u32 = icon.pixels().map(|p| u32::from(p[0])).sum();
+            assert!(ink > previous);
+            previous = ink;
+        }
+    }
 }
 
 #[test]
@@ -688,12 +730,7 @@ fn paint(hwnd: HWND) {
             let tint = if MUTED.get() { MUTED_RED } else { ICON };
             let (color, text) = volume.map_or_else(
                 || (battery_color(headset), label(headset)),
-                |(v, _)| {
-                    (
-                        if MUTED.get() { MUTED_RED } else { 0xf5d564 },
-                        format!("{v}%"),
-                    )
-                },
+                |(v, _)| (ICON, format!("{v}%")),
             );
             device(
                 left,
@@ -734,13 +771,13 @@ fn paint(hwnd: HWND) {
                 &format!("{v}%"),
             );
         } else {
-            draw(
-                strip.sun + 1,
-                strip.mic,
-                17,
-                w!("Segoe MDL2 Assets"),
-                ICON,
-                "\u{e706}",
+            draw_icon(
+                dc,
+                PanelIcon::Sun,
+                px(strip.sun),
+                px(strip.mic) - px(strip.sun),
+                r.bottom,
+                px(20),
             );
         }
         if let Some(left) = strip.camera {
@@ -752,7 +789,7 @@ fn paint(hwnd: HWND) {
             draw_icon(dc, kind, px(left), r.right - px(left), r.bottom, px(20));
         }
         let color = match MIC.get() {
-            Some((false, _)) => MIC_GRAY,
+            Some((false, _)) => ICON,
             Some((true, _)) => MUTED_RED,
             None => 0x88796c,
         };
@@ -762,7 +799,7 @@ fn paint(hwnd: HWND) {
                 strip.mic + CONTROL_WIDTH,
                 14,
                 w!("Segoe UI Semibold"),
-                color,
+                ICON,
                 &format!("{v}%"),
             );
         } else {
