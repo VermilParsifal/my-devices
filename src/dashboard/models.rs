@@ -19,8 +19,10 @@ pub(super) fn artwork(ui: &mut Ui, name: &'static str, bytes: &'static [u8]) -> 
         });
     let w = ui.available_width();
     let scale = (w / 480.).min(1.08);
-    let (area, _) = ui.allocate_exact_size(vec2(w, 360. * scale), Sense::hover());
-    let rect = Rect::from_center_size(area.center(), vec2(480., 360.) * scale);
+    let resolution = texture.resolution_vec2();
+    let size = resolution * (480. * scale / resolution.x);
+    let (area, _) = ui.allocate_exact_size(vec2(w, size.y), Sense::hover());
+    let rect = Rect::from_center_size(area.center(), size);
     ui.painter().image(
         texture.id(),
         rect,
@@ -40,14 +42,14 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
     let (origin, scale) = artwork(ui, "Q6T", include_bytes!("../../assets/mic.png"));
     let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
     let p = ui.painter();
-    for row in 0..25 {
-        let y = 173. - row as f32 * 5.;
-        let lit = fraction * 25. > row as f32;
+    for row in 0..39 {
+        let y = 243. - row as f32 * 5.;
+        let lit = fraction * 39. > row as f32;
         let color = if !lit {
             OUTLINE
-        } else if row >= 23 {
+        } else if row >= 37 {
             RED
-        } else if row >= 20 {
+        } else if row >= 31 {
             SUN
         } else {
             READY
@@ -57,7 +59,7 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
         }
     }
     for n in 0..=5 {
-        let y = 53. + 24. * n as f32;
+        let y = 53. + 38. * n as f32;
         p.line_segment([at(331., y), at(344., y)], Stroke::new(1., MUTED));
         p.text(
             at(351., y),
@@ -77,7 +79,7 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
         },
     );
     p.text(
-        at(240., 221.),
+        at(240., 291.),
         Align2::CENTER_CENTER,
         "F I F I N E",
         FontId::proportional(10. * scale),
@@ -119,7 +121,7 @@ pub(super) fn headset(ui: &mut Ui, battery: Option<crate::battery::Battery>, mut
         READY
     };
     p.text(
-        at(227., 108.),
+        at(228., 126.),
         Align2::CENTER_CENTER,
         battery.map_or("—".into(), |b| format!("{}%", b.percent)),
         FontId::proportional(23. * scale),
@@ -127,7 +129,7 @@ pub(super) fn headset(ui: &mut Ui, battery: Option<crate::battery::Battery>, mut
     );
     for i in 0..10 {
         p.rect_filled(
-            Rect::from_center_size(at(191. + 8. * i as f32, 131.), vec2(6., 8.) * scale),
+            Rect::from_center_size(at(192. + 8. * i as f32, 150.), vec2(6., 8.) * scale),
             2,
             if battery.is_some_and(|b| b.percent > 10 * i) {
                 color

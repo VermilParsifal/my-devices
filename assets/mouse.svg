@@ -7,7 +7,7 @@
 <pattern id="mesh" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2.5" cy="2.5" r="1.45" fill="#71899f" opacity=".35"/></pattern>
 </defs>
 <g stroke-linecap="round" stroke-linejoin="round" stroke="#0a1420" stroke-width="1.6" fill="url(#shell)">
-<path d="M238 15Q164 19 159 49C151 98 169 146 159 209C143 305 177 343 240 345C303 343 337 305 321 209C311 146 329 98 321 49Q316 19 242 15Z" stroke="#678097" fill="url(#rim)"/>
+<g transform="rotate(-30 240 180)"><path d="M238 15Q164 19 159 49C151 98 169 146 159 209C143 305 177 343 240 345C303 343 337 305 321 209C311 146 329 98 321 49Q316 19 242 15Z" stroke="#678097" fill="url(#rim)"/>
 <path d="M169 289Q184 339 240 341Q296 339 311 289" stroke="url(#led)" stroke-width="4"/>
 <path d="M164 167Q168 191 160 239C151 312 196 332 240 335C284 332 329 312 320 239Q312 191 316 167L303 151H177Z" stroke="#536e85"/>
 <path d="M164 164Q154 61 164 44Q178 25 230 17V150H177Z" stroke="#69859d"/>
@@ -29,4 +29,4 @@
 <rect x="236" y="190" width="8" height="13" rx="4" fill="#101d2a"/><circle cx="240" cy="196" r="1.8" fill="#86cebd"/>
 <path d="M158 128Q156 133 158 169L166 166L165 126Z M158 174L166 172L162 213L153 215Z" stroke="#6d8499"/>
 <path d="M209 293v10m0-5h7m0-5v10m7 0 4-10 4 10m-6-4h5m6-6h9m-4.5 0v10m13-10q-5 0-5 5t5 5 5-5-5-5m11 10v-10h5q6 3 0 5h-5m5 0 5 5" stroke="#a5bfd3" fill="none" stroke-width="1.8"/>
-</g></svg>
+</g></g></svg>

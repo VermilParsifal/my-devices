@@ -310,32 +310,48 @@ fn diagram(ui: &mut Ui, selected: &mut usize, keys: &b::Keys) -> bool {
         models::artwork(ui, "Pulsar", include_bytes!("../../../assets/mouse.png"));
     let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
     let mut clicked = false;
+    // The SVG rotates the shell around its centre. Keep callouts horizontal.
+    let centre = at(240., 180.);
+    let shell = ui.interact(
+        Rect::from_center_size(centre, vec2(260., 340.) * scale),
+        ui.scope_id().with("pulsar-shell"),
+        Sense::click(),
+    );
+    let rotation = egui::emath::Rot2::from_angle(-30_f32.to_radians());
+    let pointer = ui
+        .input(|i| i.pointer.interact_pos())
+        .map(|pos| centre + rotation.inverse() * (pos - centre));
     for (i, (x, y, w, h, lx, ly)) in [
-        (195., 82., 64., 125., 63., 50.),
-        (285., 82., 64., 125., 417., 50.),
+        (195., 82., 64., 125., 63., 39.),
+        (285., 82., 64., 125., 417., 41.),
         (240., 78., 25., 63., 417., 100.),
-        (161., 147., 20., 42., 63., 142.),
-        (159., 194., 20., 43., 63., 212.),
+        (161., 147., 20., 42., 63., 174.),
+        (159., 194., 20., 43., 63., 245.),
         (240., 133., 26., 32., 417., 158.),
     ]
     .into_iter()
     .enumerate()
     {
-        let point = at(x, y);
+        let target = Rect::from_center_size(at(x, y), vec2(w, h) * scale);
+        let point = centre + rotation * (target.center() - centre);
         let label = Rect::from_center_size(at(lx, ly), vec2(112., 31.) * scale);
-        let hit = |area: Rect, part: u8| {
-            ui.interact(area, ui.scope_id().with((i, part)), Sense::click())
+        let name = ui
+            .interact(label, ui.scope_id().with(("callout", i)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(title(keys[i]));
+        let inside = pointer.is_some_and(|pos| target.contains(pos));
+        if inside {
+            shell
+                .clone()
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(title(keys[i]))
-        };
-        let body = hit(Rect::from_center_size(point, vec2(w, h) * scale), 0);
-        let name = hit(label, 1);
-        if body.clicked() || name.clicked() {
+                .on_hover_text(title(keys[i]));
+        }
+        if (inside && shell.clicked()) || name.clicked() {
             *selected = i;
             clicked = true;
         }
         let on = *selected == i;
-        let hover = body.hovered() || name.hovered();
+        let hover = (inside && shell.hovered()) || name.hovered();
         let ink = if on {
             SUN
         } else if hover {
@@ -613,12 +629,12 @@ impl Editor {
 #[test]
 fn click_each_button() {
     for (expected, (x, y)) in [
-        (195., 82.),
-        (285., 82.),
-        (240., 78.),
-        (161., 147.),
-        (159., 194.),
-        (240., 133.),
+        (152., 118.),
+        (230., 73.),
+        (189., 92.),
+        (155., 191.),
+        (177., 233.),
+        (217., 139.),
     ]
     .into_iter()
     .enumerate()

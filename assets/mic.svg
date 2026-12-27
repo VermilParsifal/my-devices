@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360">
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="430" viewBox="0 0 480 430">
 <defs>
 <linearGradient id="shell" x2=".85" y2="1"><stop stop-color="#617991"/><stop offset=".33" stop-color="#42566c"/><stop offset=".75" stop-color="#304155"/><stop offset="1" stop-color="#1c2a39"/></linearGradient>
 <linearGradient id="rim"><stop stop-color="#172331"/><stop offset=".25" stop-color="#51667b"/><stop offset=".67" stop-color="#34475c"/><stop offset="1" stop-color="#111c28"/></linearGradient>
@@ -7,7 +7,7 @@
 <pattern id="mesh" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2.5" cy="2.5" r="1.45" fill="#71899f" opacity=".35"/></pattern>
 </defs>
 <g stroke-linecap="round" stroke-linejoin="round" stroke="#0a1420" stroke-width="1.6" fill="url(#shell)">
-<ellipse cx="240" cy="325" rx="114" ry="21" fill="#0a1420"/>
+<g transform="translate(0 70)"><ellipse cx="240" cy="325" rx="114" ry="21" fill="#0a1420"/>
 <path d="M128 316v9a112 19 0 0 0 224 0v-9" fill="url(#rim)"/>
 <ellipse cx="240" cy="316" rx="112" ry="18" stroke="#58738a"/>
 <ellipse cx="240" cy="314" rx="90" ry="12" fill="#253546" stroke="#52667a"/>
@@ -16,15 +16,17 @@
 <path d="M144 199v35q0 26 29 26h134q29 0 29-26v-35" fill="none" stroke-width="18"/>
 <path d="M144 199v35q0 26 29 26h134q29 0 29-26v-35" fill="none" stroke="#465e75" stroke-width="13"/>
 <ellipse cx="240" cy="207" rx="105" ry="26" fill="#101c28" stroke="#5a7188"/>
-<rect x="165" y="27" width="150" height="212" rx="24" fill="url(#rim)" stroke="#627e98"/>
-<rect x="166" y="44" width="148" height="145" rx="8" fill="#101a26"/>
-<rect x="166" y="44" width="148" height="145" rx="8" fill="url(#mesh)"/>
-<path d="M169 48Q240 38 311 48L317 174Q240 202 163 174Z" stroke-width="9" fill="#101c28"/>
-<path d="M169 48Q240 38 311 48L317 174Q240 202 163 174Z" stroke-width="5" stroke="#536b83" fill="url(#mesh)"/>
+</g>
+<rect x="165" y="27" width="150" height="282" rx="24" fill="url(#rim)" stroke="#627e98"/>
+<rect x="166" y="44" width="148" height="215" rx="8" fill="#101a26"/>
+<rect x="166" y="44" width="148" height="215" rx="8" fill="url(#mesh)"/>
+<path d="M169 48Q240 38 311 48L317 244Q240 272 163 244Z" stroke-width="9" fill="#101c28"/>
+<path d="M169 48Q240 38 311 48L317 244Q240 272 163 244Z" stroke-width="5" stroke="#536b83" fill="url(#mesh)"/>
 <path d="M171 37Q240 27 309 37" stroke="#7990a6" fill="none"/>
 <rect x="226" y="28" width="28" height="4" rx="2" fill="#89d5bf"/>
+<g transform="translate(0 70)">
 <path d="M135 201q105 46 210 0v16q-105 49-210 0z" fill="url(#rim)" stroke="#5c758e"/>
 <path d="M151 190l22 31 22-28 18 32 27-28 25 28 21-32 21 28 22-31" fill="none" stroke="#101b26" stroke-width="4"/>
 <rect x="128" y="190" width="23" height="36" rx="6" fill="url(#rim)"/><rect x="329" y="190" width="23" height="36" rx="6" fill="url(#rim)"/>
 <rect x="210" y="211" width="60" height="21" rx="4" fill="#152231" stroke="#526a81"/>
-</g></svg>
+</g></g></svg>
