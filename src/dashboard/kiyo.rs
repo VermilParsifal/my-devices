@@ -1,4 +1,5 @@
 use super::*;
+mod cover;
 mod cube;
 mod driver;
 mod effects;
@@ -19,6 +20,7 @@ pub(super) struct CameraPage {
     tab: usize,
     filter_tab: usize,
     effects: effects::Effects,
+    cover: cover::Cover,
     comparison: Option<effects::Compare>,
     received: Option<Instant>,
     age_sample: Option<(Instant, u128)>,
@@ -219,6 +221,11 @@ impl CameraPage {
             self.output = Some(unsafe { driver::kiyo_output() });
             self.shared = true;
             self.effects = effects::Effects::load();
+            match cover::Cover::read(false) {
+                Ok(Some(c)) => self.cover = c,
+                Err(e) => self.error = Some(e),
+                _ => {}
+            }
         }
         if !self.port_busy && self.session.is_none() {
             self.open(ui.ctx(), false)

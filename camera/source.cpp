@@ -1,11 +1,14 @@
 #include "common.h"
 #include "effects.h"
 #include "compare.h"
+#include "cover.h"
 #include <ks.h>
 #include <ksmedia.h>
 #include <wtsapi32.h>
 #include <mutex>
 #include <deque>
+#include <map>
+#include <memory>
 #include <atomic>
 
 using Classic = RuntimeClassFlags<ClassicCom>;
@@ -66,8 +69,27 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
 {
     std::mutex mutex;
     ComPtr<IMFSourceReader> reader;
-    ComPtr<IMFMediaEventQueue> output;
-    std::deque<ComPtr<IUnknown>> requests;
+    // Each virtual output has independent tokens and backpressure.
+    std::map<IMFMediaEventQueue *, std::deque<ComPtr<IUnknown>>> queues;
+    HRESULT attach(IMFMediaEventQueue *q, IMFMediaType *type)
+    {
+        UINT32 w, h, f, d;
+        TRY(MFGetAttributeSize(type, MF_MT_FRAME_SIZE, &w, &h));
+        TRY(MFGetAttributeRatio(type, MF_MT_FRAME_RATE, &f, &d));
+        std::lock_guard guard(mutex);
+        if (FAILED(failure))
+            return failure;
+        if (!f || w != width || h != height || 10000000LL * d / f != duration)
+            return MF_E_INVALIDMEDIATYPE;
+        queues[q].clear();
+        return S_OK;
+    }
+    bool detach(IMFMediaEventQueue *q)
+    {
+        std::lock_guard guard(mutex);
+        queues.erase(q);
+        return queues.empty();
+    }
     ComPtr<IMFSample> slots[3];
     unsigned next = 0;
     LONGLONG duration = 0;
@@ -91,13 +113,17 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                 return;
         }
         auto hr = self->failure;
-        auto events = self->output;
+        for (auto &[q, tokens] : self->queues)
+        {
+            q->QueueEventParamVar(MEError, GUID_NULL, hr, nullptr);
+            tokens.clear();
+        }
         auto input = self->input;
         ComPtr<IMFSourceReader> reader;
         reader.Swap(self->reader);
         self->clear();
         guard.unlock();
-        events->QueueEventParamVar(MEError, GUID_NULL, hr, nullptr);
+
         reader->Flush(MF_SOURCE_READER_ALL_STREAMS);
         input->Stop();
     }
@@ -106,15 +132,16 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
         for (auto &slot : slots)
             slot.Reset();
         processor = {};
+        still = {};
         compare.key.clear();
         nextCheck = 0;
-        requests.clear();
-        output.Reset();
+
         input.Reset();
     }
     UINT32 width = 0, height = 0;
     DWORD effects = 0;
     kiyo::Processor processor;
+    kiyo::Still still;
     kiyo::Publisher compare;
     ULONGLONG nextCheck = 0;
     HRESULT failure = S_OK;
@@ -163,7 +190,7 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
         if (!watchdog)
             return HRESULT_FROM_WIN32(GetLastError());
         input = physical;
-        output = queue;
+        queues[queue];
         reader = r;
         lastFrame = GetTickCount64();
         LARGE_INTEGER interval;
@@ -190,13 +217,17 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
         if (old)
             old->Flush(MF_SOURCE_READER_ALL_STREAMS);
     }
-    HRESULT request(IUnknown *token)
+    HRESULT request(IMFMediaEventQueue *queue, IUnknown *token)
     {
         std::lock_guard guard(mutex);
         if (FAILED(failure))
             return failure;
         if (!reader)
             return MF_E_SHUTDOWN;
+        auto it = queues.find(queue);
+        if (it == queues.end())
+            return MF_E_SHUTDOWN;
+        auto &requests = it->second;
         if (requests.size() >= 32)
             return MF_E_NOTACCEPTING;
         requests.emplace_back(token);
@@ -214,9 +245,10 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
             // Keep at most three decoded samples. A pending request always gets the newest.
             auto &slot = slots[next++ % 3];
             slot = sample;
-            if (!requests.empty())
+            if (std::any_of(queues.begin(), queues.end(),
+                            [](const auto &q) { return !q.second.empty(); }))
             {
-                ComPtr<IMFSample> delivery;
+
                 ComPtr<IMFMediaBuffer> data;
                 TRY(slot->ConvertToContiguousBuffer(&data));
                 if (lastFrame >= nextCheck)
@@ -227,9 +259,17 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                         setting = {};
                     processor.configure(setting);
                     compare.refresh();
+                    try
+                    {
+                        still.refresh(width, height);
+                    }
+                    catch (...)
+                    {
+                        return E_OUTOFMEMORY;
+                    }
                     nextCheck = lastFrame + 100;
                 }
-                if (effects || processor.c.active() || !compare.key.empty())
+                if (still.active || effects || processor.c.active() || !compare.key.empty())
                 {
                     BYTE *pixels = nullptr;
                     DWORD size = 0;
@@ -241,8 +281,16 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                     }
                     try
                     {
-                        compare.send(pixels, width, height);
-                        processor.process(pixels, width, height, effects);
+                        if (still.active)
+                        {
+                            memcpy(pixels, still.pixels.data(), size);
+                            compare.send(pixels, width, height);
+                        }
+                        else
+                        {
+                            compare.send(pixels, width, height);
+                            processor.process(pixels, width, height, effects);
+                        }
                     }
                     catch (...)
                     {
@@ -251,14 +299,24 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                     }
                     TRY(data->Unlock());
                 }
-                TRY(MFCreateSample(&delivery));
-                TRY(delivery->AddBuffer(data.Get()));
-                TRY(delivery->SetSampleTime(MFGetSystemTime()));
-                TRY(delivery->SetSampleDuration(duration));
-                if (requests.front())
-                    TRY(delivery->SetUnknown(MFSampleExtension_Token, requests.front().Get()));
-                requests.pop_front();
-                TRY(output->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, delivery.Get()));
+                const auto timestamp = MFGetSystemTime();
+                for (auto &[output, requests] : queues)
+                {
+                    if (requests.empty())
+                        continue;
+                    ComPtr<IMFSample> delivery;
+                    TRY(MFCreateSample(&delivery));
+                    TRY(delivery->AddBuffer(data.Get()));
+                    TRY(delivery->SetSampleTime(timestamp));
+                    TRY(delivery->SetSampleDuration(duration));
+                    if (requests.front())
+                        TRY(delivery->SetUnknown(MFSampleExtension_Token, requests.front().Get()));
+                    requests.pop_front();
+                    HRESULT deliveryHr =
+                        output->QueueEventParamUnk(MEMediaSample, GUID_NULL, S_OK, delivery.Get());
+                    if (FAILED(deliveryHr))
+                        output->QueueEventParamVar(MEError, GUID_NULL, deliveryHr, nullptr);
+                }
             }
         }
         return reader->ReadSample(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, nullptr, nullptr, nullptr,
@@ -283,6 +341,55 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
     }
 };
 
+// Frame Server hosts all instances of this DLL. Keep the hardware alive
+// until the last output disconnects, regardless of their opening order.
+struct Capture
+{
+    ComPtr<IMFMediaSource> device;
+    std::mutex mutex;
+    ComPtr<Pump> pump;
+    ~Capture()
+    {
+        if (pump)
+            pump->stop();
+        if (device)
+            device->Shutdown();
+    }
+    HRESULT attach(IMFMediaEventQueue *q, IMFMediaType *type, ComPtr<Pump> &result)
+    {
+        std::lock_guard guard(mutex);
+        if (pump)
+        {
+            TRY(pump->attach(q, type));
+        }
+        else
+        {
+            auto next = Make<Pump>();
+            HRESULT hr = next->start(device.Get(), type, q);
+            if (FAILED(hr))
+            {
+                next->stop();
+                return hr;
+            }
+            pump = next;
+        }
+        result = pump;
+        return S_OK;
+    }
+    void detach(IMFMediaEventQueue *q)
+    {
+        std::lock_guard guard(mutex);
+        if (pump && pump->detach(q))
+        {
+            pump->stop();
+            pump.Reset();
+            device->Stop();
+        }
+    }
+};
+static std::mutex captureLock;
+static std::map<std::wstring, std::weak_ptr<Capture>> cameras;
+
 struct Stream final
     : Events<RuntimeClass<Classic,
                           ChainInterfaces<IMFMediaStream2, IMFMediaStream, IMFMediaEventGenerator>>>
@@ -291,6 +398,7 @@ struct Stream final
     ComPtr<IMFMediaSource> owner;
     ComPtr<IMFStreamDescriptor> desc;
     ComPtr<Pump> pump;
+    std::shared_ptr<Capture> capture;
     MF_STREAM_STATE state = MF_STREAM_STATE_STOPPED;
     STDMETHODIMP GetMediaSource(IMFMediaSource **p) override
     {
@@ -318,29 +426,22 @@ struct Stream final
     STDMETHODIMP RequestSample(IUnknown *token) override
     {
         std::lock_guard guard(mutex);
-        return pump ? pump->request(token) : MF_E_INVALIDREQUEST;
+        return pump ? pump->request(events.Get(), token) : MF_E_INVALIDREQUEST;
     }
-    HRESULT start(IMFMediaSource *physical, IMFMediaType *type)
+    HRESULT start(const std::shared_ptr<Capture> &source, IMFMediaType *type)
     {
         std::lock_guard guard(mutex);
-        if (pump)
-            pump->stop();
-        pump = Make<Pump>();
-        HRESULT hr = pump->start(physical, type, events.Get());
-        if (FAILED(hr))
-        {
-            pump->stop();
-            pump.Reset();
-            return hr;
-        }
+        TRY(source->attach(events.Get(), type, pump));
+        capture = source;
         state = MF_STREAM_STATE_RUNNING;
         return send(MEStreamStarted);
     }
     void stop(bool shutdown)
     {
         std::lock_guard guard(mutex);
-        if (pump)
-            pump->stop();
+        if (capture)
+            capture->detach(events.Get());
+        capture.reset();
         pump.Reset();
         state = MF_STREAM_STATE_STOPPED;
         if (shutdown)
@@ -359,12 +460,12 @@ struct Source final
                           IMFSampleAllocatorControl>>
 {
     std::mutex mutex;
-    ComPtr<IMFMediaSource> physical;
+    std::shared_ptr<Capture> physical;
     ComPtr<IMFAttributes> attributes;
     ComPtr<IMFPresentationDescriptor> presentation;
     ComPtr<Stream> stream;
     bool first = true;
-    HRESULT init(IMFAttributes *attrs, IMFMediaSource *device)
+    HRESULT init(IMFAttributes *attrs, const std::shared_ptr<Capture> &device)
     {
         physical = device;
         TRY(MFCreateEventQueue(&events));
@@ -373,7 +474,7 @@ struct Source final
         stream = Make<Stream>();
         TRY(MFCreateEventQueue(&stream->events));
         ComPtr<IMFPresentationDescriptor> pd;
-        TRY(device->CreatePresentationDescriptor(&pd));
+        TRY(device->device->CreatePresentationDescriptor(&pd));
         BOOL selected;
         ComPtr<IMFStreamDescriptor> sd;
         TRY(pd->GetStreamDescriptorByIndex(0, &selected, &sd));
@@ -484,7 +585,7 @@ struct Source final
         TRY(stream->desc->GetMediaTypeHandler(&own));
         TRY(own->IsMediaTypeSupported(type.Get(), nullptr));
         TRY(own->SetCurrentMediaType(type.Get()));
-        TRY(stream->start(physical.Get(), type.Get()));
+        TRY(stream->start(physical, type.Get()));
         TRY(events->QueueEventParamUnk(first ? MENewStream : MEUpdatedStream, GUID_NULL, S_OK,
                                        stream.Get()));
         first = false;
@@ -499,7 +600,7 @@ struct Source final
         if (!physical)
             return MF_E_SHUTDOWN;
         stream->stop(false);
-        physical->Stop();
+
         return send(MESourceStopped);
     }
     STDMETHODIMP Pause() override
@@ -512,8 +613,7 @@ struct Source final
         if (!physical)
             return MF_E_SHUTDOWN;
         stream->stop(true);
-        physical->Shutdown();
-        physical.Reset();
+        physical.reset();
         return events->Shutdown();
     }
 };
@@ -537,32 +637,35 @@ struct Activation final : RuntimeClass<Classic, ChainInterfaces<IMFActivate, IMF
             TRY(attrs->GetString(clsid, link, 2048, nullptr));
             if (!isKiyo(link))
                 return E_ACCESSDENIED;
-            ComPtr<IMFMediaSource> device;
-            if (SUCCEEDED(
-                    attrs->GetUnknown(MF_VIRTUALCAMERA_ASSOCIATED_CAMERA_SOURCES, IID_PPV_ARGS(&list))))
+            std::lock_guard guardDevice(captureLock);
+            auto &entry = cameras[link];
+            auto capture = entry.lock();
+            if (!capture)
             {
-                ComPtr<IUnknown> item;
-                TRY(list->GetElement(0, &item));
-                ComPtr<IMFActivate> a;
-                TRY(item.As(&a));
-                TRY(a->ActivateObject(IID_PPV_ARGS(&device)));
-            }
-            else
-            {
-                ComPtr<IMFAttributes> spec;
-                TRY(MFCreateAttributes(&spec, 2));
-                TRY(spec->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
-                                  MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID));
-                TRY(spec->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, link));
-                TRY(MFCreateDeviceSource(spec.Get(), &device));
+                capture = std::make_shared<Capture>();
+                auto &device = capture->device;
+                if (SUCCEEDED(attrs->GetUnknown(MF_VIRTUALCAMERA_ASSOCIATED_CAMERA_SOURCES,
+                                                IID_PPV_ARGS(&list))))
+                {
+                    ComPtr<IUnknown> item;
+                    TRY(list->GetElement(0, &item));
+                    ComPtr<IMFActivate> a;
+                    TRY(item.As(&a));
+                    TRY(a->ActivateObject(IID_PPV_ARGS(&device)));
+                }
+                else
+                {
+                    ComPtr<IMFAttributes> spec;
+                    TRY(MFCreateAttributes(&spec, 2));
+                    TRY(spec->SetGUID(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE,
+                                      MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_GUID));
+                    TRY(spec->SetString(MF_DEVSOURCE_ATTRIBUTE_SOURCE_TYPE_VIDCAP_SYMBOLIC_LINK, link));
+                    TRY(MFCreateDeviceSource(spec.Get(), &device));
+                }
+                entry = capture;
             }
             auto src = Make<Source>();
-            HRESULT hr = src->init(attrs.Get(), device.Get());
-            if (FAILED(hr))
-            {
-                device->Shutdown();
-                return hr;
-            }
+            TRY(src->init(attrs.Get(), capture));
             current = src;
         }
         return current->QueryInterface(iid, out);

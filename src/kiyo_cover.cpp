@@ -1,0 +1,198 @@
+#include "../camera/common.h"
+#include "../camera/effects.h"
+#include "../camera/cover.h"
+#include <wincodec.h>
+#include <commdlg.h>
+#include <sddl.h>
+#include <atomic>
+
+using namespace kiyo;
+static std::atomic<bool> external{false};
+struct Activity final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSensorActivitiesReportCallback>
+{
+    STDMETHODIMP OnActivitiesReport(IMFSensorActivitiesReport *reports) override
+    {
+        ULONG n = 0;
+        TRY(reports->GetCount(&n));
+        bool streaming = false;
+        for (ULONG i = 0; i < n; i++)
+        {
+            ComPtr<IMFSensorActivityReport> report;
+            if (FAILED(reports->GetActivityReport(i, &report)))
+                continue;
+            WCHAR name[512]{};
+            ULONG len = 0, count = 0;
+            if (FAILED(report->GetFriendlyName(name, 512, &len)) || wcsncmp(name, title, wcslen(title)))
+                continue;
+            if (FAILED(report->GetProcessCount(&count)))
+                continue;
+            for (ULONG j = 0; j < count; j++)
+            {
+                ComPtr<IMFSensorProcessActivity> p;
+                ULONG pid = 0;
+                BOOL on = FALSE;
+                if (SUCCEEDED(report->GetProcessActivity(j, &p)) && SUCCEEDED(p->GetProcessId(&pid)) &&
+                    pid && pid != GetCurrentProcessId() && SUCCEEDED(p->GetStreamingState(&on)) && on)
+                    streaming = true;
+            }
+        }
+        external.store(streaming);
+        return S_OK;
+    }
+};
+static thread_local ComPtr<IMFSensorActivityMonitor> monitor;
+extern "C" void kiyo_watch(int start)
+{
+    if (start)
+    {
+        if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)))
+            return;
+        if (FAILED(MFStartup(MF_VERSION)))
+        {
+            CoUninitialize();
+            return;
+        }
+        if (FAILED(MFCreateSensorActivityMonitor(Make<Activity>().Get(), &monitor)) ||
+            FAILED(monitor->Start()))
+        {
+            monitor.Reset();
+            MFShutdown();
+            CoUninitialize();
+        }
+    }
+    else if (monitor)
+    {
+        monitor->Stop();
+        monitor.Reset();
+        MFShutdown();
+        CoUninitialize();
+    }
+}
+extern "C" int kiyo_camera_status()
+{
+    return external.load() ? (covered() ? 2 : 1) : 0;
+}
+extern "C" HRESULT kiyo_toggle_cover()
+{
+    if (!external.load())
+        return E_PENDING;
+    DWORD v = !covered();
+    return HRESULT_FROM_WIN32(
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"CoverActive", REG_DWORD, &v, sizeof(v)));
+}
+extern "C" HRESULT kiyo_cover(Cover *c, size_t n, int write)
+{
+    if (n != sizeof(Cover) || !c || c->name[259])
+        return E_INVALIDARG;
+    if (write)
+        return HRESULT_FROM_WIN32(
+            RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"Cover", REG_BINARY, c, n));
+    *c = selectedCover();
+    return S_OK;
+}
+
+// Only the interactive application decodes the file chosen by the user.
+// The Frame Server gets a fixed-size NV12 image under a generated GUID.
+static HRESULT prepare(const wchar_t *path, Cover *cover)
+{
+    ComPtr<IWICImagingFactory> wic;
+    TRY(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
+    ComPtr<IWICBitmapDecoder> decoder;
+    TRY(wic->CreateDecoderFromFilename(path, nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                       &decoder));
+    GUID format{};
+    TRY(decoder->GetContainerFormat(&format));
+    if (format != GUID_ContainerFormatPng && format != GUID_ContainerFormatJpeg)
+        return E_INVALIDARG;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    TRY(decoder->GetFrame(0, &frame));
+    UINT w = 0, h = 0;
+    TRY(frame->GetSize(&w, &h));
+    if (!w || !h || UINT64(w) * h > 64000000)
+        return E_INVALIDARG;
+    double scale = std::min(1920. / w, 1080. / h);
+    UINT sw = std::clamp(UINT(w * scale + .5), 1u, 1920u),
+         sh = std::clamp(UINT(h * scale + .5), 1u, 1080u);
+    ComPtr<IWICBitmapScaler> scaler;
+    TRY(wic->CreateBitmapScaler(&scaler));
+    TRY(scaler->Initialize(frame.Get(), sw, sh, WICBitmapInterpolationModeFant));
+    ComPtr<IWICFormatConverter> converter;
+    TRY(wic->CreateFormatConverter(&converter));
+    TRY(converter->Initialize(scaler.Get(), GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone,
+                              nullptr, 0, WICBitmapPaletteTypeCustom));
+    std::vector<BYTE> rgba(1920 * 1080 * 4), nv(stillSize);
+    UINT off = ((1080 - sh) / 2 * 1920 + (1920 - sw) / 2) * 4;
+    TRY(converter->CopyPixels(nullptr, 1920 * 4, UINT(rgba.size()) - off, rgba.data() + off));
+    for (int y = 0; y < 1080; y += 2)
+        for (int x = 0; x < 1920; x += 2)
+        {
+            int u = 0, v = 0;
+            for (int j : {0, 1, 1920, 1921})
+            {
+                int i = y * 1920 + x + j;
+                auto p = rgba.data() + 4 * i;
+                auto color = rgb(p[0], p[1], p[2]);
+                nv[i] = BYTE(color.y);
+                u += color.u;
+                v += color.v;
+            }
+            int uv = (1080 + y / 2) * 1920 + x;
+            nv[uv] = BYTE((u + 2) / 4);
+            nv[uv + 1] = BYTE((v + 2) / 4);
+        }
+    TRY(CoCreateGuid(&cover->id));
+    auto filePath = stillPath(cover->id);
+    auto base = wcsrchr(path, L'\\');
+    wcsncpy_s(cover->name, base ? base + 1 : path, _TRUNCATE);
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:P(A;;GA;;;BA)(A;;GR;;;LS)(A;;GA;;;SY)",
+                                                              SDDL_REVISION_1, &sd, nullptr))
+        return HRESULT_FROM_WIN32(GetLastError());
+    SECURITY_ATTRIBUTES sa{sizeof(sa), sd, FALSE};
+    HANDLE file =
+        CreateFileW(filePath.c_str(), GENERIC_WRITE, 0, &sa, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    DWORD err = GetLastError();
+    LocalFree(sd);
+    if (file == INVALID_HANDLE_VALUE)
+        return HRESULT_FROM_WIN32(err);
+    DWORD written = 0;
+    bool ok = WriteFile(file, nv.data(), stillSize, &written, nullptr) && written == stillSize;
+    CloseHandle(file);
+    if (!ok)
+    {
+        DeleteFileW(filePath.c_str());
+        return E_FAIL;
+    }
+    return S_OK;
+}
+extern "C" HRESULT kiyo_pick_cover(Cover *c, size_t size)
+try
+{
+    if (size != sizeof(*c))
+        return E_INVALIDARG;
+    WCHAR path[4096]{};
+    OPENFILENAMEW dialog{};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = GetActiveWindow();
+    dialog.lpstrFilter = L"PNG, JPEG\0*.png;*.jpg;*.jpeg\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = 4096;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if (!GetOpenFileNameW(&dialog))
+        return S_FALSE;
+    HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    struct Balance
+    {
+        bool ok;
+        ~Balance()
+        {
+            if (ok)
+                CoUninitialize();
+        }
+    } balance{SUCCEEDED(init)};
+    return prepare(path, c);
+}
+catch (...)
+{
+    return E_FAIL;
+}

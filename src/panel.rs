@@ -25,6 +25,10 @@ pub enum WheelTarget {
     Microphone,
 }
 
+unsafe extern "C" {
+    fn kiyo_camera_status() -> i32;
+    fn kiyo_toggle_cover() -> i32;
+}
 struct Strip {
     pad: PadState,
     mouse: Option<i32>,
@@ -32,6 +36,7 @@ struct Strip {
     headset: Option<i32>,
     sun: i32,
     mic: i32,
+    camera: Option<i32>,
     width: i32,
 }
 impl Strip {
@@ -52,6 +57,7 @@ impl Strip {
             headset: headset.then_some(start),
             sun,
             mic,
+            camera: None,
             width: mic + CONTROL_WIDTH,
         }
     }
@@ -66,8 +72,19 @@ impl Strip {
         matches!(self.pad, PadState::Connected(_))
             && (0..self.scaled(Self::pad_width(self.pad), width)).contains(&x)
     }
+    fn with_camera(mut self, status: i32) -> Self {
+        if status != 0 {
+            self.camera = Some(self.width);
+            self.width += CONTROL_WIDTH;
+        }
+        self
+    }
+    fn camera_hit(&self, x: i32, width: i32) -> bool {
+        self.camera
+            .is_some_and(|left| (self.scaled(left + 1, width)..width).contains(&x))
+    }
     fn current() -> Self {
-        Self::new(PAD.get(), HEADSET.get().is_some(), MOUSE.get())
+        Self::new(PAD.get(), HEADSET.get().is_some(), MOUSE.get()).with_camera(CAMERA.get())
     }
     fn scaled(&self, x: i32, width: i32) -> i32 {
         (x * width + self.width / 2) / self.width
@@ -90,7 +107,7 @@ impl Strip {
             Some(WheelTarget::Volume)
         } else if (start(self.sun)..px(self.mic)).contains(&x) {
             Some(WheelTarget::Brightness)
-        } else if (start(self.mic)..width).contains(&x) {
+        } else if (start(self.mic)..px(self.mic + CONTROL_WIDTH)).contains(&x) {
             Some(WheelTarget::Microphone)
         } else {
             None
@@ -99,6 +116,7 @@ impl Strip {
 }
 
 thread_local! {
+    static CAMERA:Cell<i32>=const{Cell::new(0)};
     static MOUSE:Cell<Link<Power>>=const{Cell::new(Link::Absent)};
     static MUTED:Cell<bool>=const{Cell::new(false)};
     static MIC:Cell<Option<(bool,u32)>>=const{Cell::new(None)};
@@ -210,9 +228,16 @@ impl Panel {
                 self.remove();
                 return;
             };
+            let camera = kiyo_camera_status();
+            if CAMERA.replace(camera) != camera && !self.hwnd.is_null() {
+                InvalidateRect(self.hwnd, null(), 0);
+            }
             let dpi = GetDpiForWindow(bar) as i32;
-            let width =
-                Strip::new(self.sample, self.headset.is_some(), self.mouse).width * dpi / 96;
+            let width = Strip::new(self.sample, self.headset.is_some(), self.mouse)
+                .with_camera(camera)
+                .width
+                * dpi
+                / 96;
             let height = (32 * dpi / 96).min(area.bottom - area.top);
             let x = edge.left - area.left - width - 4 * dpi / 96;
             let y = (area.bottom - area.top - height) / 2;
@@ -360,7 +385,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetClientRect(hwnd, &mut rect);
                 let x = lp as i16 as i32;
                 let strip = Strip::current();
-                if strip.pad_hit(x, rect.right) {
+                if strip.camera_hit(x, rect.right) {
+                    if kiyo_toggle_cover() >= 0 {
+                        CAMERA.set(kiyo_camera_status());
+                        InvalidateRect(hwnd, null(), 0);
+                    }
+                } else if strip.pad_hit(x, rect.right) {
                     let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                     if !owner.is_null() {
                         PostMessageW(owner, crate::tray::PAD_SETTINGS, 0, 0);
@@ -633,6 +663,7 @@ fn paint(hwnd: HWND) {
             .into_iter()
             .chain(strip.headset)
             .chain([strip.sun, strip.mic])
+            .chain(strip.camera)
             .filter(|x| *x > 0)
         {
             FillRect(
@@ -665,6 +696,25 @@ fn paint(hwnd: HWND) {
                 "\u{e706}",
             );
         }
+        if let Some(left) = strip.camera {
+            let paused = CAMERA.get() == 2;
+            draw(
+                left + 1,
+                strip.width,
+                17,
+                w!("Segoe MDL2 Assets"),
+                if paused { MUTED_RED } else { ICON },
+                "\u{e714}",
+            );
+            if paused {
+                let pen = CreatePen(PS_SOLID, px(2), MUTED_RED);
+                let old = SelectObject(dc, pen);
+                MoveToEx(dc, px(left + 14), r.bottom / 2 + px(8), null_mut());
+                LineTo(dc, px(left + 30), r.bottom / 2 - px(8));
+                SelectObject(dc, old);
+                DeleteObject(pen);
+            }
+        }
         let color = match MIC.get() {
             Some((false, _)) => MIC_GRAY,
             Some((true, _)) => MUTED_RED,
@@ -673,7 +723,7 @@ fn paint(hwnd: HWND) {
         if let (Some((_, v)), Some(_)) = (MIC.get(), MIC_PREVIEW.get()) {
             draw(
                 strip.mic + 1,
-                strip.width,
+                strip.mic + CONTROL_WIDTH,
                 14,
                 w!("Segoe UI Semibold"),
                 color,
@@ -682,7 +732,7 @@ fn paint(hwnd: HWND) {
         } else {
             draw(
                 strip.mic + 1,
-                strip.width,
+                strip.mic + CONTROL_WIDTH,
                 17,
                 w!("Segoe MDL2 Assets"),
                 color,
@@ -999,4 +1049,15 @@ fn independent_level_timeouts() {
         levels(expired, [None; 2], t + Duration::from_millis(1200)),
         [None; 2]
     );
+}
+
+#[test]
+fn camera_is_click_only_and_does_not_steal_mic_wheel() {
+    let strip = Strip::new(PadState::Absent, false, Link::Absent).with_camera(2);
+    for width in [strip.width, strip.width * 2] {
+        assert!(strip.camera_hit(width - 1, width));
+        assert_eq!(strip.zone(width - 1, width), None);
+        assert_eq!(strip.zone(width / 2, width), Some(WheelTarget::Microphone));
+        assert!(!strip.camera_hit(width / 2, width));
+    }
 }

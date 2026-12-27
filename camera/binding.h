@@ -1,11 +1,11 @@
 #pragma once
 #include "common.h"
 
-inline HRESULT virtualRegistration(const wchar_t *link, bool legacy = false)
+inline HRESULT virtualRegistration(const wchar_t *link, bool legacy = false, const wchar_t *name = title)
 {
     ComPtr<IMFVirtualCamera> camera;
     TRY(MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_System,
-                              MFVirtualCameraAccess_CurrentUser, legacy ? L"my-devices Camera" : title,
+                              MFVirtualCameraAccess_CurrentUser, legacy ? L"my-devices Camera" : name,
                               id, nullptr, 0, &camera));
     HRESULT hr = S_OK;
     if (!link)
@@ -13,7 +13,9 @@ inline HRESULT virtualRegistration(const wchar_t *link, bool legacy = false)
     else
     {
         hr = camera->SetString(clsid, link);
-        if (SUCCEEDED(hr))
+        // Only the primary has an OS-level hardware association. Associating
+        // every output makes Windows preempt the other controllers.
+        if (SUCCEEDED(hr) && !wcscmp(name, title))
             hr = camera->AddDeviceSourceInfo(link);
         if (SUCCEEDED(hr))
             hr = camera->Start(nullptr);
@@ -22,6 +24,19 @@ inline HRESULT virtualRegistration(const wchar_t *link, bool legacy = false)
     return hr;
 }
 
+inline HRESULT mirrors(const wchar_t *link)
+{
+    HRESULT second = virtualRegistration(link, false, L"Virtual Kiyo 2");
+    HRESULT third = virtualRegistration(link, false, L"Virtual Kiyo 3");
+    return FAILED(second) ? second : third;
+}
+inline bool mirrorsEnabled()
+{
+    DWORD enabled = 0, n = sizeof(enabled);
+    return !RegGetValueW(HKEY_CURRENT_USER, outputKey, L"Mirrors", RRF_RT_REG_DWORD, nullptr, &enabled,
+                         &n) &&
+           enabled;
+}
 inline HRESULT rememberBinding(const std::wstring &link)
 {
     return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_CURRENT_USER, outputKey, L"BoundPath", REG_SZ,
@@ -56,5 +71,10 @@ inline HRESULT rebind(const std::wstring &link, bool force)
     if (FAILED(hr))
         return hr;
     TRY(findCamera(false, &current, device));
+    if (mirrorsEnabled())
+    {
+        TRY(mirrors(nullptr));
+        TRY(mirrors(link.c_str()));
+    }
     return rememberBinding(link);
 }

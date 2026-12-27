@@ -25,6 +25,22 @@ HRESULT manage(const std::wstring &action)
         }
         return S_OK;
     }
+    if (action == L"mirrors" || action == L"remove-mirrors")
+    {
+        DWORD enable = action == L"mirrors";
+        auto link = previousBinding();
+        if (enable && !isKiyo(link.c_str()))
+            return E_INVALIDARG;
+        HRESULT hr = mirrors(enable ? link.c_str() : nullptr);
+        if (FAILED(hr))
+        {
+            if (enable)
+                mirrors(nullptr);
+            return hr;
+        }
+        return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_CURRENT_USER, outputKey, L"Mirrors", REG_DWORD,
+                                                  &enable, sizeof(enable)));
+    }
     const bool legacy = action == L"remove-legacy";
     if (action != L"install" && action != L"remove" && !legacy)
         return E_INVALIDARG;
@@ -32,6 +48,8 @@ HRESULT manage(const std::wstring &action)
         return virtualRegistration(nullptr, true);
     if (action == L"remove")
     {
+        if (mirrorsEnabled())
+            TRY(manage(L"remove-mirrors"));
         TRY(virtualRegistration(nullptr));
         return rememberBinding(L"disabled");
     }

@@ -14,6 +14,9 @@ use windows_sys::core::w;
 use crate::microphone::{Action, Client};
 use crate::monitors::{Command, WHEEL_STEP};
 use crate::panel::WheelTarget;
+unsafe extern "C" {
+    fn kiyo_watch(start: i32);
+}
 pub(crate) const MIC_TOGGLE: u32 = WM_APP + 4;
 pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
 pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
@@ -85,12 +88,18 @@ impl Tray {
                 if window.is_null() {
                     return;
                 }
+                unsafe {
+                    kiyo_watch(1);
+                }
                 let mut message: MSG = unsafe { zeroed() };
                 while unsafe { GetMessageW(&mut message, null_mut(), 0, 0) } > 0 {
                     unsafe {
                         TranslateMessage(&message);
                         DispatchMessageW(&message);
                     }
+                }
+                unsafe {
+                    kiyo_watch(0);
                 }
             });
         let tray = worker.ok().and_then(|thread| {

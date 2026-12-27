@@ -342,6 +342,7 @@ impl CameraPage {
                 fx.group(ui, "Объектив", 17, &["Коррекция линзы"]);
             }
             3 => {
+                self.cover.show(ui, &mut self.error);
                 panel().show(ui,|ui|{
                 ui.heading("Цвет полей");
                 ui.label("Заполняет свободное место по краям кадра. Фон за человеком остаётся в кадре.");

@@ -8,11 +8,12 @@ struct Client
         if (source)
             source->Shutdown();
     }
-    HRESULT open(bool physical, UINT32 height, UINT32 rate, bool shared = false)
+    HRESULT open(bool physical, UINT32 height, UINT32 rate, bool shared = false,
+                 const std::wstring &name = title)
     {
         ComPtr<IMFActivate> a;
         std::wstring path;
-        TRY(findCamera(physical, &a, path));
+        TRY(findCamera(physical, &a, path, name));
         if (shared)
             TRY(a->SetUINT32(MF_DEVSOURCE_ATTRIBUTE_FRAMESERVER_SHARE_MODE, 1));
         TRY(a->ActivateObject(IID_PPV_ARGS(&source)));
@@ -79,10 +80,56 @@ HRESULT test(bool physical, int height, int fps, bool reverse)
     puts("client 1 resumed");
     return S_OK;
 }
+HRESULT independent()
+{
+    auto [height, rate] = formats[outputSettings() & 3];
+    Client third;
+    {
+        Client second;
+        {
+            Client first;
+            TRY(first.open(false, height, rate));
+            TRY(first.read());
+            puts("first active");
+            fflush(stdout);
+            TRY(second.open(false, height, rate, false, L"Virtual Kiyo 2"));
+            TRY(second.read());
+            puts("second active");
+            fflush(stdout);
+            TRY(third.open(false, height, rate, false, L"Virtual Kiyo 3"));
+            TRY(third.read());
+            puts("third active");
+            fflush(stdout);
+            for (int i = 0; i < 60; i++)
+            {
+                TRY(first.read());
+                TRY(second.read());
+                TRY(third.read());
+            }
+        }
+        for (int i = 0; i < 15; i++)
+        {
+            TRY(second.read());
+            TRY(third.read());
+        }
+    }
+    for (int i = 0; i < 15; i++)
+        TRY(third.read());
+    puts("three controllers OK; remaining outputs survived");
+    return S_OK;
+}
 int main(int argc, char **argv)
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
+    if (argc == 2 && std::string(argv[1]) == "independent")
+    {
+        auto hr = independent();
+        printf("result %08lx\n", hr);
+        MFShutdown();
+        CoUninitialize();
+        return FAILED(hr);
+    }
     auto [height, fps] = formats[outputSettings() & 3];
     HRESULT hr = test(argc > 1 && !strcmp(argv[1], "physical"), argc > 2 ? atoi(argv[2]) : height,
                       argc > 3 ? atoi(argv[3]) : fps, argc > 4);

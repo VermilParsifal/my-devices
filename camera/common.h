@@ -50,7 +50,8 @@ inline HRESULT devices(std::vector<ComPtr<IMFActivate>> &list, bool sensor = fal
     CoTaskMemFree(items);
     return S_OK;
 }
-inline HRESULT findCamera(bool physical, IMFActivate **out, std::wstring &link)
+inline HRESULT findCamera(bool physical, IMFActivate **out, std::wstring &link,
+                          const std::wstring &wanted = title)
 {
     std::vector<ComPtr<IMFActivate>> list;
     TRY(devices(list));
@@ -66,7 +67,7 @@ inline HRESULT findCamera(bool physical, IMFActivate **out, std::wstring &link)
             continue;
         if (physical ? isKiyo(path)
                      : (wcsstr(path, L"swd#vcamdevapi#") &&
-                        (!wcscmp(name, title) || wcsstr(name, L"Virtual Kiyo (") == name)))
+                        (wanted == name || wcsstr(name, (wanted + L" (").c_str()) == name)))
         {
             if (found)
                 return HRESULT_FROM_WIN32(ERROR_DUP_NAME);

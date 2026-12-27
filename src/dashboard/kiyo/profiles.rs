@@ -10,6 +10,8 @@ struct Profile {
     output: Option<u32>,
     #[serde(default)]
     effects: effects::Effects,
+    #[serde(default)]
+    cover: cover::Cover,
     values: [Option<Setting>; 19],
     mirror: bool,
 }
@@ -34,6 +36,11 @@ impl Profile {
                 Some(page.output?)
             } else {
                 None
+            },
+            cover: if page.shared {
+                page.cover.clone()
+            } else {
+                Default::default()
             },
             effects: if page.shared {
                 page.effects.clone()
@@ -67,6 +74,7 @@ impl Profile {
             mode,
             output,
             effects: Default::default(),
+            cover: Default::default(),
             mirror: false,
             values: page.controls.map(|ctrl| {
                 let c = ctrl?;
@@ -88,7 +96,9 @@ impl Profile {
         self.belongs_to(page)
             && self.mirror == page.mirror
             && (if page.shared {
-                self.output == page.output && self.effects == page.effects
+                self.output == page.output
+                    && self.effects == page.effects
+                    && self.cover == page.cover
             } else {
                 page.mode.is_some_and(|m| m.same(self.mode))
             })
@@ -235,13 +245,20 @@ impl CameraPage {
                 self.error = Some(e);
                 return;
             }
+            if let Err(e) = p.cover.persist() {
+                let _ = self.effects.persist(false);
+                self.error = Some(e);
+                return;
+            }
             if !self.set_output(ctx, output) {
+                let _ = self.cover.persist();
                 if let Err(e) = self.effects.persist(false) {
                     self.error = Some(e);
                 }
                 return;
             }
             self.effects = p.effects.clone();
+            self.cover = p.cover.clone();
         } else {
             let changed = self.mode.is_none_or(|m| !m.same(p.mode));
             self.mode = self.modes.iter().copied().find(|m| m.same(p.mode));
@@ -754,6 +771,10 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
         ..Default::default()
     });
     page.effects = effects::Effects::sample();
+    page.cover = cover::Cover {
+        id: [28; 16],
+        name: "Заставка.png".into(),
+    };
     let profile = Profile::capture(&page, "Вечер".into()).unwrap();
     let mut saved: Profile =
         serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
@@ -764,6 +785,10 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
     page.effects = Default::default();
     assert!(!saved.matches(&page));
     page.effects = saved.effects.clone();
+    page.cover = Default::default();
+    assert!(!saved.matches(&page));
+    page.cover = saved.cover.clone();
+    assert!(saved.matches(&page));
     page.output = Some(0);
     assert!(!saved.matches(&page));
     assert!(saved.validate(&page).unwrap().is_empty());
