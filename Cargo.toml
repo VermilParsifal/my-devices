@@ -45,3 +45,19 @@ winresource = "0.1.34"
 
 [profile.dev]
 debug = 0
+
+# Keep the installed debug path (HidHide) while optimizing the UI and camera hot paths.
+[profile.dev.package.my-devices]
+opt-level = 2
+
+[profile.dev.package.egui]
+opt-level = 2
+
+[profile.dev.package.epaint]
+opt-level = 2
+
+[profile.dev.package.egui_glow]
+opt-level = 2
+
+[profile.dev.package.ecolor]
+opt-level = 2

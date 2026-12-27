@@ -1,4 +1,4 @@
-use eframe::egui::Context;
+use eframe::egui::{Color32, Context};
 use std::{
     ffi::c_void,
     ptr::null_mut,
@@ -232,9 +232,13 @@ impl Camera {
         let width = w.min(800);
         Ok(([width as usize, (h * width / w).max(1) as usize], actual))
     }
-    fn frame(&self, [w, h]: [usize; 2]) -> Result<Option<Vec<u8>>, Failure> {
-        let mut pixels = vec![0; w * h * 4];
-        let hr = unsafe { kiyo_frame(self.0, pixels.as_mut_ptr(), w as i32, h as i32) };
+    fn frame(&self, [w, h]: [usize; 2]) -> Result<Option<Vec<Color32>>, Failure> {
+        // All native paths write opaque RGBA, the in-memory layout of egui Color32.
+        const {
+            assert!(size_of::<Color32>() == 4);
+        }
+        let mut pixels = vec![Color32::TRANSPARENT; w * h];
+        let hr = unsafe { kiyo_frame(self.0, pixels.as_mut_ptr().cast(), w as i32, h as i32) };
         check(hr)?;
         Ok((hr == 0).then_some(pixels))
     }
@@ -252,7 +256,7 @@ pub struct Session {
     _lifetime: std::sync::Arc<()>,
     pub set: Sender<(usize, Control)>,
     pub events: Receiver<Event>,
-    pub frames: Receiver<(Instant, [usize; 2], Vec<u8>)>,
+    pub frames: Receiver<(Instant, [usize; 2], Vec<Color32>)>,
 }
 impl Session {
     #[cfg(test)]
@@ -332,14 +336,16 @@ impl Session {
                 let mut seen = 0;
                 let mut measure = None;
 
+                // Count conversion time towards the frame interval instead of adding it on top.
+                let period = match preview {
+                    Some(m) => Duration::from_secs_f64(
+                        1.0 / if shared { 30.0 } else { m.fps().clamp(1., 30.) },
+                    ),
+                    None => Duration::from_secs(3600),
+                };
+                let mut next_frame = Instant::now() + period;
                 loop {
-                    let wait = if shared {
-                        Duration::from_millis(33)
-                    } else if let Some(m) = preview {
-                        Duration::from_millis(1000 / m.fps().round().clamp(1., 30.) as u64)
-                    } else {
-                        Duration::from_secs(3600)
-                    };
+                    let wait = next_frame.saturating_duration_since(Instant::now());
                     if preview.is_some() && !unsafe { kiyo_unlocked() } {
                         return Err("Рабочий стол заблокирован".into());
                     }
@@ -354,6 +360,10 @@ impl Session {
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
+                            next_frame += period;
+                            if next_frame <= Instant::now() {
+                                next_frame = Instant::now() + period;
+                            }
                             if let Some(size) = size {
                                 let mut count = 0;
                                 let mut age = 0;
@@ -391,7 +401,8 @@ impl Session {
                                         continue;
                                     };
                                     if video.try_send((last, size, frame)).is_ok() {
-                                        ctx.request_repaint();
+                                        // Zero delay schedules two egui passes. Video only needs one.
+                                        ctx.request_repaint_after(Duration::from_millis(1));
                                     }
                                 } else if last.elapsed() > Duration::from_secs(5) {
                                     return Err(Failure {
@@ -456,7 +467,8 @@ fn live_preview() {
         ));
         let (_, size, data) = preview.frames.recv_timeout(Duration::from_secs(6)).unwrap();
         assert_eq!(size, [800, 450]);
-        assert_eq!(data.len(), 800 * 450 * 4);
+        assert_eq!(data.len(), 800 * 450);
+        assert!(data.iter().all(|p| p.a() == 255));
         assert!(matches!(
             preview.events.recv_timeout(Duration::from_secs(5)),
             Ok(Event::Ready(..))

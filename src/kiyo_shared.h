@@ -12,6 +12,9 @@ struct SharedPreview final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSour
     UINT64 count = 0, tick = 0;
     HRESULT error = S_OK;
     Mode mode{};
+    // Only the preview worker reads these resampling coordinates.
+    int sourceWidth = 0;
+    std::vector<int> columns;
     HRESULT open()
     {
         ComPtr<IMFActivate> a;
@@ -93,6 +96,15 @@ struct SharedPreview final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSour
         }
         if (!sample)
             return S_FALSE;
+        if (w <= 0 || h <= 0 || w > 4096 || h > 2160)
+            return E_INVALIDARG;
+        if (sourceWidth != m.width || columns.size() != size_t(w))
+        {
+            columns.resize(w);
+            for (int x = 0; x < w; ++x)
+                columns[x] = x * m.width / w;
+            sourceWidth = m.width;
+        }
         ComPtr<IMFMediaBuffer> b;
         TRY(sample->ConvertToContiguousBuffer(&b));
         BYTE *data;
@@ -103,13 +115,17 @@ struct SharedPreview final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSour
             b->Unlock();
             return MF_E_INVALIDMEDIATYPE;
         }
-        for (int y = 0; y < h; y++)
-            for (int x = 0; x < w; x++)
+        for (int y = 0; y < h; ++y)
+        {
+            const int j = y * m.height / h;
+            const BYTE *luma = data + j * m.width;
+            const BYTE *chroma = data + (m.height + j / 2) * m.width;
+            for (int i : columns)
             {
-                int i = x * m.width / w, j = y * m.height / h;
-                int uv = m.width * (m.height + j / 2) + (i & ~1);
-                yuv_pixel(dst, 298 * (data[j * m.width + i] - 16), data[uv] - 128, data[uv + 1] - 128);
+                const BYTE *uv = chroma + (i & ~1);
+                yuv_pixel(dst, 298 * (luma[i] - 16), uv[0] - 128, uv[1] - 128);
             }
+        }
         return b->Unlock();
     }
 };

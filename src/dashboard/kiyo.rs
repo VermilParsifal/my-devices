@@ -4,6 +4,8 @@ mod port;
 mod profiles;
 use driver::{Control, Event, LABELS, Mode, Session};
 
+const OUTPUT_MODES: [(i32, i32); 3] = [(1080, 30), (720, 60), (720, 30)];
+
 #[derive(Default)]
 pub(super) struct CameraPage {
     device: Option<String>,
@@ -13,6 +15,7 @@ pub(super) struct CameraPage {
     status: u32,
     library: profiles::Library,
     received: Option<Instant>,
+    age_sample: Option<(Instant, u128)>,
     retry: Option<Instant>,
     attempts: u8,
     mic: headphones::Endpoint,
@@ -65,6 +68,7 @@ impl CameraPage {
     pub fn close(&mut self) {
         self.session = None;
         self.received = None;
+        self.age_sample = None;
         self.retry = None;
         self.attempts = 0;
         self.library.cancel();
@@ -153,6 +157,7 @@ impl CameraPage {
                     self.ready = false;
                     self.library.cancel();
                     self.received = None;
+                    self.age_sample = None;
                     self.texture = None;
                     if self.preview && self.attempts < 3 && retry {
                         let delay = 1 << self.attempts;
@@ -173,15 +178,23 @@ impl CameraPage {
         }
         if self.preview
             && let Some(session) = &self.session
-            && let Ok((stamp, size, bytes)) = session.frames.try_recv()
+            && let Ok((stamp, size, pixels)) = session.frames.try_recv()
             && stamp.elapsed() < Duration::from_secs(1)
         {
             self.received = Some(stamp);
             self.attempts = 0;
-            let image = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
+            if self
+                .age_sample
+                .is_none_or(|(t, _)| t.elapsed() >= Duration::from_secs(1))
+            {
+                self.age_sample = Some((Instant::now(), stamp.elapsed().as_millis()));
+            }
+            let image = egui::ColorImage::new(size, pixels);
             match &mut self.texture {
-                Some(t) => t.set(image, Default::default()),
-                None => {
+                Some(t) if t.resolution() == size => {
+                    t.set_partial([0, 0], image, Default::default());
+                }
+                _ => {
                     self.texture = Some(ctx.load_texture("kiyo-preview", image, Default::default()))
                 }
             }
@@ -320,6 +333,38 @@ impl CameraPage {
             ui.label("Поверни кольцо по часовой стрелке, чтобы сделать свет ярче, или обратно, чтобы приглушить.");
         });
     }
+    fn set_output(&mut self, ctx: &Context, value: u32) -> bool {
+        let old = self.output.unwrap_or(0);
+        if value == old {
+            return true;
+        }
+        let hr = unsafe { driver::kiyo_set_output(value) };
+        if hr < 0 {
+            self.error = Some(format!(
+                "Не удалось сохранить настройки Virtual Kiyo ({hr:08X})."
+            ));
+            return false;
+        }
+        self.output = Some(value);
+        if old & 3 != value & 3 && self.preview {
+            self.open(ctx, true);
+        }
+        true
+    }
+
+    fn output_mode(&self, value: u32) -> Option<Mode> {
+        if value > 15 {
+            return None;
+        }
+        let &(h, f) = OUTPUT_MODES.get((value & 3) as usize)?;
+        self.modes.iter().copied().find(|m| {
+            m.format == driver::MJPG
+                && m.height == h
+                && m.width == h * 16 / 9
+                && (m.fps() - f as f64).abs() < 0.01
+        })
+    }
+
     fn capture_settings(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             let old = self.shared;
@@ -337,14 +382,8 @@ impl CameraPage {
             let mut value = old;
             ui.strong("Выход для всех приложений");
             ui.horizontal_wrapped(|ui| {
-                for (i, (h, f)) in [(1080, 30), (720, 60), (720, 30)].into_iter().enumerate() {
-                    let supported = self.modes.iter().any(|m| {
-                        m.format == driver::MJPG
-                            && m.height == h
-                            && m.width == h * 16 / 9
-                            && (m.fps() - f as f64).abs() < 0.01
-                    });
-                    if supported
+                for (i, (h, f)) in OUTPUT_MODES.into_iter().enumerate() {
+                    if self.output_mode(i as u32).is_some()
                         && ui
                             .selectable_label(value & 3 == i as u32, format!("{h}p{f}"))
                             .clicked()
@@ -363,17 +402,7 @@ impl CameraPage {
                 }
             });
             if value != old {
-                let hr = unsafe { driver::kiyo_set_output(value) };
-                if hr < 0 {
-                    self.error = Some(format!(
-                        "Не удалось сохранить настройки Virtual Kiyo ({hr:08X})."
-                    ));
-                } else {
-                    self.output = Some(value);
-                    if old & 3 != value & 3 && self.preview {
-                        self.open(ui.ctx(), true);
-                    }
-                }
+                self.set_output(ui.ctx(), value);
             }
             ui.small(if self.status & 1 == 0 {
                 "Razer Kiyo видна в списке камер DirectShow."
@@ -423,8 +452,7 @@ impl CameraPage {
         ui.add_space(6.);
         if let Some(m) = self.actual.filter(|_| self.texture.is_some()) {
             let matched = if self.shared {
-                let (h, f) =
-                    [(1080, 30), (720, 60), (720, 30)][(self.output.unwrap_or(0) & 3) as usize];
+                let (h, f) = OUTPUT_MODES[(self.output.unwrap_or(0) & 3) as usize];
                 m.height == h && (m.fps() - f as f64).abs() < 0.01
             } else {
                 self.mode.is_some_and(|requested| requested.same(m))
@@ -436,8 +464,10 @@ impl CameraPage {
             if !matched {
                 ui.colored_label(SUN, "Драйвер согласовал другой режим");
             }
-            if let Some(t) = self.received {
-                ui.small(format!("Возраст кадра · {} мс", t.elapsed().as_millis()));
+            if let Some((_, age)) = self.age_sample.filter(|_| self.texture.is_some()) {
+                ui.small(format!("Возраст кадра · {age} мс")).on_hover_text(
+                    "От получения кадра до обработки в интерфейсе. Обновляется раз в секунду.",
+                );
             }
             if let Some(rate) = self.fps {
                 let differs = (rate - m.fps()).abs() > m.fps() * 0.1;
@@ -455,6 +485,12 @@ impl CameraPage {
     fn settings(&mut self, ui: &mut Ui) {
         if !self.ready {
             return;
+        }
+        if self.shared {
+            self.profiles(ui);
+            if !self.ready {
+                return;
+            }
         }
         for (title, ids) in [
             ("Объектив", &[16usize, 13, 10, 11, 12, 15][..]),
@@ -641,10 +677,13 @@ fn camera_layout_fits_and_does_not_start_capture() {
     };
     let mut page = CameraPage {
         modes: vec![mode],
+        device: Some("mock".into()),
+        output: Some(0),
         mode: Some(mode),
         ready: true,
         ..Default::default()
     };
+    page.library.loaded = true;
     for i in [0, 1, 3, 4, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18] {
         page.controls[i] = Some(Control {
             min: 0,
