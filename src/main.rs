@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod activity;
 mod battery;
 mod dashboard;
 mod devices;

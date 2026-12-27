@@ -5,39 +5,88 @@
 #include <commdlg.h>
 #include <sddl.h>
 #include <atomic>
+#include <mutex>
 
 using namespace kiyo;
 static std::atomic<bool> external{false};
+struct SessionInfo
+{
+    ULONG pid, output;
+};
+static std::mutex clientsMutex;
+static std::vector<SessionInfo> clients;
+static bool reportsReady = false;
+
+static ULONG cameraOutput(IMFSensorActivityReport *report)
+{
+    WCHAR name[512]{}, path[2048]{};
+    ULONG len = 0;
+    if (SUCCEEDED(report->GetSymbolicLink(path, 2048, &len)) && isKiyo(path))
+        return 0;
+    if (SUCCEEDED(report->GetFriendlyName(name, 512, &len)))
+    {
+        const wchar_t *outputs[] = {title, L"Virtual Kiyo 2", L"Virtual Kiyo 3"};
+        for (ULONG i = 0; i < 3; ++i)
+        {
+            size_t n = wcslen(outputs[i]);
+            if (!wcsncmp(name, outputs[i], n) && (!name[n] || !wcsncmp(name + n, L" (", 2)))
+                return i + 1;
+        }
+    }
+    return 4;
+}
+
+extern "C" int kiyo_clients(SessionInfo *out, size_t capacity)
+{
+    std::lock_guard guard(clientsMutex);
+    if (!reportsReady)
+        return -1;
+    auto count = std::min(capacity, clients.size());
+    std::copy_n(clients.begin(), count, out);
+    return int(count);
+}
 struct Activity final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IMFSensorActivitiesReportCallback>
 {
     STDMETHODIMP OnActivitiesReport(IMFSensorActivitiesReport *reports) override
     {
-        ULONG n = 0;
-        TRY(reports->GetCount(&n));
-        bool streaming = false;
-        for (ULONG i = 0; i < n; i++)
+        try
         {
-            ComPtr<IMFSensorActivityReport> report;
-            if (FAILED(reports->GetActivityReport(i, &report)))
-                continue;
-            WCHAR name[512]{};
-            ULONG len = 0, count = 0;
-            if (FAILED(report->GetFriendlyName(name, 512, &len)) || wcsncmp(name, title, wcslen(title)))
-                continue;
-            if (FAILED(report->GetProcessCount(&count)))
-                continue;
-            for (ULONG j = 0; j < count; j++)
+            ULONG n = 0;
+            TRY(reports->GetCount(&n));
+            std::vector<SessionInfo> next;
+            bool streaming = false;
+            for (ULONG i = 0; i < n; i++)
             {
-                ComPtr<IMFSensorProcessActivity> p;
-                ULONG pid = 0;
-                BOOL on = FALSE;
-                if (SUCCEEDED(report->GetProcessActivity(j, &p)) && SUCCEEDED(p->GetProcessId(&pid)) &&
-                    pid && pid != GetCurrentProcessId() && SUCCEEDED(p->GetStreamingState(&on)) && on)
-                    streaming = true;
+                ComPtr<IMFSensorActivityReport> report;
+                if (FAILED(reports->GetActivityReport(i, &report)))
+                    continue;
+                ULONG output = cameraOutput(report.Get()), count = 0;
+                if (output > 3 || FAILED(report->GetProcessCount(&count)))
+                    continue;
+                for (ULONG j = 0; j < count; j++)
+                {
+                    ComPtr<IMFSensorProcessActivity> p;
+                    ULONG pid = 0;
+                    BOOL on = FALSE;
+                    if (SUCCEEDED(report->GetProcessActivity(j, &p)) && SUCCEEDED(p->GetProcessId(&pid)) &&
+                        pid && SUCCEEDED(p->GetStreamingState(&on)) && on)
+                    {
+                        next.push_back({pid, output});
+                        if (output && pid != GetCurrentProcessId())
+                            streaming = true;
+                    }
+                }
             }
+            std::lock_guard guard(clientsMutex);
+            external.store(streaming);
+            clients.swap(next);
+            reportsReady = true;
+            return S_OK;
         }
-        external.store(streaming);
-        return S_OK;
+        catch (...)
+        {
+            return E_OUTOFMEMORY;
+        }
     }
 };
 static thread_local ComPtr<IMFSensorActivityMonitor> monitor;

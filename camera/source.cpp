@@ -635,7 +635,7 @@ struct Stream final
 struct Source final
     : Events<RuntimeClass<Classic,
                           ChainInterfaces<IMFMediaSourceEx, IMFMediaSource, IMFMediaEventGenerator>,
-                          IMFSampleAllocatorControl>>
+                          IMFSampleAllocatorControl, IKsControl>>
 {
     std::mutex mutex;
     std::shared_ptr<Capture> physical;
@@ -687,6 +687,7 @@ struct Source final
                 TRY(nv->SetUINT32(MF_MT_ALL_SAMPLES_INDEPENDENT, 1));
                 TRY(nv->SetUINT32(MF_MT_FIXED_SIZE_SAMPLES, 1));
                 TRY(nv->SetUINT32(MF_MT_SAMPLE_SIZE, w * h * 3 / 2));
+                TRY(nv->SetUINT32(MF_MT_AVG_BITRATE, w * h * 12 * rate));
                 types.push_back(nv);
                 raw.push_back(nv.Get());
                 break;
@@ -699,6 +700,7 @@ struct Source final
         TRY(desc->SetGUID(MF_DEVICESTREAM_STREAM_CATEGORY, PINNAME_VIDEO_CAPTURE));
         TRY(desc->SetUINT32(MF_DEVICESTREAM_STREAM_ID, 0));
         TRY(desc->SetUINT32(MF_DEVICESTREAM_FRAMESERVER_SHARED, TRUE));
+        TRY(desc->SetUINT32(MF_DEVICESTREAM_ATTRIBUTE_FRAMESOURCE_TYPES, MFFrameSourceTypes_Color));
         ComPtr<IMFMediaTypeHandler> media;
         TRY(desc->GetMediaTypeHandler(&media));
         TRY(media->SetCurrentMediaType(raw[0]));
@@ -706,6 +708,20 @@ struct Source final
         TRY(presentation->SelectStream(0));
         stream->owner = this;
         return S_OK;
+    }
+    // WinRT clients probe hardware controls on the virtual source. Physical
+    // controls are owned by my-devices, never forward these to the sensor.
+    STDMETHODIMP KsProperty(PKSPROPERTY, ULONG, LPVOID, ULONG, ULONG *) override
+    {
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+    STDMETHODIMP KsMethod(PKSMETHOD, ULONG, LPVOID, ULONG, ULONG *) override
+    {
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
+    }
+    STDMETHODIMP KsEvent(PKSEVENT, ULONG, LPVOID, ULONG, ULONG *) override
+    {
+        return HRESULT_FROM_WIN32(ERROR_SET_NOT_FOUND);
     }
     STDMETHODIMP GetCharacteristics(DWORD *p) override
     {

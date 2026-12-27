@@ -15,6 +15,7 @@ pub(super) fn summary(s: Status) -> (String, Color32) {
             ),
             if r.muted { OFF } else { READY },
         ),
+        Status::Ambiguous => ("Несколько Fifine · управление приостановлено".into(), SUN),
         Status::Disabled => ("Отключён в Windows".into(), SUN),
         Status::Missing => ("Нет подключения".into(), MUTED),
         Status::Error => ("Нет доступа к микрофону".into(), SUN),
@@ -56,6 +57,24 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
                 ui.add_space(GUTTER);
                 panel().show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    ui.heading("Микрофон используют");
+                    match mic.users() {
+                        None => {
+                            ui.colored_label(MUTED, "Нет данных Windows");
+                        }
+                        Some(apps) if apps.is_empty() => {
+                            ui.colored_label(MUTED, "Активных приложений нет");
+                        }
+                        Some(apps) => {
+                            ui.colored_label(READY, apps.join("  ·  "));
+                        }
+                    }
+                });
+                ui.add_space(GUTTER);
+                panel().show(ui, |ui| profile(ui, r, send));
+                ui.add_space(GUTTER);
+                panel().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.heading("USB · Fifine Q6T");
                     ui.horizontal_wrapped(|ui| {
                         ui.label(format!("Каналов · {}", r.channels));
@@ -88,7 +107,7 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
                             .spawn();
                     }
                     if ui.button("Обновить").clicked() {
-                        send(Action::Refresh);
+                        send(Action::Rescan);
                     }
                 });
             });
@@ -201,4 +220,32 @@ fn controls(ui: &mut Ui, r: microphone::Reading, send: impl Fn(Action)) {
         MUTED,
         "Проценты и децибелы регулируют один и тот же уровень входа.",
     );
+}
+
+fn profile(ui: &mut Ui, r: microphone::Reading, send: impl Fn(Action)) {
+    ui.set_width(ui.available_width());
+    ui.heading("Профиль подключения");
+    ui.horizontal_wrapped(|ui| {
+        if let Some((level, muted)) = r.profile {
+            ui.colored_label(
+                READY,
+                format!("{level}%{}", if muted { " · без звука" } else { "" }),
+            );
+        }
+        let label = if r.profile.is_some() {
+            "Обновить профиль"
+        } else {
+            "Сохранить текущий уровень"
+        };
+        if ui.button(label).clicked() {
+            send(Action::Save);
+        }
+        if r.profile.is_some() && ui.button("Удалить").clicked() {
+            send(Action::Forget);
+        }
+    });
+    ui.colored_label(MUTED, "При подключении восстановится сохранённый уровень. Если сохранить профиль без звука, включить микрофон можно будет вручную.");
+    if r.profile_error {
+        ui.colored_label(SUN, "Не удалось сохранить изменения профиля.");
+    }
 }

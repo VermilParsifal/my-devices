@@ -12,6 +12,8 @@ const OUTPUT_MODES: [(i32, i32); 3] = [(1080, 30), (720, 60), (720, 30)];
 #[derive(Default)]
 pub(super) struct CameraPage {
     device: Option<String>,
+    users: Option<Vec<(u32, String)>>,
+    users_at: Option<Instant>,
     port_events: Option<Receiver<port::Update>>,
     port_busy: bool,
     port_note: Option<String>,
@@ -354,6 +356,48 @@ impl CameraPage {
         });
         ui.add_space(GUTTER);
 
+        if self
+            .users_at
+            .is_none_or(|t| t.elapsed() >= Duration::from_millis(800))
+        {
+            self.users = crate::activity::cameras();
+            self.users_at = Some(Instant::now());
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(800));
+        panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Камеру используют");
+            match &self.users {
+                None => {
+                    ui.colored_label(MUTED, "Нет данных Windows");
+                }
+                Some(items) if items.is_empty() => {
+                    ui.colored_label(MUTED, "Активных приложений нет");
+                }
+                Some(items) => {
+                    for (output, app) in items {
+                        let source = match output {
+                            0 => "Razer Kiyo · напрямую",
+                            1 => "Virtual Kiyo",
+                            2 => "Virtual Kiyo 2",
+                            _ => "Virtual Kiyo 3",
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                READY,
+                                if app == "my-devices" {
+                                    "my-devices · превью"
+                                } else {
+                                    app
+                                },
+                            );
+                            ui.label(source);
+                        });
+                    }
+                }
+            }
+        });
+        ui.add_space(GUTTER);
         self.mic.kiyo(ui);
         ui.add_space(GUTTER);
         panel().show(ui, |ui| {

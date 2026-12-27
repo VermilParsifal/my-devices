@@ -7,6 +7,9 @@ use std::thread::{self, JoinHandle};
 use eframe::egui::Context;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
@@ -249,6 +252,7 @@ fn create_window(
             if taskbar_created != 0 {
                 ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut());
             }
+            WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
             SetTimer(window, RECT_TIMER, 350, None);
             with_state(|state| {
                 state.owner = window;
@@ -503,7 +507,7 @@ unsafe extern "system" fn window_proc(
                 KillTimer(window, DEVICE_TIMER);
             }
             with_state(|state| {
-                let _ = state.mic.tx.send(Action::Refresh);
+                let _ = state.mic.tx.send(Action::Rescan);
                 if let Some(watch) = &state.watch {
                     watch.refresh();
                 }
@@ -515,7 +519,23 @@ unsafe extern "system" fn window_proc(
                 let _ = state.monitor_tx.send(Command::Refresh);
             });
         }
+        WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
+            if message == WM_WTSSESSION_CHANGE
+                || matches!(
+                    wparam as u32,
+                    PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMSUSPEND
+                ) =>
+        {
+            with_state(|state| {
+                let _ = state.mic.tx.send(Action::StopCheck);
+                let _ = state.mic.tx.send(Action::Reconnect);
+            });
+            return 1;
+        }
         WM_DESTROY => {
+            unsafe {
+                WTSUnRegisterSessionNotification(window);
+            }
             with_state(|state| state.remove(window));
             unsafe { PostQuitMessage(0) };
         }
@@ -664,7 +684,7 @@ mod tests {
         let icon = POINT { x: 30, y: 80 };
         let outside = POINT { x: 40, y: 80 };
         assert!(state.route_wheel(Some(WheelTarget::Microphone), -240));
-        assert_eq!(mic_rx.try_recv().unwrap(), Action::Step(-2));
+        assert_eq!(mic_rx.try_recv().unwrap().1, Action::Step(-2));
         assert!(volume.try_recv().is_err());
         assert!(commands.try_recv().is_err());
         assert!(state.wheel(icon, 60));
