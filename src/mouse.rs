@@ -313,11 +313,10 @@ fn stage_report(packet: [u8; 8], settings: Settings) -> Option<usize> {
     let code = u16::from_le_bytes([lo, hi]);
     (index < settings.count && code == settings.dpi[index] / 100 - 1).then_some(index)
 }
-fn watch_stages(tx: std::sync::Weak<mpsc::Sender<Action>>, shared: Shared) {
+fn watch_stages(tx: std::sync::Weak<mpsc::Sender<Action>>) {
     use std::io::Read;
     loop {
-        if shared.get().is_some()
-            && let Ok(path) = Receiver::collection(4)
+        if let Ok(path) = Receiver::collection(4)
             && let Ok(mut input) = File::open(path)
         {
             let mut buf = [0; 8];
@@ -365,8 +364,7 @@ impl Client {
         let (events, rx) = mpsc::channel();
         let tx = Arc::new(tx);
         let stage_tx = Arc::downgrade(&tx);
-        let stage_shared = shared.clone();
-        thread::spawn(move || watch_stages(stage_tx, stage_shared));
+        thread::spawn(move || watch_stages(stage_tx));
         thread::spawn(move || {
             let mut follow = follow_dpi();
             let mut last_bank = None;
@@ -374,6 +372,7 @@ impl Client {
             let mut action = Action::Refresh;
             let mut last_error = None;
             let mut explicit = true;
+            let mut colors = ColorSync::default();
             loop {
                 if let Action::Bindings(layout, expected, reply) = &action {
                     let _ = reply.send(bindings::apply(layout, *expected));
@@ -428,14 +427,8 @@ impl Client {
                     ctx.request_repaint();
                 }
                 explicit = true;
-                // Let a burst of button presses settle before the single hardware write.
-                let pending = if follow && matches!(action, Action::Stage(_)) {
-                    now.map(|s| s.settings)
-                        .filter(|s| s.body.is_some_and(|c| c != s.colors[s.active]))
-                } else {
-                    None
-                };
-                let wait = if pending.is_some() {
+                colors.observe(&action, follow, now.map(|s| s.settings));
+                let wait = if colors.pending.is_some() {
                     Duration::from_millis(850)
                 } else {
                     Duration::from_secs(if now.is_some() { 6 } else { 3 })
@@ -445,7 +438,11 @@ impl Client {
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(_) => {
                         explicit = false;
-                        pending.map(Action::SyncColor).unwrap_or(Action::Refresh)
+                        colors
+                            .pending
+                            .take()
+                            .map(Action::SyncColor)
+                            .unwrap_or(Action::Refresh)
                     }
                 };
             }
@@ -456,6 +453,30 @@ impl Client {
 #[cfg(test)]
 fn perform(action: &Action) -> Result<Snapshot> {
     perform_with_stage(action, None)
+}
+#[derive(Default)]
+struct ColorSync {
+    connected: bool,
+    pending: Option<Settings>,
+}
+
+impl ColorSync {
+    // A missing mouse must not consume the startup check. Only schedule a
+    // write on connection or a physical change, never on every battery poll.
+    fn observe(&mut self, action: &Action, follow: bool, current: Option<Settings>) {
+        let Some(s) = current else {
+            self.pending = None;
+            self.connected = matches!(action, Action::SyncColor(_));
+            return;
+        };
+        let check = !self.connected || matches!(action, Action::Stage(_)) || self.pending.is_some();
+        self.connected = true;
+        self.pending = (check
+            && follow
+            && !matches!(action, Action::Apply { .. } | Action::SyncColor(_))
+            && s.body.is_some_and(|c| c != s.colors[s.active]))
+        .then_some(s);
+    }
 }
 fn sync_color(bank: &Bank, expected: Settings, index: usize) -> Result<Option<Bank>> {
     let mut live = Settings::parse(bank)?;
@@ -479,8 +500,7 @@ fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snap
     let mut current = Settings::parse(&bank)?;
     let buttons = r.buttons().unwrap_or_default();
     if let Action::SyncColor(expected) = action
-        && let Some(i) = live_stage
-        && let Some(next) = sync_color(&bank, *expected, i)?
+        && let Some(next) = sync_color(&bank, *expected, live_stage.unwrap_or(current.active))?
         && r.bank()? == bank
     {
         current = r.write(&next)?;
@@ -589,6 +609,38 @@ fn verify_all_stages_including_inactive_colors() {
         changed[13 + 2 * i] ^= 1;
         assert!(verify_bank(&expected, &changed).is_err());
     }
+}
+#[test]
+fn startup_rechecks_stage_before_changing_only_shell_rgb() {
+    let mut bank = [0; 154];
+    bank[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 0x13]);
+    bank[152] = 165;
+    bank[69] = 2;
+    bank[45..48].copy_from_slice(&[255, 221, 0]);
+    bank[73..76].copy_from_slice(&[19, 181, 161]);
+    let initial = Settings::parse(&bank).unwrap();
+    let mut state = ColorSync::default();
+    state.observe(&Action::Refresh, false, Some(initial));
+    assert!(state.pending.is_none());
+    state.observe(&Action::Refresh, true, None);
+    state.observe(&Action::Refresh, true, Some(initial));
+    let target = state.pending.take().unwrap();
+    state.observe(&Action::Refresh, true, Some(initial));
+    assert!(state.pending.is_none());
+    let updated = sync_color(&bank, target, initial.active).unwrap().unwrap();
+    let mut expected = bank;
+    expected[73..76].copy_from_slice(&[255, 221, 0]);
+    assert_eq!(updated, expected);
+    state.observe(&Action::Refresh, true, None);
+    state.observe(
+        &Action::Refresh,
+        true,
+        Some(Settings::parse(&updated).unwrap()),
+    );
+    assert!(state.pending.is_none());
+    bank[11] = 0x23;
+    let later = Settings::parse(&bank).unwrap();
+    assert!(sync_color(&bank, target, later.active).unwrap().is_none());
 }
 #[test]
 fn body_follows_only_verified_stage_and_preserves_other_fields() {
