@@ -24,6 +24,7 @@ pub struct Settings {
     pub rate: usize,
     pub colors: [[u8; 3]; 7],
     pub body: Option<[u8; 3]>,
+    pub brightness: Option<u8>,
 }
 impl Settings {
     fn parse(b: &Bank) -> Result<Self> {
@@ -50,6 +51,8 @@ impl Settings {
             rate: (b[10] & 15) as usize - 1,
             dpi,
             body: (b[69] == 2).then_some([b[73], b[74], b[75]]),
+            brightness: (b[69] == 2 && (1..=4).contains(&(b[72] >> 4)))
+                .then_some((b[72] >> 4) * 25),
             colors: std::array::from_fn(|i| std::array::from_fn(|j| b[45 + 3 * i + j])),
         })
     }
@@ -72,6 +75,13 @@ impl Settings {
                 return Err("В мыши не выбран постоянный свет".into());
             }
             b[73..76].copy_from_slice(&color);
+            // SinoWealth single_mode shares a byte with the effect speed.
+            if let Some(percent) = self.brightness {
+                if !matches!(percent, 25 | 50 | 75 | 100) {
+                    return Err(FORMAT.into());
+                }
+                b[72] = (b[72] & 0x0f) | ((percent / 25) << 4);
+            }
         }
         Ok(b)
     }
@@ -238,6 +248,9 @@ fn verify_bank(expected: &Bank, actual: &Bank) -> Result<Settings> {
                 i + 1
             ));
         }
+    }
+    if wanted.brightness != read.brightness {
+        return Err("Яркость корпуса не подтверждена мышью".into());
     }
     if wanted.body != read.body {
         return Err("Цвет корпуса не подтверждён".into());
@@ -713,6 +726,31 @@ fn startup_waits_for_first_physical_stage_before_changing_shell_rgb() {
     bank[11] = 0x23;
     let later = Settings::parse(&bank).unwrap();
     assert!(sync_color(&bank, target, later.active).unwrap().is_none());
+}
+#[test]
+fn shell_brightness_changes_only_the_level_and_survives_dpi_selection() {
+    let mut bank = [0; 154];
+    bank[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 0x33]);
+    bank[152] = 165;
+    bank[69] = 2;
+    bank[72] = 0x42;
+    bank[73..76].copy_from_slice(&[19, 181, 161]);
+    let mut s = Settings::parse(&bank).unwrap();
+    assert_eq!(s.brightness, Some(100));
+    for level in 1..=4 {
+        s.brightness = Some(level * 25);
+        let next = s.patch(bank).unwrap();
+        let mut expected = bank;
+        expected[72] = (level << 4) | 2;
+        assert_eq!(next, expected);
+        assert_eq!(verify_bank(&expected, &next).unwrap(), s);
+        assert_eq!(select_stage(next, s, None, 1).unwrap()[72], expected[72]);
+        assert_eq!(sync_color(&next, s, 2).unwrap().unwrap()[72], expected[72]);
+    }
+    s.brightness = Some(55);
+    assert!(s.patch(bank).is_err());
+    bank[72] = 0;
+    assert_eq!(Settings::parse(&bank).unwrap().brightness, None);
 }
 #[test]
 fn body_follows_only_verified_stage_and_preserves_other_fields() {

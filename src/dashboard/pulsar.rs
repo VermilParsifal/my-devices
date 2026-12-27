@@ -220,7 +220,14 @@ impl Editor {
             self.message.clear();
         }
         self.draft = Some(edit);
-        if self.follow && edit.body.is_some() && self.draft != self.original {
+        if self.follow
+            && edit.body.is_some()
+            && self.original.is_some_and(|old| {
+                old.active != edit.active
+                    || old.colors[edit.active] != edit.colors[edit.active]
+                    || old.body != edit.body
+            })
+        {
             edit.body = Some(edit.colors[edit.active]);
             self.draft = Some(edit);
         }
@@ -342,8 +349,10 @@ impl Editor {
                     && let Some(s) = saved
                 {
                     let body = s.body.or(edit.body);
+                    let brightness = s.brightness.or(edit.brightness);
                     *edit = s;
                     edit.body = body;
+                    edit.brightness = brightness;
                     self.message =
                         "Профиль загружен. Для применения нажми «Записать в мышь».".into();
                 }
@@ -407,6 +416,13 @@ fn lighting(ui: &mut Ui, s: &mut Settings, follow: &mut bool) {
                 ui.colored_label(MUTED, "Доступна в режиме постоянного света");
             }
         });
+        if let Some(level) = &mut s.brightness {
+            ui.horizontal(|ui| {
+                ui.label("Яркость");
+                ui.spacing_mut().slider_width = (ui.available_width() - 82.).max(60.);
+                ui.add(egui::Slider::new(level, 25..=100).step_by(25.).suffix("%"));
+            });
+        }
         if *follow {
             ui.small("Цвет обновляется при переключении DPI. Для ручной синхронизации нажми значок мыши на панели задач.");
         } else {
@@ -517,6 +533,7 @@ fn stages_render_without_editing() {
         count: 7,
         colors: [[1, 2, 3]; 7],
         body: Some([0, 255, 130]),
+        brightness: Some(100),
     };
     let mut edit = before;
     for w in [540., 1064.] {
