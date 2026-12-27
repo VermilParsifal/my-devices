@@ -969,6 +969,8 @@ version = "0.1.0"
 dependencies = [
  "eframe",
  "my-devices-gamepad",
+ "serde",
+ "serde_json",
  "windows",
  "windows-sys 0.59.0",
  "winresource",

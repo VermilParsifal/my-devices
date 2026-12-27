@@ -1,4 +1,5 @@
 use super::*;
+mod buttons;
 use crate::mouse::{self, Action, Client, RATES, Settings};
 pub(super) struct Editor {
     pub client: Client,
@@ -11,7 +12,7 @@ pub(super) struct Editor {
     cached: Option<Settings>,
     g61: Vec<mouse::G61>,
     g61_id: Option<[u8; 4]>,
-    viewed: usize,
+    editor: buttons::Editor,
     tab: usize,
 }
 impl Editor {
@@ -27,7 +28,7 @@ impl Editor {
             cached: None,
             g61: vec![],
             g61_id: None,
-            viewed: 0,
+            editor: Default::default(),
             tab: 0,
         }
     }
@@ -42,11 +43,6 @@ impl Editor {
     fn read_g61(&mut self) {
         self.g61 = mouse::g61_profiles();
         self.g61_id = mouse::selected_g61();
-        self.viewed = self
-            .g61
-            .iter()
-            .position(|p| Some(p.id) == self.g61_id)
-            .unwrap_or_default();
     }
     pub fn poll(&mut self) {
         while let Ok((applied, result)) = self.client.rx.try_recv() {
@@ -143,7 +139,8 @@ impl Editor {
         });
         ui.add_space(8.);
         if self.tab == 2 {
-            self.buttons(ui, now);
+            self.editor
+                .show(ui, now, &self.client, &self.g61, self.g61_id);
             return back;
         }
         let Some(mut edit) = self.draft else {
@@ -224,77 +221,6 @@ impl Editor {
             ui.colored_label(SUN, &self.message);
         }
         back
-    }
-    fn buttons(&mut self, ui: &mut Ui, now: Option<mouse::Snapshot>) {
-        let raw = now.and_then(|s| s.buttons);
-        panel().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.heading("Назначения кнопок");
-            let note = match (now, raw) {
-                (None, _) => "Мышь недоступна. Ниже показаны локальные профили G61.",
-                (_, None) => "Мышь не сообщила назначения. Данные G61 могут отличаться.",
-                _ => "Назначения из G61 и коды приёмника показаны отдельно.",
-            };
-            ui.colored_label(MUTED, note);
-            ui.add_space(10.);
-            ui.horizontal_wrapped(|ui| {
-                for (i, p) in self.g61.iter().enumerate() {
-                    let label = if p.name.is_empty() {
-                        format!("Профиль {}", p.index)
-                    } else {
-                        p.name.clone()
-                    };
-                    let label = if Some(p.id) == self.g61_id {
-                        format!("{label} · выбран в G61")
-                    } else {
-                        label
-                    };
-                    ui.selectable_value(&mut self.viewed, i, label);
-                }
-            });
-            let p = self.g61.get(self.viewed);
-            if p.is_none() {
-                ui.colored_label(SUN, "Совместимые профили G61 не найдены.");
-            }
-            ui.add_space(10.);
-            egui::Grid::new("pulsar-buttons")
-                .min_col_width(95.)
-                .spacing(vec2(20., 12.))
-                .show(ui, |ui| {
-                    ui.colored_label(MUTED, "Кнопка мыши");
-                    ui.colored_label(MUTED, "Профиль G61");
-                    if raw.is_some() {
-                        ui.colored_label(MUTED, "Байты HID");
-                    }
-                    ui.end_row();
-                    for (i, name) in [
-                        "Левая",
-                        "Правая",
-                        "Колесо",
-                        "Боковая передняя",
-                        "Боковая задняя",
-                        "За колесом",
-                    ]
-                    .iter()
-                    .enumerate()
-                    {
-                        ui.label(format!("{}   {name}", i + 1));
-                        ui.colored_label(
-                            if i == 5 { SUN } else { TEXT },
-                            p.map_or("—", |s| s.bindings[i].as_str()),
-                        );
-                        if let Some(slots) = raw {
-                            ui.monospace(format!("{:02X?}", slots[i]));
-                        }
-                        ui.end_row();
-                    }
-                });
-            ui.add_space(12.);
-            ui.colored_label(
-                MUTED,
-                "Просмотр профиля не меняет назначения, DPI и активную ступень.",
-            );
-        });
     }
     fn profiles(&mut self, ui: &mut Ui, edit: &mut Settings) {
         panel().show(ui, |ui| {

@@ -1,5 +1,6 @@
 //! HATOR G61 wireless (SinoWealth 258a:002f, identity 2610).
 //! Protocol references and device-specific checks are documented in README.md.
+pub mod bindings;
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -194,8 +195,7 @@ impl Receiver {
     }
     fn buttons(&self) -> Result<Option<[[u8; 4]; 6]>> {
         let report = self.request::<520>(0x22)?;
-        let slots = std::array::from_fn(|i| std::array::from_fn(|j| report[8 + i * 4 + j]));
-        Ok((slots != [[0; 4]; 6]).then_some(slots))
+        Ok(bindings::decode(&report))
     }
     fn write(&self, bank: &Bank) -> Result<()> {
         Settings::parse(bank)?;
@@ -270,6 +270,11 @@ impl Shared {
     }
 }
 pub enum Action {
+    Bindings(
+        Box<bindings::Layout>,
+        Option<bindings::Keys>,
+        mpsc::Sender<Result<String>>,
+    ),
     Refresh,
     Apply {
         original: Settings,
@@ -292,6 +297,9 @@ impl Client {
             let mut last_error = None;
             let mut explicit = true;
             loop {
+                if let Action::Bindings(layout, expected, reply) = &action {
+                    let _ = reply.send(bindings::apply(layout, *expected));
+                }
                 let result = perform(&action);
                 let now = result.as_ref().ok().copied();
                 let error = result.as_ref().err().cloned();
