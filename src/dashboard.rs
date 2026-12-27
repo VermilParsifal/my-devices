@@ -402,10 +402,7 @@ impl Dashboard {
                     presence
                 };
                 let battery = if matches!(DEVICES[index].kind, Kind::Mouse) {
-                    mouse.map(|s| crate::battery::Battery {
-                        percent: s.percent,
-                        charging: false,
-                    })
+                    mouse.map(|s| s.battery)
                 } else if matches!(DEVICES[index].kind, Kind::Headset) {
                     self.headset
                 } else {
@@ -879,7 +876,9 @@ fn device_card(
                     format!(
                         "Заряд {}%{}",
                         b.percent,
-                        if b.charging {
+                        if b.charging && matches!(device.kind, Kind::Mouse) {
+                            " · Заряд растёт"
+                        } else if b.charging {
                             " · Заряжается"
                         } else {
                             ""
@@ -897,7 +896,19 @@ fn device_card(
                 }
                 _ => {}
             }
-            ui.label(RichText::new(label).size(11.0).color(MUTED));
+            ui.label(RichText::new(label).size(11.0).color(
+                if battery.is_some_and(|b| b.charging) {
+                    READY
+                } else {
+                    MUTED
+                },
+            ));
+        } else if matches!((device.kind, presence), (Kind::Gamepad, Presence::Receiver)) {
+            ui.label(
+                RichText::new("На доке заряд недоступен")
+                    .size(11.)
+                    .color(MUTED),
+            );
         } else if matches!(device.kind, Kind::Microphone) {
             let (text, color) = fifine::summary(mic);
             ui.label(RichText::new(text).size(11.).color(color));

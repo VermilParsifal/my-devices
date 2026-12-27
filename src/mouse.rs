@@ -7,7 +7,7 @@ use std::{
     os::windows::io::AsRawHandle,
     path::PathBuf,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*};
 type Result<T> = std::result::Result<T, String>;
@@ -306,7 +306,7 @@ use std::sync::{Arc, Mutex, mpsc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub confirmed: bool,
-    pub percent: u8,
+    pub battery: crate::battery::Battery,
     pub settings: Settings,
     pub buttons: Option<[[u8; 4]; 6]>,
 }
@@ -377,6 +377,36 @@ pub enum Action {
         follow: bool,
     },
 }
+// Pulsar 2610 replies 05 90 11 <percent> both on and off the charger.
+// Require two percentage points of growth without a drop to reject single-step jitter.
+#[derive(Default)]
+struct ChargeTrend {
+    previous: Option<u8>,
+    growth: u8,
+    last_rise: Option<Instant>,
+}
+impl ChargeTrend {
+    fn observe(&mut self, percent: u8, now: Instant) -> bool {
+        let previous = self.previous.replace(percent);
+        if self
+            .last_rise
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(240))
+        {
+            self.growth = 0;
+            self.last_rise = None;
+        }
+        if let Some(old) = previous {
+            if percent < old || percent == 100 {
+                self.growth = 0;
+                self.last_rise = None;
+            } else if percent > old {
+                self.growth = self.growth.saturating_add(percent - old);
+                self.last_rise = Some(now);
+            }
+        }
+        self.growth >= 2
+    }
+}
 pub struct Client {
     pub shared: Shared,
     pub tx: Arc<mpsc::Sender<Action>>,
@@ -399,6 +429,7 @@ impl Client {
             let mut last_error = None;
             let mut explicit = true;
             let mut colors = ColorSync::default();
+            let mut trend = ChargeTrend::default();
             loop {
                 if let Action::Bindings(layout, expected, reply) = &action {
                     let _ = reply.send(bindings::apply(layout, *expected));
@@ -445,6 +476,10 @@ impl Client {
                     s.confirmed = true;
                 }
 
+                match &mut result {
+                    Ok(s) => s.battery.charging = trend.observe(s.battery.percent, Instant::now()),
+                    Err(_) => trend = ChargeTrend::default(),
+                }
                 let now = result.as_ref().ok().copied();
                 let error = result.as_ref().err().cloned();
                 let changed = latest.get() != now || error != last_error;
@@ -524,7 +559,10 @@ fn sync_color(bank: &Bank, expected: Settings, index: usize) -> Result<Option<Ba
 }
 fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snapshot> {
     let r = Receiver::connect()?;
-    let percent = r.battery()?;
+    let battery = crate::battery::Battery {
+        percent: r.battery()?,
+        charging: false,
+    };
     let bank = r.bank()?;
     let mut current = Settings::parse(&bank)?;
     let buttons = r.buttons().unwrap_or_default();
@@ -580,14 +618,14 @@ fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snap
         };
         return Ok(Snapshot {
             confirmed: write || live_stage.is_some(),
-            percent,
+            battery,
             settings,
             buttons,
         });
     }
     Ok(Snapshot {
         confirmed,
-        percent,
+        battery,
         settings: current,
         buttons,
     })
@@ -690,6 +728,25 @@ fn verify_all_stages_including_inactive_colors() {
     }
 }
 #[test]
+fn pulsar_charge_trend_requires_growth_and_expires() {
+    let t = Instant::now();
+    let mut trend = ChargeTrend::default();
+    for (sec, level, expected) in [
+        (0, 72, false),
+        (6, 84, true),
+        (12, 86, true),
+        (18, 86, true),
+        (24, 76, false),
+        (30, 77, false),
+        (90, 78, true),
+        (330, 78, false),
+        (340, 99, true),
+        (350, 100, false),
+    ] {
+        assert_eq!(trend.observe(level, t + Duration::from_secs(sec)), expected);
+    }
+}
+#[test]
 fn startup_waits_for_first_physical_stage_before_changing_shell_rgb() {
     let mut bank = [0; 154];
     bank[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 0x13]);
@@ -772,7 +829,10 @@ fn body_follows_only_verified_stage_and_preserves_other_fields() {
     let saved = Settings::parse(&bank).unwrap();
     let mut snapshot = Snapshot {
         settings: saved,
-        percent: 75,
+        battery: crate::battery::Battery {
+            percent: 75,
+            charging: false,
+        },
         buttons: None,
         confirmed: false,
     };

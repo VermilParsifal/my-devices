@@ -118,7 +118,7 @@ impl Watch {
                         }
                     }
                     if !matches!(
-                        quit.recv_timeout(Duration::from_secs(20)),
+                        quit.recv_timeout(Duration::from_secs(4)),
                         Err(mpsc::RecvTimeoutError::Timeout)
                     ) {
                         break;
@@ -157,11 +157,20 @@ mod tests {
                 charging: false
             })
         );
-        bytes[12] = 0x80 | 79;
+        // Observed on Hyperpunk 3 before and after attaching power at 70%.
+        bytes[12] = 0x46;
         assert_eq!(
             decode(&bytes),
             Some(Battery {
-                percent: 79,
+                percent: 70,
+                charging: false
+            })
+        );
+        bytes[12] = 0xc6;
+        assert_eq!(
+            decode(&bytes),
+            Some(Battery {
+                percent: 70,
                 charging: true
             })
         );

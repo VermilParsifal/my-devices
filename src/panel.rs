@@ -79,7 +79,7 @@ impl Strip {
 }
 
 thread_local! {
-    static MOUSE:Cell<Option<u8>>=const{Cell::new(None)};
+    static MOUSE:Cell<Option<Battery>>=const{Cell::new(None)};
     static MUTED:Cell<bool>=const{Cell::new(false)};
     static MIC:Cell<Option<(bool,u32)>>=const{Cell::new(None)};
     static MIC_PREVIEW:Cell<Option<Instant>>=const{Cell::new(None)};
@@ -91,7 +91,7 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Panel {
-    mouse: Option<u8>,
+    mouse: Option<Battery>,
     hwnd: HWND,
     sample: Option<Battery>,
     headset: Option<Battery>,
@@ -104,7 +104,7 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 impl Panel {
-    pub fn update_mouse(&mut self, level: Option<u8>) {
+    pub fn update_mouse(&mut self, level: Option<Battery>) {
         if self.mouse != level {
             self.mouse = level;
             self.update(self.sample);
@@ -285,7 +285,7 @@ impl Panel {
             let title = format!(
                 "8BitDo {} · Pulsar {} · HATOR {} · Яркость · Fifine Q6T",
                 label(sample),
-                self.mouse.map_or_else(|| "—".into(), |v| format!("{v}%")),
+                label(self.mouse),
                 label(self.headset)
             );
             let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
@@ -421,7 +421,7 @@ fn paint(hwnd: HWND) {
             );
         }
         let [volume, brightness] = LEVELS.get();
-        if let (Some(left), Some(percent)) = (strip.mouse, MOUSE.get()) {
+        if let (Some(left), Some(battery)) = (strip.mouse, MOUSE.get()) {
             draw(
                 left + 3,
                 left + 30,
@@ -435,11 +435,8 @@ fn paint(hwnd: HWND) {
                 left + 73,
                 14,
                 w!("Segoe UI Semibold"),
-                battery_color(Some(Battery {
-                    percent,
-                    charging: false,
-                })),
-                &format!("{percent}%"),
+                battery_color(Some(battery)),
+                &label(Some(battery)),
             );
         }
         if let Some(left) = strip.headset {
@@ -469,6 +466,32 @@ fn paint(hwnd: HWND) {
                 color,
                 &text,
             );
+        }
+        // Use a small vector bolt so the indicator also works without emoji fonts.
+        for (left, power) in [
+            (Some(0), sample),
+            (strip.mouse, MOUSE.get()),
+            (strip.headset, headset),
+        ] {
+            if let Some(x) = left
+                && power.is_some_and(|b| b.charging)
+            {
+                let points = [
+                    (27, 3),
+                    (31, 3),
+                    (28, 8),
+                    (32, 8),
+                    (24, 17),
+                    (26, 11),
+                    (23, 11),
+                ]
+                .map(|(dx, dy)| POINT {
+                    x: px(x + dx),
+                    y: px(dy),
+                });
+                SetDCBrushColor(dc, 0x64d5f5);
+                Polygon(dc, points.as_ptr(), points.len() as i32);
+            }
         }
         SetDCBrushColor(dc, 0x594837);
         for x in strip
@@ -552,6 +575,16 @@ fn battery_updates_are_independent() {
     panel.update(pad);
     assert!(panel.update_headset(headphones));
     assert!(!panel.update_headset(headphones));
+    let powered = Some(Battery {
+        percent: 18,
+        charging: true,
+    });
+    assert!(panel.update_headset(powered));
+    assert_eq!(battery_color(panel.headset), 0xb6ec85);
+    assert!(panel.update_headset(headphones));
+    panel.update_mouse(headphones);
+    panel.update_mouse(powered);
+    assert_eq!(panel.mouse, powered);
     assert_eq!(label(panel.sample), "99%");
     assert_eq!(battery_color(panel.headset), 0x777aff);
     panel.remove();
@@ -585,7 +618,10 @@ fn taskbar_hit_test() {
         y: (rect.top + rect.bottom) / 2,
     });
     let hit = points.map(|point| panel.wheel_target(point));
-    panel.update_mouse(Some(78));
+    panel.update_mouse(Some(Battery {
+        percent: 78,
+        charging: true,
+    }));
     panel.refresh(null_mut());
     let expanded = bounds(panel.hwnd).expect("panel with Pulsar");
     assert!(expanded.left < rect.left);

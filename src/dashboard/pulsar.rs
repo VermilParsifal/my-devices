@@ -101,8 +101,20 @@ impl Editor {
             ui.heading("HATOR Pulsar 2 Pro Wireless");
             if let Some(s) = now {
                 ui.colored_label(
-                    if s.percent <= 20 { SUN } else { READY },
-                    format!("{}%  ·  2,4 ГГц", s.percent),
+                    if s.battery.percent <= 20 && !s.battery.charging {
+                        SUN
+                    } else {
+                        READY
+                    },
+                    format!(
+                        "{}%  ·  2,4 ГГц{}",
+                        s.battery.percent,
+                        if s.battery.charging {
+                            "  ·  Вероятно, заряжается"
+                        } else {
+                            ""
+                        }
+                    ),
                 );
             }
             if ui.button("Обновить").clicked() {
