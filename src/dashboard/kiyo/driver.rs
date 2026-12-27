@@ -46,20 +46,104 @@ pub struct Mode {
     pub index: i32,
     pub width: i32,
     pub height: i32,
-    pub fps: i32,
-    mjpeg: i32,
+    pub format: u32,
+    pub interval: i64,
 }
+pub const MJPG: u32 = u32::from_le_bytes(*b"MJPG");
 impl Mode {
-    pub fn label(self) -> String {
-        format!("{} × {}  ·  {} к/с", self.width, self.height, self.fps)
+    pub fn fps(self) -> f64 {
+        10_000_000. / self.interval as f64
     }
+    pub fn rate(self) -> String {
+        let fps = self.fps();
+        if (fps - fps.round()).abs() < 0.01 {
+            format!("{fps:.0}")
+        } else {
+            format!("{fps:.3}")
+        }
+    }
+    pub fn codec(self) -> String {
+        match self.format {
+            MJPG => "MJPEG".into(),
+            v if v == u32::from_le_bytes(*b"H264") => "H.264".into(),
+            v if v.to_le_bytes().iter().all(u8::is_ascii_graphic) => {
+                String::from_utf8_lossy(&v.to_le_bytes()).into_owned()
+            }
+            v => format!("{v:08X}"),
+        }
+    }
+    pub fn resolution(self) -> String {
+        format!("{} × {}", self.width, self.height)
+    }
+    pub fn label(self) -> String {
+        format!(
+            "{} · {} · {} к/с",
+            self.codec(),
+            self.resolution(),
+            self.rate()
+        )
+    }
+    fn key(self) -> (u32, i32, i32, i64) {
+        (self.format, self.width, self.height, self.interval)
+    }
+    pub fn same(self, other: Self) -> bool {
+        self.key() == other.key()
+    }
+}
+fn normalize(modes: &mut Vec<Mode>) {
+    use std::cmp::Reverse;
+    modes.retain(|m| m.width > 0 && m.height > 0 && m.interval > 0);
+    modes.sort_by_key(|m| {
+        (
+            m.format != MJPG,
+            m.format,
+            Reverse((m.width, m.height)),
+            m.interval,
+        )
+    });
+    modes.dedup_by_key(|m| m.key());
+}
+#[test]
+fn distinct_capture_modes() {
+    let m = Mode {
+        index: 1,
+        width: 1280,
+        height: 720,
+        interval: 333333,
+        format: MJPG,
+    };
+    let mut modes = vec![
+        m,
+        Mode { index: 4, ..m },
+        Mode {
+            format: u32::from_le_bytes(*b"H264"),
+            ..m
+        },
+        Mode {
+            interval: 166666,
+            ..m
+        },
+        Mode { interval: 0, ..m },
+    ];
+    normalize(&mut modes);
+    assert_eq!(modes.len(), 3);
+    assert_eq!(modes[0].rate(), "60");
+    assert_eq!(modes[1], m);
+    assert_eq!(modes[2].codec(), "H.264");
 }
 unsafe extern "C" {
     fn kiyo_open(out: *mut *mut c_void) -> i32;
     fn kiyo_close(c: *mut c_void);
     fn kiyo_modes(c: *mut c_void, modes: *mut Mode, capacity: i32) -> i32;
     fn kiyo_control(c: *mut c_void, id: i32, p: *mut Control, set: i32) -> i32;
-    fn kiyo_start(c: *mut c_void, index: i32, w: *mut i32, h: *mut i32) -> i32;
+    fn kiyo_count(c: *mut c_void, count: *mut u64) -> i32;
+    fn kiyo_start(
+        c: *mut c_void,
+        requested: *const Mode,
+        actual: *mut Mode,
+        w: *mut i32,
+        h: *mut i32,
+    ) -> i32;
     fn kiyo_frame(c: *mut c_void, dst: *mut u8, w: i32, h: i32) -> i32;
 }
 struct Camera(*mut c_void);
@@ -92,9 +176,7 @@ impl Camera {
         let mut modes = vec![Mode::default(); 128];
         let n = unsafe { kiyo_modes(self.0, modes.as_mut_ptr(), modes.len() as i32) };
         modes.truncate(n as usize);
-        modes.retain(|m| m.width > 0 && m.height > 0 && m.fps > 0);
-        modes.sort_by_key(|m| std::cmp::Reverse((m.width, m.height, m.fps, m.mjpeg)));
-        modes.dedup_by_key(|m| (m.width, m.height, m.fps));
+        normalize(&mut modes);
         modes
     }
     fn read(&self, id: usize) -> Option<Control> {
@@ -102,11 +184,12 @@ impl Camera {
         let hr = unsafe { kiyo_control(self.0, id as i32, &mut p, 0) };
         (hr >= 0 && p.min <= p.max && p.value >= p.min && p.value <= p.max).then_some(p)
     }
-    fn start(&self, index: i32) -> Result<[usize; 2], String> {
+    fn start(&self, mode: Mode) -> Result<([usize; 2], Mode), String> {
         let (mut w, mut h) = (0, 0);
-        check(unsafe { kiyo_start(self.0, index, &mut w, &mut h) })?;
+        let mut actual = Mode::default();
+        check(unsafe { kiyo_start(self.0, &mode, &mut actual, &mut w, &mut h) })?;
         let width = w.min(800);
-        Ok([width as usize, (h * width / w).max(1) as usize])
+        Ok(([width as usize, (h * width / w).max(1) as usize], actual))
     }
     fn frame(&self, [w, h]: [usize; 2]) -> Result<Option<Vec<u8>>, String> {
         let mut pixels = vec![0; w * h * 4];
@@ -117,6 +200,9 @@ impl Camera {
 }
 pub enum Event {
     Ready(Vec<Mode>, [Option<Control>; 19]),
+    Stream(Mode),
+    Rate(f64),
+    AutoValue(usize, i32),
     Updated(usize, Option<Control>, bool),
     Error(String),
 }
@@ -156,18 +242,23 @@ impl Session {
                     if active.strong_count() == 0 {
                         return Ok(());
                     }
-                    if !modes.contains(&m) {
+                    let Some(mode) = modes.iter().find(|item| item.same(m)) else {
                         return Err("Формат больше недоступен. Обнови список.".into());
-                    }
-                    Some(c.start(m.index)?)
+                    };
+                    let (size, actual) = c.start(*mode)?;
+                    notify(Event::Stream(actual));
+                    Some(size)
                 } else {
                     None
                 };
                 notify(Event::Ready(modes, std::array::from_fn(|i| c.read(i))));
                 let mut last = Instant::now();
+                let mut seen = 0;
+                let mut measure = None;
+
                 loop {
                     let wait = if let Some(m) = preview {
-                        Duration::from_millis(1000 / m.fps.clamp(1, 30) as u64)
+                        Duration::from_millis(1000 / m.fps().round().clamp(1., 30.) as u64)
                     } else {
                         Duration::from_secs(3600)
                     };
@@ -183,8 +274,30 @@ impl Session {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some(size) = size {
-                                if let Some(frame) = c.frame(size)? {
+                                let mut count = 0;
+                                let hr = unsafe { kiyo_count(c.0, &mut count) };
+                                if hr < 0 {
+                                    return Err(format!(
+                                        "Ошибка декодирования H.264 ({hr:08X}). Выбери другой формат и обнови данные."
+                                    ));
+                                }
+                                if count != seen {
+                                    seen = count;
                                     last = Instant::now();
+                                    let (start, base) = *measure.get_or_insert((last, count));
+                                    let elapsed = last.duration_since(start).as_secs_f64();
+                                    if elapsed >= 1.0 {
+                                        notify(Event::Rate((count - base) as f64 / elapsed));
+                                        measure = Some((last, count));
+                                        for i in [7, 14, 16] {
+                                            if let Some(p) = c.read(i).filter(|p| p.flags == 1) {
+                                                notify(Event::AutoValue(i, p.value));
+                                            }
+                                        }
+                                    }
+                                    let Some(frame) = c.frame(size)? else {
+                                        continue;
+                                    };
                                     if video.try_send((size, frame)).is_ok() {
                                         ctx.request_repaint();
                                     }
@@ -221,23 +334,44 @@ fn live_preview() {
         panic!("camera unavailable")
     };
     assert!(controls.iter().flatten().next().is_some());
-    let m = modes
-        .into_iter()
-        .find(|m| m.width == 1280 && m.height == 720 && m.fps == 60)
-        .unwrap();
     drop(session);
-    let preview = Session::new(Context::default(), Some(m));
-    assert!(matches!(
-        preview.events.recv_timeout(Duration::from_secs(6)),
-        Ok(Event::Ready(..))
-    ));
-    let (size, data) = preview.frames.recv_timeout(Duration::from_secs(6)).unwrap();
-    assert_eq!(size, [800, 450]);
-    assert_eq!(data.len(), 800 * 450 * 4);
-    let Session { set, events, .. } = preview;
-    drop(set);
-    assert!(matches!(
-        events.recv_timeout(Duration::from_secs(5)),
-        Err(mpsc::RecvTimeoutError::Disconnected)
-    ));
+    for format in [
+        MJPG,
+        u32::from_le_bytes(*b"YUY2"),
+        u32::from_le_bytes(*b"H264"),
+    ] {
+        let Some(&m) = modes
+            .iter()
+            .find(|m| m.width == 1280 && m.height == 720 && m.format == format)
+        else {
+            assert_ne!(format, MJPG);
+            continue;
+        };
+        let preview = Session::new(Context::default(), Some(m));
+        assert!(matches!(
+            preview.events.recv_timeout(Duration::from_secs(6)),
+            Ok(Event::Stream(actual)) if actual.same(m)
+        ));
+        let (size, data) = preview.frames.recv_timeout(Duration::from_secs(6)).unwrap();
+        assert_eq!(size, [800, 450]);
+        assert_eq!(data.len(), 800 * 450 * 4);
+        assert!(matches!(
+            preview.events.recv_timeout(Duration::from_secs(5)),
+            Ok(Event::Ready(..))
+        ));
+        let Ok(Event::Rate(rate)) = preview.events.recv_timeout(Duration::from_secs(5)) else {
+            panic!("missing FPS")
+        };
+        println!("{} measured {rate:.1}", m.label());
+        assert!(rate > 0.);
+        let Session { set, events, .. } = preview;
+        drop(set);
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)) {
+                Ok(Event::AutoValue(..)) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => panic!("stream did not close cleanly"),
+            }
+        }
+    }
 }

@@ -9,6 +9,8 @@ pub(super) struct CameraPage {
     controls: [Option<Control>; 19],
     modes: Vec<Mode>,
     mode: Option<Mode>,
+    actual: Option<Mode>,
+    fps: Option<f64>,
     texture: Option<egui::TextureHandle>,
     preview: bool,
     mirror: bool,
@@ -20,6 +22,8 @@ impl CameraPage {
         self.session = None;
         self.texture = None;
         self.preview = false;
+        self.actual = None;
+        self.fps = None;
         self.ready = false;
     }
     fn open(&mut self, ctx: &Context, preview: bool) {
@@ -39,19 +43,30 @@ impl CameraPage {
                     self.ready = true;
                     self.controls = controls;
                     self.modes = modes;
-                    if self.mode.is_none_or(|m| !self.modes.contains(&m)) {
-                        self.mode = self
-                            .modes
-                            .iter()
-                            .find(|m| m.width == 1280 && m.height == 720)
-                            .or(self.modes.first())
-                            .copied();
+                    self.mode = self
+                        .mode
+                        .and_then(|old| self.modes.iter().find(|m| m.same(old)).copied())
+                        .or_else(|| {
+                            self.modes
+                                .iter()
+                                .find(|m| {
+                                    m.width == 1920 && m.height == 1080 && m.format == driver::MJPG
+                                })
+                                .copied()
+                        })
+                        .or_else(|| self.modes.first().copied());
+                }
+                Event::Stream(m) => self.actual = Some(m),
+                Event::Rate(fps) => self.fps = Some(fps),
+                Event::AutoValue(i, value) => {
+                    if let Some(p) = &mut self.controls[i]
+                        && p.flags == 1
+                    {
+                        p.value = value;
                     }
                 }
                 Event::Updated(i, p, ok) => {
-                    if p.is_some() {
-                        self.controls[i] = p
-                    }
+                    self.controls[i] = p;
                     if !ok {
                         self.error = Some(format!(
                             "Камера не подтвердила настройку «{}». Обнови данные.",
@@ -64,6 +79,8 @@ impl CameraPage {
                     self.error = Some(e);
                     self.texture = None;
                     self.preview = false;
+                    self.actual = None;
+                    self.fps = None;
                     return;
                 }
             }
@@ -185,25 +202,65 @@ impl CameraPage {
                 ui.checkbox(&mut self.mirror, "Зеркально");
             });
             ui.add_space(8.);
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Формат");
-                if let Some(current) = self.mode {
-                    egui::ComboBox::from_id_salt("kiyo-mode")
-                        .width(197.)
-                        .selected_text(current.label())
-                        .show_ui(ui, |ui| {
-                            for m in &self.modes {
-                                ui.selectable_value(&mut self.mode, Some(*m), m.label());
-                            }
-                        });
-                    if self.mode != Some(current) && self.preview {
+            ui.separator();
+            ui.strong("Режим захвата");
+            if let Some(current) = self.mode {
+                let mut selected = current;
+                ui.columns(3, |cols| {
+                    for (axis, (col, title)) in cols
+                        .iter_mut()
+                        .zip(["Формат", "Разрешение", "Кадров в секунду"])
+                        .enumerate()
+                    {
+                        col.colored_label(MUTED, title);
+                        let choices = options(&self.modes, selected, axis);
+                        egui::ComboBox::from_id_salt(("kiyo", axis))
+                            .width(col.available_width())
+                            .selected_text(axis_label(selected, axis))
+                            .show_ui(col, |ui| {
+                                for m in choices {
+                                    let text = axis_label(m, axis);
+                                    if ui
+                                        .selectable_label(text == axis_label(selected, axis), text)
+                                        .clicked()
+                                    {
+                                        selected = m;
+                                    }
+                                }
+                            });
+                    }
+                });
+                if selected != current {
+                    self.mode = Some(selected);
+                    if self.preview {
                         self.open(ui.ctx(), true);
                     }
-                } else {
-                    ui.label("—");
                 }
-            });
-            ui.small("Формат и отражение действуют только здесь. Обновление картинки до 30 к/с.");
+            } else if self.ready {
+                ui.colored_label(SUN, "Нет доступных режимов захвата");
+            }
+            ui.add_space(6.);
+            if let Some(m) = self.actual.filter(|_| self.texture.is_some()) {
+                let matched = self.mode.is_some_and(|requested| requested.same(m));
+                ui.colored_label(
+                    if matched { READY } else { SUN },
+                    format!("Камера  ·  {}", m.label()),
+                );
+                if !matched {
+                    ui.colored_label(SUN, "Драйвер согласовал другой режим");
+                }
+                if let Some(rate) = self.fps {
+                    let differs=(rate-m.fps()).abs()>m.fps()*0.1;
+                    ui.colored_label(if differs {SUN} else {READY},format!("Поступает {rate:.1} к/с  ·  превью до 30 к/с"))
+                        .on_hover_text("Число кадров потока за секунду. Отклонение от режима камеры больше 10% выделено жёлтым.");
+                } else {
+                    ui.small("Измеряем частоту потока…");
+                }
+            } else if self.preview {
+                ui.small("Ожидание первого кадра…");
+            } else {
+                ui.small("Захват остановлен. Включи предпросмотр для проверки режима.");
+            }
         });
         ui.add_space(GUTTER);
         self.mic.kiyo(ui);
@@ -250,10 +307,60 @@ impl CameraPage {
         }
     }
 }
+fn axis_label(m: Mode, axis: usize) -> String {
+    match axis {
+        0 => m.codec(),
+        1 => m.resolution(),
+        _ => m.rate(),
+    }
+}
+
+// Only offer combinations returned by this camera. Prefer the previous
+// resolution and interval when changing format, then the nearest frame rate.
+fn options(modes: &[Mode], selected: Mode, axis: usize) -> Vec<Mode> {
+    let mut choices: Vec<Mode> = Vec::new();
+    for &m in modes {
+        if axis >= 1 && m.format != selected.format {
+            continue;
+        }
+        if axis >= 2 && (m.width, m.height) != (selected.width, selected.height) {
+            continue;
+        }
+        let rank = |v: Mode| {
+            (
+                (v.width, v.height) != (selected.width, selected.height),
+                (v.width as i64 * v.height as i64)
+                    .abs_diff(selected.width as i64 * selected.height as i64),
+                (v.fps() - selected.fps()).abs(),
+            )
+        };
+        if let Some(old) = choices.iter_mut().find(|v| match axis {
+            0 => v.format == m.format,
+            1 => (v.width, v.height) == (m.width, m.height),
+            _ => v.interval == m.interval,
+        }) {
+            if rank(m) < rank(*old) {
+                *old = m;
+            }
+        } else {
+            choices.push(m);
+        }
+    }
+    choices
+}
+
 fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
     let mut send = false;
     ui.horizontal(|ui| {
-        ui.add_sized([139., 26.], egui::Label::new(LABELS[id]).halign(Align::Min));
+        let label = ui.add_sized([139., 26.], egui::Label::new(LABELS[id]).halign(Align::Min));
+        if id < 17 {
+            label.on_hover_text(format!(
+                "Диапазон {}…{} · шаг {} · по умолчанию {}",
+                p.min, p.max, p.step, p.initial
+            ));
+        } else if id == 18 {
+            label.on_hover_text("При слабом свете длинная выдержка может снизить частоту кадров.");
+        }
         if id == 17 {
             for (v, name) in ["Выкл.", "50 Гц", "60 Гц"].iter().enumerate() {
                 send |= ui.selectable_value(&mut p.value, v as i32, *name).changed();
@@ -283,13 +390,19 @@ fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
             send = r.drag_stopped() || (r.changed() && !r.dragged());
             if auto {
                 let mut enabled = p.flags == 1;
-                if ui.checkbox(&mut enabled, "Авто").changed() {
+                if ui
+                    .add_enabled(p.caps & 2 != 0, egui::Checkbox::new(&mut enabled, "Авто"))
+                    .changed()
+                {
                     p.flags = if enabled { 1 } else { 2 };
                     send = true;
                 }
             }
             if ui
-                .add_enabled(p.flags != 1 && p.value != p.initial, egui::Button::new("↺"))
+                .add_enabled(
+                    p.flags != 1 && p.caps & 2 != 0 && p.value != p.initial,
+                    egui::Button::new("↺"),
+                )
                 .on_hover_text(format!("По умолчанию · {}", p.initial))
                 .clicked()
             {
@@ -302,9 +415,52 @@ fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
 }
 
 #[test]
+fn choices_obey_camera_combinations() {
+    let fast = Mode {
+        index: 1,
+        width: 1280,
+        height: 720,
+        interval: 166666,
+        format: driver::MJPG,
+    };
+    let hd = Mode {
+        width: 1920,
+        height: 1080,
+        interval: 333333,
+        ..fast
+    };
+    let avc = Mode {
+        format: u32::from_le_bytes(*b"H264"),
+        interval: 333333,
+        ..fast
+    };
+    let modes = [
+        fast,
+        hd,
+        avc,
+        Mode {
+            interval: 500000,
+            ..avc
+        },
+    ];
+    assert_eq!(options(&modes, fast, 0), [fast, avc]);
+    assert_eq!(options(&modes, fast, 1), [fast, hd]);
+    assert_eq!(options(&modes, hd, 2), [hd]);
+}
+
+#[test]
 fn camera_layout_fits_and_does_not_start_capture() {
     let ctx = Context::default();
+    let mode = Mode {
+        width: 1920,
+        height: 1080,
+        interval: 333333,
+        format: driver::MJPG,
+        index: 0,
+    };
     let mut page = CameraPage {
+        modes: vec![mode],
+        mode: Some(mode),
         ready: true,
         ..Default::default()
     };

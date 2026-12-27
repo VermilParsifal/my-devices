@@ -8,6 +8,8 @@
 #include <wrl/client.h>
 #include <algorithm>
 #include <memory>
+#include <atomic>
+#include <dvdmedia.h>
 #include <vector>
 using Microsoft::WRL::ComPtr;
 
@@ -27,7 +29,9 @@ static const GUID nullId = {0xc1f400a4, 0x3f08, 0x11d3, {0x9f, 0x0b, 0, 0x60, 0x
 
 struct Mode
 {
-    int index, width, height, fps, mjpeg;
+    int index, width, height;
+    DWORD format;
+    LONGLONG interval;
 };
 struct Control
 {
@@ -53,8 +57,62 @@ struct Media
         return reinterpret_cast<VIDEOINFOHEADER *>(type->pbFormat);
     }
 };
+#define CHECK(expr)                                                                                     \
+    do                                                                                                  \
+    {                                                                                                   \
+        HRESULT hr_ = (expr);                                                                           \
+        if (FAILED(hr_))                                                                                \
+            return hr_;                                                                                 \
+    } while (0)
+#include "kiyo_h264.h"
+
+// Count samples delivered by the graph, independently of UI repaint speed.
+struct __declspec(uuid("0579154A-2B53-4994-B0D0-E773148EFF85")) Counter final : IUnknown
+{
+    std::unique_ptr<H264Preview> decoder;
+    std::atomic<HRESULT> error{S_OK};
+    std::atomic<ULONG> refs{1};
+    std::atomic<ULONGLONG> frames{0};
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void **out) override
+    {
+        if (!out)
+            return E_POINTER;
+        *out = nullptr;
+        if (iid != IID_IUnknown && iid != __uuidof(Counter))
+            return E_NOINTERFACE;
+        *out = this;
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override
+    {
+        return ++refs;
+    }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        ULONG n = --refs;
+        if (!n)
+            delete this;
+        return n;
+    }
+    virtual HRESULT STDMETHODCALLTYPE SampleCB(double time, IMediaSample *sample)
+    {
+        HRESULT hr = decoder ? decoder->feed(time, sample) : S_OK;
+        if (FAILED(hr))
+            error.store(hr);
+        if (!decoder)
+            ++frames;
+        return S_OK;
+    }
+    virtual HRESULT STDMETHODCALLTYPE BufferCB(double, BYTE *, long)
+    {
+        return E_NOTIMPL;
+    }
+};
 struct Camera
 {
+    ComPtr<Counter> counter;
+    ComPtr<IPin> pin;
     ComPtr<IBaseFilter> source;
     ComPtr<IAMVideoProcAmp> image;
     ComPtr<IAMCameraControl> lens;
@@ -65,6 +123,7 @@ struct Camera
     ComPtr<IMediaControl> run;
     ComPtr<IMediaEvent> events;
     ComPtr<Grabber> grab;
+    bool yuy2 = false;
     int width = 0, height = 0;
     std::vector<long> buffer;
     ~Camera()
@@ -73,13 +132,6 @@ struct Camera
             run->Stop();
     }
 };
-#define CHECK(expr)                                                                                     \
-    do                                                                                                  \
-    {                                                                                                   \
-        HRESULT hr_ = (expr);                                                                           \
-        if (FAILED(hr_))                                                                                \
-            return hr_;                                                                                 \
-    } while (0)
 static HRESULT find_kiyo(IBaseFilter **out)
 {
     ComPtr<ICreateDevEnum> devices;
@@ -120,6 +172,8 @@ extern "C" HRESULT kiyo_open(Camera **out)
     CHECK(c->builder->FindInterface(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, c->source.Get(),
                                     IID_IAMStreamConfig,
                                     reinterpret_cast<void **>(c->config.GetAddressOf())));
+    CHECK(c->builder->FindPin(c->source.Get(), PINDIR_OUTPUT, &PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video,
+                              FALSE, 0, &c->pin));
     *out = c.release();
     return S_OK;
 }
@@ -159,33 +213,88 @@ extern "C" HRESULT kiyo_control(Camera *c, int id, Control *p, int set)
     *p = {0, id == 17 ? 2 : 1, 1, req.Value, 2, req.Value, 2};
     return S_OK;
 }
+static bool describe(const AM_MEDIA_TYPE &type, int index, Mode &mode)
+{
+    if (!type.pbFormat || type.majortype != MEDIATYPE_Video)
+        return false;
+    const BITMAPINFOHEADER *bitmap;
+    REFERENCE_TIME interval;
+    if (type.formattype == FORMAT_VideoInfo && type.cbFormat >= sizeof(VIDEOINFOHEADER))
+    {
+        auto v = reinterpret_cast<VIDEOINFOHEADER *>(type.pbFormat);
+        bitmap = &v->bmiHeader;
+        interval = v->AvgTimePerFrame;
+    }
+    else if (type.formattype == FORMAT_VideoInfo2 && type.cbFormat >= sizeof(VIDEOINFOHEADER2))
+    {
+        auto v = reinterpret_cast<VIDEOINFOHEADER2 *>(type.pbFormat);
+        bitmap = &v->bmiHeader;
+        interval = v->AvgTimePerFrame;
+    }
+    else
+        return false;
+    mode = {index, bitmap->biWidth, abs(bitmap->biHeight), type.subtype.Data1, interval};
+    return mode.width > 0 && mode.height > 0 && interval > 0;
+}
+
 extern "C" int kiyo_modes(Camera *c, Mode *modes, int capacity)
 {
     int count = 0, size = 0, n = 0;
     if (FAILED(c->config->GetNumberOfCapabilities(&count, &size)) ||
         size != sizeof(VIDEO_STREAM_CONFIG_CAPS))
         return 0;
+    ComPtr<IAMVideoControl> rates;
+    c->source.As(&rates);
     for (int i = 0; i < count && n < capacity; ++i)
     {
         Media m;
+        Mode mode{};
         VIDEO_STREAM_CONFIG_CAPS caps{};
-        if (c->config->GetStreamCaps(i, &m.type, reinterpret_cast<BYTE *>(&caps)) != S_OK)
+        if (c->config->GetStreamCaps(i, &m.type, reinterpret_cast<BYTE *>(&caps)) != S_OK || !m.type ||
+            !describe(*m.type, i, mode))
             continue;
-        auto v = m.video();
-        if (!v || v->AvgTimePerFrame <= 0)
-            continue;
-        modes[n++] = {i, v->bmiHeader.biWidth, abs(v->bmiHeader.biHeight),
-                      int(10000000.0 / v->AvgTimePerFrame + 0.5), m.type->subtype == MEDIASUBTYPE_MJPG};
+        long length = 0;
+        LONGLONG *times = nullptr;
+        if (rates &&
+            SUCCEEDED(
+                rates->GetFrameRateList(c->pin.Get(), i, {mode.width, mode.height}, &length, &times)) &&
+            times && length > 0)
+        {
+            for (long j = 0; j < length && n < capacity; ++j)
+                if (times[j] > 0)
+                {
+                    mode.interval = times[j];
+                    modes[n++] = mode;
+                }
+        }
+        else
+            modes[n++] = mode;
+        CoTaskMemFree(times);
     }
     return n;
 }
-extern "C" HRESULT kiyo_start(Camera *c, int index, int *w, int *h)
+
+extern "C" HRESULT kiyo_count(Camera *c, ULONGLONG *count)
+{
+    auto &cb = *c->counter.Get();
+    *count = cb.decoder ? cb.decoder->decoded.load() : cb.frames.load();
+    return cb.error.load();
+}
+
+extern "C" HRESULT kiyo_start(Camera *c, const Mode *requested, Mode *actual, int *w, int *h)
 {
     Media m;
     VIDEO_STREAM_CONFIG_CAPS caps{};
-    CHECK(c->config->GetStreamCaps(index, &m.type, reinterpret_cast<BYTE *>(&caps)));
-    if (!m.video())
-        return E_FAIL;
+    CHECK(c->config->GetStreamCaps(requested->index, &m.type, reinterpret_cast<BYTE *>(&caps)));
+    Mode selected{};
+    if (!m.type || !describe(*m.type, requested->index, selected) ||
+        selected.width != requested->width || selected.height != requested->height ||
+        selected.format != requested->format || requested->interval <= 0)
+        return E_INVALIDARG;
+    if (auto v = m.video())
+        v->AvgTimePerFrame = requested->interval;
+    else
+        reinterpret_cast<VIDEOINFOHEADER2 *>(m.type->pbFormat)->AvgTimePerFrame = requested->interval;
     CHECK(c->config->SetFormat(m.type));
     ComPtr<IBaseFilter> filter, sink;
     CHECK(CoCreateInstance(grabId, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&filter)));
@@ -193,10 +302,19 @@ extern "C" HRESULT kiyo_start(Camera *c, int index, int *w, int *h)
     CHECK(filter.As(&c->grab));
     AM_MEDIA_TYPE rgb{};
     rgb.majortype = MEDIATYPE_Video;
-    rgb.subtype = MEDIASUBTYPE_RGB32;
+    bool compressed = m.type->subtype == MEDIASUBTYPE_H264;
+    c->yuy2 = m.type->subtype == MEDIASUBTYPE_YUY2;
+    rgb.subtype = (compressed || c->yuy2) ? m.type->subtype : MEDIASUBTYPE_RGB32;
     rgb.formattype = FORMAT_VideoInfo;
     CHECK(c->grab->SetMediaType(&rgb));
-    CHECK(c->grab->SetBufferSamples(TRUE));
+    CHECK(c->grab->SetBufferSamples(!compressed));
+    c->counter.Attach(new Counter());
+    if (compressed)
+    {
+        c->counter->decoder = std::make_unique<H264Preview>();
+        CHECK(c->counter->decoder->start(*requested));
+    }
+    CHECK(c->grab->SetCallback(c->counter.Get(), 0));
     CHECK(c->graph->AddFilter(filter.Get(), L"Frames"));
     CHECK(c->graph->AddFilter(sink.Get(), L"Sink"));
     CHECK(c->builder->RenderStream(&PIN_CATEGORY_CAPTURE, &MEDIATYPE_Video, c->source.Get(),
@@ -216,12 +334,21 @@ extern "C" HRESULT kiyo_start(Camera *c, int index, int *w, int *h)
         return E_FAIL;
     *w = c->width;
     *h = c->height;
-    c->buffer.resize(*w * *h);
+    if (!compressed)
+        c->buffer.resize(*w * *h);
     CHECK(c->graph.As(&c->run));
     CHECK(c->graph.As(&c->events));
-    return c->run->Run();
+    CHECK(c->run->Run());
+    // Read the USB capture pin, not the converted RGB32 preview.
+    AM_MEDIA_TYPE source{};
+    CHECK(c->pin->ConnectionMediaType(&source));
+    bool valid = describe(source, requested->index, *actual);
+    CoTaskMemFree(source.pbFormat);
+    if (source.pUnk)
+        source.pUnk->Release();
+    return valid ? S_OK : VFW_E_INVALIDMEDIATYPE;
 }
-// SampleGrabber outputs bottom-up BGRX. Convert directly into a bounded RGBA preview.
+// Convert BGRX, YUY2 or decoded NV12 into a bounded RGBA preview.
 extern "C" HRESULT kiyo_frame(Camera *c, unsigned char *dst, int width, int height)
 {
     long code;
@@ -232,11 +359,31 @@ extern "C" HRESULT kiyo_frame(Camera *c, unsigned char *dst, int width, int heig
         if (code == EC_DEVICE_LOST || code == EC_ERRORABORT || code == EC_COMPLETE)
             return E_ABORT;
     }
+    CHECK(c->counter->error.load());
+    if (c->counter->decoder)
+        return c->counter->decoder->render(dst, width, height);
     long bytes = long(c->buffer.size() * 4);
     HRESULT hr = c->grab->GetCurrentBuffer(&bytes, c->buffer.data());
     if (hr == VFW_E_WRONG_STATE)
         return S_FALSE;
     CHECK(hr);
+    if (c->yuy2)
+    {
+        if ((c->width & 1) || bytes != c->width * c->height * 2)
+            return E_FAIL;
+        for (int y = 0; y < height; ++y)
+        {
+            auto row = reinterpret_cast<const BYTE *>(c->buffer.data()) +
+                       (y * c->height / height) * c->width * 2;
+            for (int x = 0; x < width; ++x)
+            {
+                int col = x * c->width / width;
+                auto px = row + (col & ~1) * 2;
+                yuv_pixel(dst, 298 * (row[col * 2] - 16), px[1] - 128, px[3] - 128);
+            }
+        }
+        return S_OK;
+    }
     if (bytes != long(c->buffer.size() * 4))
         return E_FAIL;
     const auto src = reinterpret_cast<const BYTE *>(c->buffer.data());

@@ -3,13 +3,22 @@ mod icon;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/kiyo.cpp");
+    println!("cargo:rerun-if-changed=src/kiyo_h264.h");
     cc::Build::new()
         .cpp(true)
         .file("src/kiyo.cpp")
         .flag("/std:c++17")
         .flag("/EHsc")
         .compile("kiyo");
-    for lib in ["strmiids", "ole32", "oleaut32", "ksuser"] {
+    for lib in [
+        "strmiids",
+        "ole32",
+        "oleaut32",
+        "ksuser",
+        "mfplat",
+        "mfuuid",
+        "wmcodecdspuuid",
+    ] {
         println!("cargo:rustc-link-lib={lib}");
     }
     println!("cargo:rerun-if-changed=app.manifest");
