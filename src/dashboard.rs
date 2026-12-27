@@ -193,13 +193,21 @@ impl Dashboard {
         self.tray_row(ui);
     }
 
+    fn stop_mic_monitor(&self) {
+        if self.page == Page::Microphone {
+            let _ = self.mic.tx.send(microphone::Action::StopCheck);
+        }
+    }
+
     fn open_gamepad(&mut self) {
+        self.stop_mic_monitor();
         self.gamepad.enter();
         self.page = Page::Gamepad;
         self.next_refresh = Instant::now();
     }
 
     fn back_to_devices(&mut self) {
+        self.stop_mic_monitor();
         self.camera.close();
         self.page = Page::Devices;
         self.next_refresh = Instant::now();
@@ -500,6 +508,12 @@ impl eframe::App for Dashboard {
             self.hidden = true;
             context.send_viewport_cmd(ViewportCommand::CancelClose);
             context.send_viewport_cmd(ViewportCommand::Visible(false));
+        }
+        if (!was_hidden && self.hidden)
+            || self.quitting
+            || context.input(|i| i.viewport().close_requested())
+        {
+            self.stop_mic_monitor();
         }
         for snapshot in self.updates.try_iter() {
             for (slot, display) in snapshot.displays.iter().enumerate() {

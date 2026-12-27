@@ -108,7 +108,7 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>, checking: b
             MUTED
         }));
         ui.small(if checking {
-            "Идёт запись с Fifine Q6T"
+            "Прослушивание в HATOR"
         } else {
             "Пиковый уровень Windows"
         });

@@ -1,16 +1,16 @@
 use super::*;
 
+#[cfg(test)]
+static SENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const RATE: usize = 48_000;
-const FRAMES: usize = RATE * 5;
+// Keep at most 40 ms queued even when the UI or audio worker stalls.
+const QUEUE: u32 = RATE as u32 / 25;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub enum Check {
     #[default]
     Idle,
-    Listening(f32),
-    Playing(f32),
-    Signal(f32),
-    Quiet,
+    Monitoring,
     Failed,
     HeadphonesUnavailable,
 }
@@ -40,7 +40,7 @@ impl Stream {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                2_000_000,
+                600_000,
                 0,
                 &format,
                 None,
@@ -68,210 +68,162 @@ fn headphones() -> Result<Option<IMMDevice>> {
     }
 }
 
-enum Phase {
-    Record(IAudioCaptureClient, Stream),
-    Play(IAudioRenderClient, Stream, usize),
-}
-
 pub(super) struct Probe {
-    phase: Phase,
     device: IMMDevice,
-    samples: Vec<i16>,
-    start: Instant,
+    input: IAudioCaptureClient,
+    output: IAudioRenderClient,
+    _capture: Stream,
+    render: Stream,
+    capacity: u32,
+    playing: bool,
 }
 
 impl Probe {
-    fn start(device: &IMMDevice) -> Result<Self> {
-        let stream = Stream::open(device, 1)?;
+    fn start(device: &IMMDevice, headset: &IMMDevice) -> Result<Self> {
+        let render = Stream::open(headset, 2)?;
+        let capture = Stream::open(device, 1)?;
         unsafe {
-            let input = stream.0.GetService::<IAudioCaptureClient>()?;
-            stream.0.Start()?;
+            let input = capture.0.GetService::<IAudioCaptureClient>()?;
+            let output = render.0.GetService::<IAudioRenderClient>()?;
+            let capacity = render.0.GetBufferSize()?.min(QUEUE);
+            capture.0.Start()?;
             Ok(Self {
-                phase: Phase::Record(input, stream),
                 device: device.clone(),
-                start: Instant::now(),
-                samples: Vec::with_capacity(FRAMES),
+                input,
+                output,
+                _capture: capture,
+                render,
+                capacity,
+                playing: false,
             })
         }
     }
 
-    fn poll(&mut self) -> Result<Check> {
-        let timeout = self.start.elapsed() > Duration::from_secs(6);
-        match &mut self.phase {
-            Phase::Record(input, capture) => {
-                if timeout {
-                    return Ok(Check::Failed);
+    // Pass each packet straight to WASAPI. No clip or playback history.
+    pub(super) fn pump(&mut self) -> Result<()> {
+        unsafe {
+            for _ in 0..16 {
+                if self.input.GetNextPacketSize()? == 0 {
+                    break;
                 }
-                read_packets(input, &mut self.samples)?;
-                if self.samples.len() < FRAMES {
-                    return Ok(Check::Listening(seconds(FRAMES - self.samples.len())));
-                }
-                unsafe {
-                    capture.0.Stop()?;
-                }
-                let Some(device) = headphones()? else {
-                    return Ok(Check::HeadphonesUnavailable);
-                };
-                let stream = Stream::open(&device, 2)?;
-                let output = unsafe { stream.0.GetService::<IAudioRenderClient>()? };
-                let sent = fill(&stream, &output, &self.samples, 0)?;
-                unsafe {
-                    stream.0.Start()?;
-                }
-                self.phase = Phase::Play(output, stream, sent);
-                self.start = Instant::now();
-                Ok(Check::Playing(seconds(FRAMES)))
-            }
-            Phase::Play(output, stream, sent) => {
-                if timeout {
-                    return Ok(Check::HeadphonesUnavailable);
-                }
-                *sent += fill(stream, output, &self.samples[*sent..], unsafe {
-                    stream.0.GetCurrentPadding()?
-                })?;
-                let pending = unsafe { stream.0.GetCurrentPadding()? } as usize;
-                let remaining = FRAMES - *sent + pending;
-                if remaining == 0 {
-                    Ok(result(&self.samples))
+                let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
+                self.input
+                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+                let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null();
+                let samples = if silent {
+                    None
                 } else {
-                    Ok(Check::Playing(seconds(remaining)))
-                }
+                    // Mono PCM remains readable until ReleaseBuffer below.
+                    Some(std::slice::from_raw_parts(
+                        data.cast::<i16>(),
+                        frames as usize,
+                    ))
+                };
+                let sent = self.forward(frames, samples);
+                self.input.ReleaseBuffer(frames)?;
+                sent?;
             }
         }
+        Ok(())
     }
-}
 
-fn seconds(frames: usize) -> f32 {
-    frames as f32 / RATE as f32
-}
-
-fn read_packets(input: &IAudioCaptureClient, samples: &mut Vec<i16>) -> Result<()> {
-    unsafe {
-        for _ in 0..32 {
-            if samples.len() == FRAMES || input.GetNextPacketSize()? == 0 {
-                break;
+    fn forward(&mut self, frames: u32, samples: Option<&[i16]>) -> Result<()> {
+        unsafe {
+            let queued = self.render.0.GetCurrentPadding()?;
+            let count = frames.min(self.capacity.saturating_sub(queued));
+            if count > 0 {
+                let out = self.output.GetBuffer(count)?;
+                let flags = if let Some(mono) = samples {
+                    // The render stream expects interleaved stereo 16-bit PCM.
+                    for (i, pair) in stereo_tail(mono, count as usize).enumerate() {
+                        out.cast::<[i16; 2]>().add(i).write(pair);
+                    }
+                    0
+                } else {
+                    AUDCLNT_BUFFERFLAGS_SILENT.0 as u32
+                };
+                self.output.ReleaseBuffer(count, flags)?;
+                #[cfg(test)]
+                SENT.fetch_add(count as usize, std::sync::atomic::Ordering::Relaxed);
             }
-            let (mut data, mut frames, mut flags) = (std::ptr::null_mut(), 0, 0);
-            input.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
-            let count = (frames as usize).min(FRAMES - samples.len());
-            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                samples.resize(samples.len() + count, 0);
-            } else {
-                // The negotiated capture format is mono 16-bit PCM.
-                samples.extend_from_slice(std::slice::from_raw_parts(data.cast::<i16>(), count));
+            if !self.playing && queued + count >= self.capacity / 2 {
+                self.render.0.Start()?;
+                self.playing = true;
             }
-            input.ReleaseBuffer(frames)?;
         }
-    }
-    Ok(())
-}
-
-fn fill(
-    stream: &Stream,
-    output: &IAudioRenderClient,
-    samples: &[i16],
-    padding: u32,
-) -> Result<usize> {
-    unsafe {
-        let count = samples
-            .len()
-            .min(stream.0.GetBufferSize()?.saturating_sub(padding) as usize);
-        if count > 0 {
-            let data = output.GetBuffer(count as u32)?;
-            // WASAPI owns the writable interleaved stereo buffer until ReleaseBuffer.
-            let stereo = std::slice::from_raw_parts_mut(data.cast::<[i16; 2]>(), count);
-            duplicate_channels(&samples[..count], stereo);
-            output.ReleaseBuffer(count as u32, 0)?;
-        }
-        Ok(count)
+        Ok(())
     }
 }
 
-fn duplicate_channels(mono: &[i16], stereo: &mut [[i16; 2]]) {
-    for (frame, &value) in stereo.iter_mut().zip(mono) {
-        *frame = [value, value];
-    }
-}
-
-fn result(samples: &[i16]) -> Check {
-    match samples.iter().map(|v| v.unsigned_abs()).max() {
-        Some(peak) if peak >= 33 => Check::Signal(peak as f32 / 32768.),
-        Some(_) => Check::Quiet,
-        None => Check::Failed,
-    }
+fn stereo_tail(mono: &[i16], count: usize) -> impl Iterator<Item = [i16; 2]> + '_ {
+    mono[mono.len().saturating_sub(count)..]
+        .iter()
+        .map(|&v| [v, v])
 }
 
 pub(super) fn update(
     probe: &mut Option<Probe>,
     device: Option<&Device>,
     action: Action,
-    visible: bool,
     status: &Status,
 ) -> Option<Check> {
     if action == Action::StopCheck {
         *probe = None;
         return Some(Check::Idle);
     }
-    let starting = action == Action::StartCheck;
-    if !starting && probe.is_none() {
+    let active = device.filter(|_| matches!(status, Status::Active(r) if !r.muted));
+    if let Some(p) = probe {
+        if active.is_none_or(|d| d.device != p.device) {
+            *probe = None;
+            return Some(Check::Idle);
+        }
         return None;
     }
-    let state = match (device, status) {
-        (Some(d), Status::Active(r)) if visible && !r.muted => {
-            if starting {
-                *probe = None;
-                if !matches!(headphones(), Ok(Some(_))) {
-                    return Some(Check::HeadphonesUnavailable);
-                }
-                *probe = Probe::start(&d.device).ok();
-            }
-            match probe {
-                Some(p) if p.device == d.device => p.poll().unwrap_or(Check::Failed),
-                _ => Check::Failed,
-            }
-        }
-        _ => Check::Idle,
-    };
-    if !matches!(state, Check::Listening(_) | Check::Playing(_)) {
-        *probe = None;
+    if action != Action::StartCheck {
+        return None;
     }
-    Some(state)
+    let device = active?;
+    let Ok(Some(headset)) = headphones() else {
+        return Some(Check::HeadphonesUnavailable);
+    };
+    *probe = Probe::start(&device.device, &headset).ok();
+    Some(if probe.is_some() {
+        Check::Monitoring
+    } else {
+        Check::Failed
+    })
 }
 
 #[test]
-fn playback_preserves_both_channels_and_level() {
-    let mut stereo = [[0; 2]; 4];
-    duplicate_channels(&[i16::MIN, -7, 0, i16::MAX], &mut stereo);
-    assert_eq!(stereo, [[i16::MIN; 2], [-7; 2], [0; 2], [i16::MAX; 2]]);
+fn live_stereo_keeps_level_and_discards_backlog() {
+    let mono = [i16::MIN, -7, 0, i16::MAX];
+    assert_eq!(
+        stereo_tail(&mono, 4).collect::<Vec<_>>(),
+        [[i16::MIN; 2], [-7; 2], [0; 2], [i16::MAX; 2]]
+    );
+    assert_eq!(
+        stereo_tail(&mono, 2).collect::<Vec<_>>(),
+        [[0; 2], [i16::MAX; 2]]
+    );
+    assert_eq!(stereo_tail(&mono, 0).count(), 0);
 }
 
 #[test]
-fn distinguish_silence_from_capture_failure() {
-    assert_eq!(result(&[]), Check::Failed);
-    assert_eq!(result(&[0, -32, 12]), Check::Quiet);
-    assert_eq!(result(&[0, i16::MIN]), Check::Signal(1.));
-    assert_eq!(seconds(FRAMES), 5.);
-}
-
-#[test]
-#[ignore = "records five seconds from Q6T and plays once through HATOR"]
+#[ignore = "routes Q6T live to HATOR for seven seconds"]
 fn live_check() {
     let mic = Client::start(Default::default());
     mic.tx.send(Action::StartCheck).unwrap();
-    let mut played = false;
-    for _ in 0..65 {
+    for _ in 0..35 {
         std::thread::sleep(Duration::from_millis(200));
-        let state = mic.check();
-        match state {
-            Check::Playing(_) => played = true,
-            Check::Listening(_) => assert!(!played),
-            Check::Signal(_) | Check::Quiet => {
-                assert!(played);
-                return;
-            }
-            _ => panic!("{state:?}"),
-        }
+        assert_eq!(mic.check(), Check::Monitoring);
         mic.tx.send(Action::Meter).unwrap();
     }
-    panic!("check did not finish");
+    mic.tx.send(Action::StopCheck).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(mic.check(), Check::Idle);
+    let sent = SENT.load(std::sync::atomic::Ordering::Relaxed);
+    println!("Rendered {sent} stereo frames");
+    assert!(sent > RATE * 6);
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(SENT.load(std::sync::atomic::Ordering::Relaxed), sent);
 }

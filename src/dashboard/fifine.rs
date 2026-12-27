@@ -41,7 +41,7 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
     };
     device_columns(
         ui,
-        |ui| models::mic(ui, reading, matches!(check, Check::Listening(_))),
+        |ui| models::mic(ui, reading, check == Check::Monitoring),
         |ui| {
             if let Status::Active(r) = s {
                 if Instant::now() >= *next {
@@ -94,15 +94,12 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
             });
         },
     );
-    if back {
-        send(Action::StopCheck);
-    }
     back
 }
 
 fn sound_check(ui: &mut Ui, check: Check, muted: bool, send: impl Fn(Action)) {
     ui.set_width(ui.available_width());
-    let running = matches!(check, Check::Listening(_) | Check::Playing(_));
+    let running = check == Check::Monitoring;
     ui.horizontal_wrapped(|ui| {
         let label = if running {
             "Остановить"
@@ -129,50 +126,26 @@ fn sound_check(ui: &mut Ui, check: Check, muted: bool, send: impl Fn(Action)) {
         } else {
             match check {
                 Check::Idle => {
-                    ui.label("Скажи несколько слов после запуска");
+                    ui.label("Слушать микрофон в HATOR");
                 }
-                Check::Listening(left) => {
-                    ui.colored_label(
-                        SUN,
-                        format!("Запись · говори в микрофон · {:.0} с", left.ceil()),
-                    );
-                }
-                Check::Playing(left) => {
-                    ui.colored_label(
-                        READY,
-                        format!("Воспроизведение · HATOR · {:.0} с", left.ceil()),
-                    );
+                Check::Monitoring => {
+                    ui.colored_label(READY, "Fifine Q6T → HATOR");
                 }
                 Check::HeadphonesUnavailable => {
                     ui.colored_label(OFF, "Подключи HATOR и включи звук");
                 }
-                Check::Signal(peak) => {
-                    ui.colored_label(
-                        READY,
-                        format!("Сигнал есть · пик {:.1} dBFS", 20. * peak.log10()),
-                    );
-                }
-                Check::Quiet => {
-                    ui.colored_label(SUN, "Слабый сигнал · ниже −60 dBFS");
-                }
                 Check::Failed => {
-                    ui.colored_label(OFF, "Ошибка записи или воспроизведения");
+                    ui.colored_label(OFF, "Не удалось передать звук в HATOR");
                 }
             }
         }
     });
     ui.add_space(5.);
-    if let Check::Listening(left) | Check::Playing(left) = check {
-        ui.add(
-            egui::ProgressBar::new(1. - left / 5.)
-                .fill(READY)
-                .desired_height(5.),
-        );
-    } else if check == Check::Failed && !muted {
-        ui.label("Проверь доступ к микрофону в Windows и подключение наушников HATOR.");
+    ui.small(if running {
+        "При выходе со страницы прослушивание остановится."
     } else {
-        ui.small("5 с записи → прослушивание в HATOR · без сохранения на диск");
-    }
+        "Прямой звук в наушниках · без записи"
+    });
 }
 
 fn controls(ui: &mut Ui, r: microphone::Reading, send: impl Fn(Action)) {

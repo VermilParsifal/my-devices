@@ -82,7 +82,7 @@ impl Client {
             let mut mic = None;
             let mut fast_until = Instant::now();
             let mut action = Action::Refresh;
-            loop {
+            'worker: loop {
                 if matches!(action, Action::Meter | Action::StartCheck) {
                     fast_until = Instant::now() + Duration::from_millis(500);
                 }
@@ -94,7 +94,7 @@ impl Client {
                         Status::Error
                     }
                 };
-                let next = check::update(&mut probe, mic.as_ref(), action, fast, &status);
+                let next = check::update(&mut probe, mic.as_ref(), action, &status);
                 if let Some(value) = next {
                     *check.lock().unwrap() = value;
                     ctx.request_repaint();
@@ -112,17 +112,31 @@ impl Client {
                 }
                 let interval = if mic.is_none() {
                     1500
-                } else if probe.is_some() {
-                    25
                 } else if fast {
                     65
                 } else {
                     400
                 };
-                action = match rx.recv_timeout(Duration::from_millis(interval)) {
-                    Ok(a) => a,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                    _ => Action::Refresh,
+                // Service audio independently of the much slower endpoint/UI refresh.
+                let deadline = Instant::now() + Duration::from_millis(interval);
+                action = loop {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    let wait = if let Some(p) = &mut probe {
+                        if p.pump().is_err() {
+                            probe = None;
+                            *check.lock().unwrap() = Check::Failed;
+                            ctx.request_repaint();
+                        }
+                        remaining.min(Duration::from_millis(8))
+                    } else {
+                        remaining
+                    };
+                    match rx.recv_timeout(wait) {
+                        Ok(a) => break a,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break 'worker,
+                        _ if Instant::now() >= deadline => break Action::Refresh,
+                        _ => {}
+                    }
                 };
             }
             drop(probe);
