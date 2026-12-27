@@ -12,6 +12,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 use crate::monitors::{Command, WHEEL_STEP};
+use crate::panel::WheelTarget;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
 const SET_ENABLED: u32 = WM_APP + 2;
@@ -126,6 +127,8 @@ struct State {
     headset: Option<crate::headset::Watch>,
     panel: crate::panel::Panel,
     remainder: i32,
+    target: Option<WheelTarget>,
+    volume_tx: Sender<i32>,
 }
 
 thread_local! {
@@ -151,6 +154,14 @@ fn create_window(
             return null_mut();
         }
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
+        // Never block the low-level mouse hook on Windows audio calls.
+        let (volume_tx, volume_rx) = mpsc::channel();
+        thread::spawn(move || {
+            use crate::headset::audio::{Change, update};
+            while let Ok(steps) = volume_rx.recv() {
+                let _ = update(false, Change::Step(steps));
+            }
+        });
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(State {
                 context,
@@ -166,6 +177,8 @@ fn create_window(
                 shared: Some(shared),
                 panel: Default::default(),
                 remainder: 0,
+                target: None,
+                volume_tx,
             })
         });
         let window = CreateWindowExW(
@@ -275,18 +288,30 @@ impl State {
         let inside = self.rect.is_some_and(|rect| {
             (rect.left..rect.right).contains(&point.x) && (rect.top..rect.bottom).contains(&point.y)
         });
-        if !inside && !self.panel.contains(point) {
+        let target = if inside {
+            Some(WheelTarget::Brightness)
+        } else {
+            self.panel.wheel_target(point)
+        };
+        self.route_wheel(target, delta)
+    }
+    fn route_wheel(&mut self, target: Option<WheelTarget>, delta: i32) -> bool {
+        if self.target != target {
             self.remainder = 0;
-            return false;
+            self.target = target;
         }
+        let Some(target) = target else { return false };
         self.remainder += delta;
         let detents = self.remainder / WHEEL_DELTA as i32;
         self.remainder %= WHEEL_DELTA as i32;
         detents == 0
-            || self
-                .monitor_tx
-                .send(Command::Step(detents * WHEEL_STEP))
-                .is_ok()
+            || match target {
+                WheelTarget::Brightness => self
+                    .monitor_tx
+                    .send(Command::Step(detents * WHEEL_STEP))
+                    .is_ok(),
+                WheelTarget::Volume => self.volume_tx.send(detents).is_ok(),
+            }
     }
 }
 
@@ -481,6 +506,7 @@ mod tests {
 
     #[test]
     fn wheel_accumulates_only_over_the_icon() {
+        let (volume_tx, volume) = mpsc::channel();
         let (event_tx, _) = mpsc::channel();
         let (monitor_tx, commands) = mpsc::channel();
         let mut state = State {
@@ -502,9 +528,17 @@ mod tests {
             }),
             panel: Default::default(),
             remainder: 0,
+            target: None,
+            volume_tx,
         };
         let icon = POINT { x: 30, y: 80 };
         let outside = POINT { x: 40, y: 80 };
+        assert!(state.wheel(icon, 60));
+        assert!(state.route_wheel(Some(WheelTarget::Volume), 60));
+        assert!(volume.try_recv().is_err());
+        assert!(state.route_wheel(Some(WheelTarget::Volume), 180));
+        assert_eq!(volume.try_recv().unwrap(), 2);
+        assert!(commands.try_recv().is_err());
 
         assert!(state.wheel(icon, 60));
         assert!(!state.wheel(outside, 120));

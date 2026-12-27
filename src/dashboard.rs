@@ -291,14 +291,14 @@ impl Dashboard {
                 sun(ui.painter(), rect.center(), 5.0, SUN);
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new("Панель задач · 8BitDo и яркость")
+                        RichText::new("Панель задач · 8BitDo, HATOR и яркость")
                             .strong()
                             .color(TEXT),
                     );
                     let note = match (self.tray_requested, self.tray_visible, self.tray_wheel) {
                         (false, _, _) => "Плашка и значок выключены",
                         (true, true, true) => {
-                            "Колесо над плашкой или значком меняет яркость трёх мониторов на 5%"
+                            "Колесо над наушниками меняет громкость HATOR на 2%, над солнцем — яркость на 5%"
                         }
                         (true, true, false) => "Значок активен. Колесо недоступно в этой сессии",
                         (true, false, _) => "Значок пока недоступен",

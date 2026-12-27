@@ -21,6 +21,7 @@ pub enum State {
 pub enum Change {
     Read,
     Volume(f32),
+    Step(i32),
     Mute(bool),
     Channel(u32, f32),
 }
@@ -54,6 +55,10 @@ unsafe fn endpoint(flow: EDataFlow, change: Change) -> Result<State> {
             match change {
                 Change::Read => {}
                 Change::Volume(v) => vol.SetMasterVolumeLevelScalar(v, null())?,
+                Change::Step(n) => {
+                    let v = vol.GetMasterVolumeLevelScalar()?;
+                    vol.SetMasterVolumeLevelScalar((v + n as f32 * 0.02).clamp(0., 1.), null())?;
+                }
                 Change::Mute(m) => vol.SetMute(m, null())?,
                 Change::Channel(i, v) => vol.SetChannelVolumeLevelScalar(i, v, null())?,
             }

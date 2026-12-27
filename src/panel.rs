@@ -12,6 +12,28 @@ use windows_sys::core::w;
 const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
 const KEY: u32 = 0xff00ff;
 const WIDTH: i32 = 182;
+const HEADSET_DIVIDER: i32 = 75;
+const SUN_DIVIDER: i32 = 150;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WheelTarget {
+    Volume,
+    Brightness,
+}
+
+fn scaled(x: i32, width: i32) -> i32 {
+    (x * width + WIDTH / 2) / WIDTH
+}
+fn zone(x: i32, width: i32) -> Option<WheelTarget> {
+    let px = |n| scaled(n, width);
+    if (px(HEADSET_DIVIDER + 1)..px(SUN_DIVIDER)).contains(&x) {
+        Some(WheelTarget::Volume)
+    } else if (px(SUN_DIVIDER + 1)..width).contains(&x) {
+        Some(WheelTarget::Brightness)
+    } else {
+        None
+    }
+}
 
 thread_local! {
     static PHASE:Cell<gamepad::BridgePhase>=const{Cell::new(gamepad::BridgePhase::WaitingController)};
@@ -33,13 +55,13 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 impl Panel {
-    pub fn contains(&self, point: POINT) -> bool {
-        self.placement.is_some()
-            && bounds(self.hwnd).is_some_and(|r| {
-                (r.left..r.right).contains(&point.x)
-                    && (r.top..r.bottom).contains(&point.y)
-                    && unsafe { WindowFromPoint(point) == self.hwnd }
-            })
+    pub fn wheel_target(&self, point: POINT) -> Option<WheelTarget> {
+        self.placement?;
+        let r = bounds(self.hwnd)?;
+        if !(r.top..r.bottom).contains(&point.y) || unsafe { WindowFromPoint(point) != self.hwnd } {
+            return None;
+        }
+        zone(point.x - r.left, r.right - r.left)
     }
 
     pub fn remove(&mut self) {
@@ -205,7 +227,7 @@ fn paint(hwnd: HWND) {
         let dc = BeginPaint(hwnd, &mut ps);
         let mut r: RECT = zeroed();
         GetClientRect(hwnd, &mut r);
-        let px = |n: i32| (n * r.right + WIDTH / 2) / WIDTH;
+        let px = |n: i32| scaled(n, r.right);
         let saved = SaveDC(dc);
         let brush = GetStockObject(DC_BRUSH);
         SelectObject(dc, brush);
@@ -291,7 +313,7 @@ fn paint(hwnd: HWND) {
             &label(headset),
         );
         SetDCBrushColor(dc, 0x594837);
-        for x in [75, 150] {
+        for x in [HEADSET_DIVIDER, SUN_DIVIDER] {
             FillRect(
                 dc,
                 &RECT {
@@ -356,8 +378,34 @@ fn taskbar_hit_test() {
         x: rect.left + (rect.right - rect.left) * x / WIDTH,
         y: (rect.top + rect.bottom) / 2,
     });
-    let hit = points.map(|point| panel.contains(point));
+    let hit = points.map(|point| panel.wheel_target(point));
     panel.remove();
-    assert_eq!(hit, [true; 3]);
-    assert!(!panel.contains(points[0]));
+    assert_eq!(
+        hit,
+        [
+            None,
+            Some(WheelTarget::Volume),
+            Some(WheelTarget::Brightness)
+        ]
+    );
+    assert_eq!(panel.wheel_target(points[1]), None);
+}
+
+#[test]
+fn wheel_zones_follow_dividers() {
+    use WheelTarget::*;
+    for width in [182, 228, 273, 364] {
+        assert_eq!(
+            [35, 75, 90, 130, 150, 165, 182].map(|x| zone(scaled(x, width), width)),
+            [
+                None,
+                None,
+                Some(Volume),
+                Some(Volume),
+                None,
+                Some(Brightness),
+                None
+            ]
+        );
+    }
 }
