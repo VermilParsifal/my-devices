@@ -431,86 +431,96 @@ struct ChargeTrend {
     last_sample: Option<Instant>,
     full_since: Option<Instant>,
     peak: u8,
-    first_rise: Option<Instant>,
+    // Baseline before a jump and number of consecutive elevated reports.
+    rising: Option<(u8, u8)>,
+    dip_since: Option<Instant>,
     samples: [u8; 5],
     last_rise: Option<Instant>,
     plugged: bool,
 }
 impl ChargeTrend {
+    fn median(&self) -> u8 {
+        let mut sorted = self.samples;
+        sorted.sort_unstable();
+        sorted[2]
+    }
+
     fn observe(&mut self, percent: u8, now: Instant) -> bool {
         if self
             .last_sample
-            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(60))
+            .is_none_or(|t| now.duration_since(t) > Duration::from_secs(60))
         {
-            *self = Self::default();
-        }
-        self.last_sample = Some(now);
-        let previous = self.previous.replace(percent);
-        if percent != 100 {
-            self.full_since = None;
-        } else if now.duration_since(*self.full_since.get_or_insert(now)) >= Duration::from_secs(60)
-        {
-            // Startup with the charger already connected has no upward edge.
-            self.plugged = true;
-            self.peak = 100;
-            self.last_rise = Some(now);
+            *self = Self {
+                samples: [percent; 5],
+                ..Self::default()
+            };
         }
         if self
-            .last_rise
-            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(240))
+            .last_sample
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(3))
         {
-            self.first_rise = None;
-            self.last_rise = None;
-            self.plugged = false;
+            self.rising = None;
+            self.full_since = None;
+            self.dip_since = None;
         }
-        if let Some(old) = previous {
-            // External power on this receiver can alternate between 99 and 100.
-            // A single initial 100 is not evidence of a connected charger.
-            if percent.saturating_sub(old) >= POWER_JUMP || (percent == 100 && old < 100) {
+        self.last_sample = Some(now);
+        let previous = self.previous.replace(percent).unwrap_or(percent);
+        let baseline = self.median();
+        self.samples.rotate_left(1);
+        self.samples[4] = percent;
+        let level = self.median();
+
+        let full = if percent == 100 {
+            now.duration_since(*self.full_since.get_or_insert(now)) >= Duration::from_secs(60)
+        } else {
+            self.full_since = None;
+            false
+        };
+        if !self.plugged {
+            // Ignore isolated spikes and rebounds after an unusually low report.
+            let (base, count) = self.rising.unwrap_or((baseline.max(previous), 0));
+            self.rising = (percent.saturating_sub(base) >= POWER_JUMP).then_some((base, count + 1));
+            if full || self.rising.is_some_and(|(_, n)| n >= 3) {
                 self.plugged = true;
-                self.peak = percent;
-                self.last_rise = Some(now);
-            } else if (self.plugged && self.peak.saturating_sub(percent) >= POWER_JUMP)
-                || (percent < old && !self.plugged)
-            {
-                self.first_rise = None;
-                self.last_rise = None;
-                self.plugged = false;
-            } else if percent > old {
-                // On unplug the reading briefly undershoots (88 -> 90 -> 91).
-                // Only trust smaller increases when spread out over time.
-                let since = *self.first_rise.get_or_insert(now);
-                if !self.plugged && now.duration_since(since) >= Duration::from_secs(8) {
-                    self.plugged = true;
-                    self.peak = percent;
-                }
-                self.peak = self.peak.max(percent);
+                self.rising = None;
+                self.peak = level;
                 self.last_rise = Some(now);
             }
+            return self.plugged;
+        }
+
+        if level > self.peak || full {
+            self.peak = level;
+            self.last_rise = Some(now);
+        }
+        // A real unplug can give only a slight, sustained dip. A lone
+        // 100% spike should not raise the reference point.
+        let sustained_dip = if percent < self.peak {
+            now.duration_since(*self.dip_since.get_or_insert(now)) >= Duration::from_secs(10)
+        } else {
+            self.dip_since = None;
+            false
+        };
+        let stale = self
+            .last_rise
+            .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(240));
+        if self.peak.saturating_sub(percent) >= POWER_JUMP
+            || self.peak.saturating_sub(level) >= 2
+            || sustained_dip
+            || stale
+        {
+            self.plugged = false;
+            self.dip_since = None;
+            self.last_rise = None;
         }
         self.plugged
     }
+
     fn update(&mut self, power: &mut Power) {
         match power {
             Power::Level(b) => {
-                let now = Instant::now();
-                let reset = self
-                    .last_sample
-                    .is_none_or(|t| now.duration_since(t) > Duration::from_secs(60))
-                    || self
-                        .previous
-                        .is_some_and(|v| v.abs_diff(b.percent) >= POWER_JUMP);
-                let was_plugged = self.plugged;
-                b.charging = self.observe(b.percent, now);
-                if reset || was_plugged != b.charging {
-                    self.samples.fill(b.percent);
-                } else {
-                    self.samples.rotate_left(1);
-                    self.samples[4] = b.percent;
-                    let mut sorted = self.samples;
-                    sorted.sort_unstable();
-                    b.percent = sorted[2];
-                }
+                b.charging = self.observe(b.percent, Instant::now());
+                b.percent = self.median();
             }
             Power::ChargingWithoutLevel => *self = Self::default(),
         }
@@ -903,38 +913,59 @@ fn g61_power_type_distinguishes_status_from_percentage() {
     assert_eq!(report(0x10, 0), None);
 }
 #[test]
-fn pulsar_external_power_jumps_are_immediate_and_resist_jitter() {
-    let mut t = ChargeTrend::default();
-    for (percent, expected) in [
-        (85, false),
-        (95, true),
-        (97, true),
-        (98, true),
-        (97, true),
-        (99, true),
-        (88, false),
-        (87, false),
-    ] {
-        assert_eq!(t.observe(percent, Instant::now()), expected);
+fn pulsar_rejects_noise_and_short_spikes() {
+    let mut trend = ChargeTrend::default();
+    let t = Instant::now();
+    for (i, percent) in [
+        90, 91, 90, 91, 91, 92, 91, 99, 100, 91, 90, 89, 90, 82, 90, 91, 90, 91,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!trend.observe(percent, t + Duration::from_secs(i as u64)));
+    }
+    let mut trend = ChargeTrend::default();
+    for i in 0..130 {
+        assert!(!trend.observe(99 + (i % 2) as u8, t + Duration::from_secs(i)));
     }
 }
 #[test]
-fn pulsar_charge_trend_requires_growth_and_expires() {
+fn pulsar_slow_growth_does_not_trigger_charging() {
     let t = Instant::now();
     let mut trend = ChargeTrend::default();
-    for (sec, level, expected) in [
-        (0, 72, false),
-        (6, 84, true),
-        (12, 86, true),
-        (18, 86, true),
-        (24, 76, false),
-        (30, 77, false),
-        (90, 78, true),
-        (330, 78, false),
-        (340, 99, true),
-        (350, 100, true),
-    ] {
-        assert_eq!(trend.observe(level, t + Duration::from_secs(sec)), expected);
+    for sec in 0..100 {
+        assert!(!trend.observe(89 + (sec / 10) as u8, t + Duration::from_secs(sec)));
+    }
+}
+#[test]
+fn pulsar_small_dip_requires_confirmation() {
+    let t = Instant::now();
+    for drop in [1, 2] {
+        let mut trend = ChargeTrend::default();
+        for (i, level) in [80, 90, 90, 90, 89, 90, 89, 90].into_iter().enumerate() {
+            assert_eq!(
+                trend.observe(level, t + Duration::from_secs(i as u64)),
+                i >= 3
+            );
+        }
+        for sec in 8..=20 {
+            assert_eq!(
+                trend.observe(90 - drop, t + Duration::from_secs(sec)),
+                sec < if drop == 1 { 18 } else { 10 }
+            );
+        }
+    }
+}
+#[test]
+fn pulsar_stable_partial_charge_expires() {
+    let t = Instant::now();
+    let mut trend = ChargeTrend::default();
+    trend.observe(80, t);
+    for sec in 1..=245 {
+        assert_eq!(
+            trend.observe(91, t + Duration::from_secs(sec)),
+            (3..243).contains(&sec)
+        );
     }
 }
 #[test]
@@ -947,32 +978,6 @@ fn pulsar_continuous_full_charge_without_a_rising_edge() {
     assert!(trend.observe(99, t + Duration::from_secs(361)));
     assert!(!trend.observe(90, t + Duration::from_secs(362)));
     assert!(!trend.observe(100, t + Duration::from_secs(500)));
-}
-#[test]
-fn pulsar_full_charge_jitter_and_unplug() {
-    let mut trend = ChargeTrend::default();
-    let t = Instant::now();
-    for (i, (level, expected)) in [
-        (100, false),
-        (99, false),
-        (100, true),
-        (99, true),
-        (100, true),
-        (98, true),
-        (96, true),
-        (95, false),
-        (85, false),
-        (100, true),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        assert_eq!(
-            trend.observe(level, t + Duration::from_secs(i as u64)),
-            expected
-        );
-    }
-    assert!(!trend.observe(99, t + Duration::from_secs(75)));
 }
 #[test]
 fn pulsar_live_trace_filters_noise_but_keeps_power_edges() {
@@ -988,10 +993,10 @@ fn pulsar_live_trace_filters_noise_but_keeps_power_edges() {
                 charging: false,
             });
             trend.update(&mut p);
-            assert_eq!(p.charging(), connected);
+            assert_eq!(p.charging(), connected && i >= 2);
             let Power::Level(b) = p else { unreachable!() };
-            if i == 0 {
-                assert_eq!(b.percent, percent);
+            if i == 2 && connected {
+                assert_eq!(b.percent, 98);
             }
             if percent == 92 || percent == 100 {
                 assert_ne!(b.percent, percent);
