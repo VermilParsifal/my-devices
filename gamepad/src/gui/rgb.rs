@@ -1,5 +1,5 @@
 use super::*;
-use crate::lighting::{self, Preset, Request, Rgb, Snapshot};
+use crate::lighting::{self, Preset, Profile, Request, Rgb, Snapshot};
 
 const EFFECTS: [&str; 4] = ["След", "Огонь", "24 LED", "Выкл."];
 type Library = [Option<Preset>; 3];
@@ -14,6 +14,8 @@ pub(super) struct Editor {
     dirty: [bool; 3],
     selected: usize,
     slot: usize,
+    new_names: [String; 3],
+    sources: [Option<usize>; 3],
     effect: usize,
     pixel: usize,
     loaded: bool,
@@ -48,7 +50,7 @@ impl Editor {
                 ui.ctx().request_repaint_after(Duration::from_millis(70));
                 return;
             }
-            Err(_) => Err("Операция RGB прервана".to_owned()),
+            Err(_) => Err("Обмен с геймпадом прерван".to_owned()),
         };
         self.pending = None;
         self.error = result.is_err();
@@ -74,6 +76,7 @@ impl Editor {
     pub fn show(&mut self, ui: &mut egui::Ui, xinput: bool) {
         if !self.loaded {
             self.loaded = true;
+            self.new_names = std::array::from_fn(|i| format!("Профиль {}", i + 1));
             if let Ok(data) = std::fs::read(path()) {
                 match serde_json::from_slice::<Library>(&data) {
                     Ok(lib) => {
@@ -281,8 +284,76 @@ impl Editor {
                         );
                     }
                 });
+            } else if s.disabled(slot) {
+                ui.label("Профиль выключен. Его настройки сохранены.");
+                if ui
+                    .button(format!("Включить профиль {}", slot + 1))
+                    .clicked()
+                {
+                    self.start(
+                        Request::Create(Box::new(s.clone()), slot, Profile::Enable),
+                        format!("Профиль {} включён", slot + 1),
+                    );
+                }
             } else {
-                ui.colored_label(ACCENT_AMBER,"Слот не активен. Создай или включи профиль в Ultimate Software V2 и нажми «Прочитать».");
+                let name = &mut self.new_names[slot];
+                let source = &mut self.sources[slot];
+                ui.horizontal(|ui| {
+                    ui.label("Имя профиля");
+                    ui.add(
+                        egui::TextEdit::singleline(name)
+                            .char_limit(16)
+                            .desired_width(180.),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(source, None, "Стандартные настройки");
+                    for k in 0..3 {
+                        if s.enabled(k) {
+                            ui.selectable_value(source, Some(k), format!("Копия слота {}", k + 1));
+                        }
+                    }
+                });
+                let valid_source = match *source {
+                    Some(k) if s.enabled(k) => {
+                        ui.small(format!(
+                            "Из «{}» скопируются настройки, назначения, макросы и RGB.",
+                            s.name(k)
+                        ));
+                        true
+                    }
+                    Some(_) => {
+                        ui.colored_label(ACCENT_AMBER, "Выбери доступный источник.");
+                        false
+                    }
+                    None => {
+                        ui.small("Стандартные кнопки, вибрация и RGB. Без макросов.");
+                        true
+                    }
+                };
+                ui.small("Цвета из редактора можно записать отдельно после создания.");
+                let valid_name = !name.trim().is_empty()
+                    && name.trim().encode_utf16().count() <= 16
+                    && !name.chars().any(char::is_control);
+                if !valid_name {
+                    ui.colored_label(ACCENT_AMBER, "Введи имя до 16 символов UTF-16.");
+                }
+                if ui
+                    .add_enabled(
+                        valid_name && valid_source,
+                        egui::Button::new(format!("Создать профиль в слоте {}", slot + 1)),
+                    )
+                    .clicked()
+                {
+                    let profile = Profile::New {
+                        name: name.trim().to_owned(),
+                        source: *source,
+                    };
+                    self.start(
+                        Request::Create(Box::new(s.clone()), slot, profile),
+                        format!("Профиль в слоте {} создан и проверен", slot + 1),
+                    );
+                }
             }
         } else {
             ui.weak("Переключи геймпад в XInput для записи в аппаратный профиль.");

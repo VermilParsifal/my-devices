@@ -1,5 +1,7 @@
 //! Ultimate 2 Wireless config reports. Layout: https://github.com/MiguelSanzBr/8bitdo-ultimate2-linux/blob/main/docs/PROTOCOL.md
 mod port;
+mod profiles;
+pub use profiles::Profile;
 use serde::{Deserialize, Serialize};
 use std::{thread, time::Duration};
 
@@ -141,7 +143,7 @@ fn plan(
     p: &Preset,
 ) -> Result<(Record, Vec<std::ops::Range<usize>>), String> {
     if !before.enabled(slot) {
-        return Err("Сначала создай и включи профиль в Ultimate Software V2".into());
+        return Err("Сначала создай или включи профиль в выбранном слоте".into());
     }
     if !(1..=15).contains(&p.speed) {
         return Err("Скорость должна быть от 1 до 15".into());
@@ -175,13 +177,19 @@ fn save(dev: &mut impl Link, old: &Snapshot, slot: usize, p: &Preset) -> Result<
         return Err("Профиль изменился. Нажми «Прочитать» и проверь слот.".into());
     }
     let (next, spans) = plan(&fresh, slot, p)?;
+    apply(dev, &fresh, next, spans)
+}
+
+fn apply(
+    dev: &mut impl Link,
+    fresh: &Snapshot,
+    next: Record,
+    spans: Vec<std::ops::Range<usize>>,
+) -> Result<Snapshot, String> {
     if spans.is_empty() {
-        return Ok(fresh);
+        return Ok(fresh.clone());
     }
-    // Only issue partial writes within the selected LED blocks. Never write the
-    // profile header, checksums, active slot, mappings or macro storage.
-    let result = (|| -> Result<(), String> {
-        dev.exchange(frame(7, 0, 0, 0, &[]))?;
+    commit(dev, |dev| {
         for range in spans {
             for (i, chunk) in next[range.clone()].chunks(45).enumerate() {
                 let req = frame(1, 0, range.start + i * 45, chunk.len(), chunk);
@@ -189,10 +197,25 @@ fn save(dev: &mut impl Link, old: &Snapshot, slot: usize, p: &Preset) -> Result<
                 // This model acknowledges the accepted length. Only one request
                 // is outstanding and the full record is checked after commit.
                 if word(&r, 6) as usize != chunk.len() {
-                    return Err("Запись RGB не подтверждена".into());
+                    return Err("Запись настроек не подтверждена".into());
                 }
             }
         }
+        Ok(())
+    })?;
+    let after = read(dev)?;
+    if after.raw != next || after.theme != fresh.theme {
+        return Err("Проверка после записи не прошла. Прочитай профиль заново.".into());
+    }
+    Ok(after)
+}
+fn commit<D: Link>(
+    dev: &mut D,
+    write: impl FnOnce(&mut D) -> Result<(), String>,
+) -> Result<(), String> {
+    let result = (|| -> Result<(), String> {
+        dev.exchange(frame(7, 0, 0, 0, &[]))?;
+        write(dev)?;
         thread::sleep(Duration::from_millis(100));
         dev.exchange(frame(6, 0x123, 0, 0, &[]))?;
         Ok(())
@@ -203,16 +226,12 @@ fn save(dev: &mut impl Link, old: &Snapshot, slot: usize, p: &Preset) -> Result<
             "Не удалось возобновить ввод. Переподключи геймпад и проверь настройки.".into(),
         );
     }
-    result?;
-    let after = read(dev)?;
-    if after.raw != next || after.theme != fresh.theme {
-        return Err("Проверка после записи не прошла. Прочитай профиль заново.".into());
-    }
-    Ok(after)
+    result
 }
 pub enum Request {
     Read,
     Save(Box<Snapshot>, usize, Preset),
+    Create(Box<Snapshot>, usize, Profile),
     Theme(u8),
 }
 pub fn run(job: Request) -> Result<Snapshot, String> {
@@ -220,6 +239,7 @@ pub fn run(job: Request) -> Result<Snapshot, String> {
     match job {
         Request::Read => read(&mut dev),
         Request::Save(old, slot, p) => save(&mut dev, &old, slot, &p),
+        Request::Create(old, slot, profile) => profiles::create(&mut dev, &old, slot, profile),
         Request::Theme(t @ 2..=5) => {
             let mut snap = read(&mut dev)?;
             if snap.theme != t {
@@ -245,6 +265,8 @@ mod tests {
         commits: u8,
         fail: bool,
         corrupt: bool,
+        steps: Vec<u8>,
+        bad_steps: bool,
     }
     impl Mock {
         fn new() -> Self {
@@ -260,6 +282,8 @@ mod tests {
                 commits: 0,
                 fail: false,
                 corrupt: false,
+                steps: vec![0; 3 * 16384],
+                bad_steps: false,
             }
         }
     }
@@ -268,8 +292,33 @@ mod tests {
             let mut r = p;
             let off = word(&p, 14) as usize;
             let n = word(&p, 6) as usize;
-            assert!(n <= 45);
+            assert!(n <= 45 || word(&p, 2) == 0x104);
             match word(&p, 2) {
+                cmd @ (0x102..=0x104) => {
+                    assert_eq!(p[5], 3);
+                    let s = p[4] as usize;
+                    assert!(s < 3);
+                    let i = s * 16384 + off;
+                    if cmd == 0x102 {
+                        assert!(n <= 32);
+                        r[18..18 + n].copy_from_slice(&self.steps[i..i + n]);
+                        if self.bad_steps && s == 2 {
+                            r[18] ^= 1
+                        }
+                    } else {
+                        assert!(self.paused);
+                        assert_eq!(s, 2);
+                        if cmd == 0x104 {
+                            assert_eq!(n, 4096);
+                            assert_eq!(off % 4096, 0);
+                            self.steps[i..i + 4096].fill(0xff);
+                        } else {
+                            assert_eq!(n, 32);
+                            assert_eq!(word(&p, 8), crc(&p[18..50]));
+                            self.steps[i..i + n].copy_from_slice(&p[18..18 + n]);
+                        }
+                    }
+                }
                 2 => r[18..18 + n].copy_from_slice(&self.raw[off..off + n]),
                 0x41 => {
                     r[6] = 1;
@@ -298,6 +347,101 @@ mod tests {
             }
             Ok(r)
         }
+    }
+    #[test]
+    fn creates_only_empty_slot_and_checks_name_and_defaults() {
+        let mut dev = Mock::new();
+        dev.raw[4..8].fill(0xff);
+        let old = read(&mut dev).unwrap();
+        let new = |name: &str| Profile::New {
+            name: name.into(),
+            source: None,
+        };
+        for name in ["  ", "123456789012345😀", "a\0b"] {
+            assert!(profiles::create(&mut dev, &old, 1, new(name)).is_err());
+        }
+        assert!(profiles::create(&mut dev, &old, 0, new("A")).is_err());
+        dev.raw[224] ^= 1;
+        assert!(profiles::create(&mut dev, &old, 1, new("A")).is_err());
+        dev.raw[224] ^= 1;
+        assert!(dev.writes.is_empty());
+        let after = profiles::create(&mut dev, &old, 1, new("Игра 2")).unwrap();
+        assert_eq!(after.name(1), "Игра 2");
+        assert_eq!(after.active(), 3);
+        assert_eq!(dev.writes.last(), Some(&(4, 4)));
+        assert_eq!(&dev.raw[164..168], &[17, 128, 17, 128]);
+        assert_eq!(flag(&dev.raw, 320), 0x2000);
+        assert_eq!(after.preset(1).pixels, [[126, 50, 0]; 24]);
+        let allowed = [
+            4..8,
+            52..84,
+            128..140,
+            160..168,
+            184..192,
+            208..216,
+            316..408,
+            716..932,
+            1156..1164,
+            1184..1196,
+            1220..1232,
+            1260..1276,
+            1392..1492,
+        ];
+        for i in 0..SIZE {
+            if !allowed.iter().any(|r| r.contains(&i)) {
+                assert_eq!(dev.raw[i], old.raw[i]);
+            }
+        }
+    }
+    #[test]
+    fn disabled_profile_only_changes_flag() {
+        let mut dev = Mock::new();
+        dev.raw[..4].copy_from_slice(&0x20190000u32.to_le_bytes());
+        let old = read(&mut dev).unwrap();
+        assert!(profiles::create(
+            &mut dev,
+            &old,
+            0,
+            Profile::New {
+                name: "test".into(),
+                source: None
+            }
+        )
+        .is_err());
+        let after = profiles::create(&mut dev, &old, 0, Profile::Enable).unwrap();
+        assert!(after.enabled(0));
+        assert_eq!(dev.writes, [(0, 4)]);
+        assert_eq!(&after.raw[4..], &old.raw[4..]);
+    }
+    #[test]
+    fn copies_profile_with_separate_macro_data_before_enabling() {
+        let mut dev = Mock::new();
+        dev.raw[8..12].fill(0);
+        dev.raw[500..504].copy_from_slice(&ON.to_le_bytes());
+        dev.raw[504] = 2;
+        for i in 0..2 {
+            let pos = 508 + 52 * i;
+            dev.raw[pos + 34..pos + 36].copy_from_slice(&5u16.to_le_bytes());
+            dev.raw[pos + 36..pos + 38].copy_from_slice(&(i as u16 * 4096).to_le_bytes());
+            dev.steps[i * 4096..i * 4096 + 50].fill(77 + i as u8);
+        }
+        let old = read(&mut dev).unwrap();
+        let copy = || Profile::New {
+            name: "Копия".into(),
+            source: Some(0),
+        };
+        dev.bad_steps = true;
+        assert!(profiles::create(&mut dev, &old, 2, copy()).is_err());
+        assert_eq!(dev.raw, old.raw);
+        assert!(!dev.paused);
+        dev.bad_steps = false;
+        let after = profiles::create(&mut dev, &old, 2, copy()).unwrap();
+        assert_eq!(after.name(2), "Копия");
+        assert_eq!(&after.raw[932..1148], &old.raw[500..716]);
+        assert_eq!(&after.raw[408..500], &old.raw[224..316]);
+        assert_eq!(&dev.steps[32768..32818], &[77; 50]);
+        assert_eq!(&dev.steps[36864..36914], &[78; 50]);
+        assert_eq!(dev.writes.last(), Some(&(8, 4)));
     }
     #[test]
     fn only_selected_led_blocks_are_sent() {
