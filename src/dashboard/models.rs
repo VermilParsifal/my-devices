@@ -34,7 +34,7 @@ pub(super) fn artwork(ui: &mut Ui, name: &'static str, bytes: &'static [u8]) -> 
 fn level(peak: f32) -> f32 {
     ((20. * peak.max(0.000001).log10() + 60.) / 60.).clamp(0., 1.)
 }
-pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
+pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>, checking: bool) {
     ui.heading("Входной сигнал");
     let peak = reading.filter(|r| !r.muted).and_then(|r| r.peak);
     let value = peak.unwrap_or(0.);
@@ -90,7 +90,12 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
     } else if peak.is_none() {
         "Нет данных об уровне".into()
     } else if value <= 0. {
-        "Тишина".into()
+        if checking {
+            "Тишина"
+        } else {
+            "Нет активного сигнала"
+        }
+        .into()
     } else {
         format!("{:.1} dBFS", 20. * value.log10())
     };
@@ -162,7 +167,7 @@ fn meter_and_models() {
     assert!((level(0.03162278) - 0.5).abs() < 0.001);
     let ctx = Context::default();
     let mut output = ctx.run_ui(Default::default(), |ui| {
-        mic(ui, None);
+        mic(ui, None, false);
         headset(ui, None, None);
     });
     output.textures_delta.clear();

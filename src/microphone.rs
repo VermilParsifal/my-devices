@@ -1,4 +1,6 @@
-//! Core Audio control scoped to the Q6T capture endpoint. No recording stream.
+//! Core Audio control scoped to the Q6T capture endpoint. Shared input stream only during a user-requested check.
+mod check;
+pub use check::Check;
 use std::{
     ptr::null,
     sync::{Arc, Mutex, mpsc},
@@ -43,34 +45,46 @@ pub enum Action {
     Gain(f32),
     Refresh,
     Meter,
+    StartCheck,
+    StopCheck,
 }
 #[derive(Clone)]
 pub struct Client {
     pub tx: mpsc::Sender<Action>,
+    check: Arc<Mutex<Check>>,
     pub latest: Arc<Mutex<Status>>,
 }
 impl Client {
+    pub(crate) fn new(tx: mpsc::Sender<Action>) -> Self {
+        Self {
+            tx,
+            check: Default::default(),
+            latest: Default::default(),
+        }
+    }
+    pub fn check(&self) -> Check {
+        *self.check.lock().unwrap()
+    }
     pub fn status(&self) -> Status {
         *self.latest.lock().unwrap()
     }
     pub fn start(ctx: eframe::egui::Context) -> Self {
         let (tx, rx) = mpsc::channel();
-        let client = Self {
-            tx,
-            latest: Default::default(),
-        };
+        let client = Self::new(tx);
+        let check = client.check.clone();
         let latest = client.latest.clone();
         std::thread::spawn(move || {
             if unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err() {
                 *latest.lock().unwrap() = Status::Error;
                 return;
             }
+            let mut probe = None;
             let mut mic = None;
             let mut fast_until = Instant::now();
             let mut action = Action::Refresh;
             loop {
-                if action == Action::Meter {
-                    fast_until = Instant::now() + Duration::from_millis(300);
+                if matches!(action, Action::Meter | Action::StartCheck) {
+                    fast_until = Instant::now() + Duration::from_millis(500);
                 }
                 let fast = Instant::now() < fast_until;
                 let status = match process(&mut mic, action, fast) {
@@ -80,9 +94,17 @@ impl Client {
                         Status::Error
                     }
                 };
+                let next = check::update(&mut probe, mic.as_ref(), action, fast, &status);
+                if let Some(value) = next {
+                    *check.lock().unwrap() = value;
+                    ctx.request_repaint();
+                }
                 {
                     let mut old = latest.lock().unwrap();
                     if *old != status {
+                        if !matches!(status, Status::Active(r) if !r.muted) {
+                            *check.lock().unwrap() = Check::Idle;
+                        }
                         *old = status;
                         drop(old);
                         ctx.request_repaint();
@@ -101,6 +123,7 @@ impl Client {
                     _ => Action::Refresh,
                 };
             }
+            drop(probe);
             drop(mic);
             unsafe { CoUninitialize() }
         });
@@ -227,7 +250,7 @@ fn process(slot: &mut Option<Device>, action: Action, fast: bool) -> Result<Stat
             )?,
             Action::Level(p) => v.SetMasterVolumeLevelScalar(p.min(100) as f32 / 100., null())?,
             Action::Gain(db) => v.SetMasterVolumeLevel(db.clamp(d.range[0], d.range[1]), null())?,
-            Action::Refresh | Action::Meter => {}
+            Action::Refresh | Action::Meter | Action::StartCheck | Action::StopCheck => {}
         }
         let peak = if fast {
             d.meter.as_ref().and_then(|m| m.GetPeakValue().ok())

@@ -624,10 +624,7 @@ mod tests {
         let (tx, mic_rx) = mpsc::channel();
         let mut state = State {
             mouse: Default::default(),
-            mic: Client {
-                tx,
-                latest: Default::default(),
-            },
+            mic: Client::new(tx),
             preview_mic: false,
             owner: null_mut(),
             audio_poll: std::time::Instant::now(),
