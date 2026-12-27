@@ -1,4 +1,4 @@
-#include "common.h"
+#include "binding.h"
 HRESULT manage(const std::wstring &action)
 {
     if (action == L"status")
@@ -28,27 +28,17 @@ HRESULT manage(const std::wstring &action)
     const bool legacy = action == L"remove-legacy";
     if (action != L"install" && action != L"remove" && !legacy)
         return E_INVALIDARG;
-    ComPtr<IMFVirtualCamera> camera;
-    TRY(MFCreateVirtualCamera(MFVirtualCameraType_SoftwareCameraSource, MFVirtualCameraLifetime_System,
-                              MFVirtualCameraAccess_CurrentUser, legacy ? L"my-devices Camera" : title,
-                              id, nullptr, 0, &camera));
-    HRESULT hr;
-    if (action == L"remove" || legacy)
-        hr = camera->Remove();
-    else
+    if (legacy)
+        return virtualRegistration(nullptr, true);
+    if (action == L"remove")
     {
-        ComPtr<IMFActivate> a;
-        std::wstring link;
-        hr = findCamera(true, &a, link);
-        if (SUCCEEDED(hr))
-            hr = camera->SetString(clsid, link.c_str());
-        if (SUCCEEDED(hr))
-            hr = camera->AddDeviceSourceInfo(link.c_str());
-        if (SUCCEEDED(hr))
-            hr = camera->Start(nullptr);
+        TRY(virtualRegistration(nullptr));
+        return rememberBinding(L"disabled");
     }
-    camera->Shutdown();
-    return hr;
+    ComPtr<IMFActivate> a;
+    std::wstring link;
+    TRY(findCamera(true, &a, link));
+    return rebind(link, true);
 }
 int wmain(int argc, wchar_t **argv)
 {

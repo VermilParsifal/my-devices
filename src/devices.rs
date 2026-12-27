@@ -159,7 +159,9 @@ pub const DEVICES: &[Device] = &[
 ];
 
 pub fn scan() -> Vec<Presence> {
-    let ids = connected_ids();
+    scan_ids(connected_ids())
+}
+fn scan_ids(ids: Option<Vec<String>>) -> Vec<Presence> {
     DEVICES
         .iter()
         .map(|device| {
@@ -272,4 +274,58 @@ pub fn from_wide(data: &[u16]) -> String {
         .position(|value| *value == 0)
         .unwrap_or(data.len());
     String::from_utf16_lossy(&data[..len])
+}
+
+#[test]
+fn peripheral_detection_ignores_port_suffix() {
+    for port in ["7&123&0&1", "9&OTHER&0&4"] {
+        for (pid, state) in [
+            ("6012", Presence::Connected),
+            ("6013", Presence::Receiver),
+            ("310B", Presence::XInput),
+        ] {
+            let ids = [
+                "25A7&PID_FA19",
+                "258A&PID_002F",
+                "379A&PID_6300",
+                "3142&PID_0C66",
+                "0300&PID_1020",
+                "1532&PID_0E03",
+            ]
+            .iter()
+            .map(|id| format!(r"USB\VID_{id}\{port}"))
+            .chain([format!(r"USB\VID_2DC8&PID_{pid}\{port}")])
+            .collect();
+            let found = scan_ids(Some(ids));
+            for (i, dev) in DEVICES.iter().enumerate() {
+                match dev.detect {
+                    Detection::Usb(_) => {
+                        assert!(matches!(found[i], Presence::Connected), "{}", dev.name)
+                    }
+                    Detection::Gamepad => {
+                        assert!(std::mem::discriminant(&found[i]) == std::mem::discriminant(&state))
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "requires the user's USB peripherals"]
+fn live_ports() {
+    for (d, p) in DEVICES.iter().zip(scan()) {
+        if matches!(d.detect, Detection::Usb(_) | Detection::Gamepad) {
+            println!(
+                "{}: {}",
+                d.name,
+                match p {
+                    Presence::Connected => "connected",
+                    Presence::XInput => "XInput",
+                    Presence::Receiver => "receiver",
+                    _ => "absent",
+                }
+            );
+        }
+    }
 }

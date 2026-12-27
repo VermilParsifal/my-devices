@@ -1,11 +1,15 @@
 use super::*;
 mod driver;
+mod port;
 mod profiles;
 use driver::{Control, Event, LABELS, Mode, Session};
 
 #[derive(Default)]
 pub(super) struct CameraPage {
     device: Option<String>,
+    port_events: Option<Receiver<port::Update>>,
+    port_busy: bool,
+    port_note: Option<String>,
     status: u32,
     library: profiles::Library,
     received: Option<Instant>,
@@ -27,6 +31,37 @@ pub(super) struct CameraPage {
     error: Option<String>,
 }
 impl CameraPage {
+    pub(super) fn watching(ctx: &Context) -> Self {
+        Self {
+            port_events: Some(port::watch(ctx.clone())),
+            port_busy: true,
+            ..Self::default()
+        }
+    }
+    pub(super) fn poll_port(&mut self) {
+        while let Some(event) = self.port_events.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            self.close();
+            self.device = None;
+            self.controls = Default::default();
+            self.status = 0;
+            self.error = None;
+            self.port_busy = matches!(event, port::Update::Changing | port::Update::Absent);
+            self.port_note = match event {
+                port::Update::Changing => Some("Проверяю USB-порт и привязку Virtual Kiyo…".into()),
+                port::Update::Absent => Some("Подключи Razer Kiyo к USB.".into()),
+                port::Update::Ready(0) => None,
+                port::Update::Ready(1) => {
+                    Some("Windows не переключила интерфейс. Переподключи Kiyo в этот же порт для скрытия.".into())
+                }
+                port::Update::Ready(2) => Some("Для этого порта выбрана видимая Razer Kiyo.".into()),
+                port::Update::Ready(3) => Some("Автопривязка Virtual Kiyo выключена.".into()),
+                port::Update::Ready(code) if code as u32 == 0x80070034 => Some("Подключено несколько Kiyo. Оставь одну для перепривязки.".into()),
+                port::Update::Ready(code) => Some(format!(
+                    "Ошибка привязки Virtual Kiyo ({code:08X}). Проверь подключение и доступ к камере."
+                )),
+            };
+        }
+    }
     pub fn close(&mut self) {
         self.session = None;
         self.received = None;
@@ -157,7 +192,7 @@ impl CameraPage {
             self.output = Some(unsafe { driver::kiyo_output() });
             self.shared = true;
         }
-        if self.session.is_none() {
+        if !self.port_busy && self.session.is_none() {
             self.open(ui.ctx(), false)
         }
         self.poll(ui.ctx());
@@ -167,14 +202,20 @@ impl CameraPage {
             ui.heading("Razer Kiyo");
             if self.ready {
                 ui.colored_label(READY, "Подключена");
-            } else if self.error.is_none() {
+            } else if self.error.is_none() && self.port_note.is_none() {
                 ui.spinner();
             }
-            if ui.button("Обновить").clicked() {
+            if !self.port_busy && ui.button("Обновить").clicked() {
                 self.open(ui.ctx(), self.preview)
             }
         });
         ui.add_space(GUTTER);
+        if let Some(note) = &self.port_note {
+            ui.colored_label(SUN, note);
+        }
+        if self.port_busy {
+            return back;
+        }
         if self.status & 2 != 0 {
             ui.colored_label(SUN,"Для Virtual Kiyo Windows требует перезагрузку. Пока доступен прямой просмотр Razer Kiyo.");
         }

@@ -17,7 +17,11 @@ function Restore-KiyoSettings {
     }
     Write-Output "Reconnect Kiyo to the same USB port to apply the change."
 }
-if($Action -eq "Restore"){Restore-KiyoSettings;exit 0}
+if($Action -eq "Restore"){
+    Restore-KiyoSettings
+    New-ItemProperty -LiteralPath $backup -Name KeepVisible -Value 1 -PropertyType DWord -Force|Out-Null
+    exit 0
+}
 if(!(Test-Path -LiteralPath $backup)){
     New-Item -Path $backup -Force|Out-Null
     $state=Get-Item -LiteralPath $key
@@ -31,6 +35,7 @@ if(!(Test-Path -LiteralPath $backup)){
 }
 if((Get-Item -LiteralPath $backup).GetValue("Complete") -ne 1){throw "Incomplete Kiyo backup"}
 try{
+    New-ItemProperty -LiteralPath $backup -Name KeepVisible -Value 0 -PropertyType DWord -Force|Out-Null
     foreach($name in $names){New-ItemProperty -LiteralPath $key -Name $name -Value 1 -PropertyType DWord -Force|Out-Null}
     Write-Output "Reconnect Kiyo to the same USB port to apply the change."
 }catch{Restore-KiyoSettings;throw}

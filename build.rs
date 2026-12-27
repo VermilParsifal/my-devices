@@ -7,9 +7,12 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kiyo_shared.h");
     println!("cargo:rerun-if-changed=camera/common.h");
     println!("cargo:rerun-if-changed=camera/output.h");
+    println!("cargo:rerun-if-changed=src/kiyo_port.cpp");
+    println!("cargo:rerun-if-changed=camera/binding.h");
     cc::Build::new()
         .cpp(true)
         .file("src/kiyo.cpp")
+        .file("src/kiyo_port.cpp")
         .flag("/std:c++17")
         .flag("/EHsc")
         .compile("kiyo");
@@ -19,6 +22,7 @@ fn main() {
         "ole32",
         "oleaut32",
         "ksuser",
+        "mfsensorgroup",
         "mfplat",
         "mf",
         "mfreadwrite",

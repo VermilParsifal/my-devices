@@ -1,8 +1,7 @@
 use std::ptr::null;
 use windows::Win32::{
-    Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
     Media::Audio::{Endpoints::IAudioEndpointVolume, *},
-    System::Com::{StructuredStorage::*, *},
+    System::Com::*,
 };
 use windows::core::Result;
 
@@ -27,7 +26,7 @@ pub enum Change {
     Channel(u32, f32),
 }
 
-unsafe fn endpoint(flow: EDataFlow, suffix: &str, change: Change) -> Result<State> {
+unsafe fn endpoint(flow: EDataFlow, parent: &str, change: Change) -> Result<State> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let devices = en.EnumAudioEndpoints(
@@ -37,15 +36,7 @@ unsafe fn endpoint(flow: EDataFlow, suffix: &str, change: Change) -> Result<Stat
         let mut state = State::Missing;
         for i in 0..devices.GetCount()? {
             let d = devices.Item(i)?;
-            let mut v = d
-                .OpenPropertyStore(STGM_READ)?
-                .GetValue(&PKEY_Device_FriendlyName)?;
-            let name = PropVariantToStringAlloc(&v);
-            PropVariantClear(&mut v)?;
-            let name = name?;
-            let text = name.to_string().unwrap_or_default();
-            CoTaskMemFree(Some(name.0.cast()));
-            if !text.to_ascii_uppercase().ends_with(suffix) {
+            if !crate::microphone::audio_parent_matches(&d, parent)? {
                 continue;
             }
             if d.GetState()? != DEVICE_STATE_ACTIVE {
@@ -84,17 +75,17 @@ unsafe fn endpoint(flow: EDataFlow, suffix: &str, change: Change) -> Result<Stat
 pub fn update(mic: bool, change: Change) -> Result<State> {
     update_device(
         if mic { eCapture } else { eRender },
-        "(HATOR HYPERPUNK 3)",
+        r"USB\VID_379A&PID_6300&MI_00\",
         change,
     )
 }
 pub fn kiyo(change: Change) -> Result<State> {
-    update_device(eCapture, "(RAZER KIYO)", change)
+    update_device(eCapture, r"USB\VID_1532&PID_0E03&MI_02\", change)
 }
-fn update_device(flow: EDataFlow, suffix: &str, change: Change) -> Result<State> {
+fn update_device(flow: EDataFlow, parent: &str, change: Change) -> Result<State> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = endpoint(flow, suffix, change);
+        let result = endpoint(flow, parent, change);
         CoUninitialize();
         result
     }
@@ -102,6 +93,7 @@ fn update_device(flow: EDataFlow, suffix: &str, change: Change) -> Result<State>
 #[test]
 #[ignore = "requires USB receiver"]
 fn live_read() {
+    println!("Kiyo {:?}", kiyo(Change::Read).unwrap());
     for mic in [false, true] {
         println!("{:?}", update(mic, Change::Read).unwrap())
     }

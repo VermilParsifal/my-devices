@@ -94,7 +94,7 @@ impl Dashboard {
             meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
-            camera: Default::default(),
+            camera: kiyo::CameraPage::watching(context),
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
@@ -449,6 +449,7 @@ impl Dashboard {
 
 impl eframe::App for Dashboard {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        self.camera.poll_port();
         self.gamepad.tick();
         self.mouse.poll();
         let was_hidden = self.hidden;

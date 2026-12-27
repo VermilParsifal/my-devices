@@ -116,12 +116,36 @@ struct Device {
     hardware: u32,
     channels: u32,
 }
-fn matches_parent(id: &str) -> bool {
-    id.to_ascii_uppercase()
-        .starts_with(r"USB\VID_3142&PID_0C66&MI_00\")
+const FIFINE: &str = r"USB\VID_3142&PID_0C66&MI_00\";
+fn matches_parent(id: &str, prefix: &str) -> bool {
+    id.get(..prefix.len())
+        .is_some_and(|part| part.eq_ignore_ascii_case(prefix))
 }
-fn is_fifine(d: &IMMDevice) -> Result<bool> {
+pub(crate) fn audio_parent_matches(d: &IMMDevice, prefix: &str) -> Result<bool> {
     unsafe {
+        // Disabled endpoints can lack a live SWD node. Only use their stored
+        // USB identity for display, never to select a target for volume writes.
+        if d.GetState()? == DEVICE_STATE_DISABLED {
+            use windows::Win32::{Foundation::PROPERTYKEY, System::Com::StructuredStorage::*};
+            const USB_PARENT: PROPERTYKEY = PROPERTYKEY {
+                fmtid: windows::core::GUID::from_u128(0xb3f8fa53_0004_438e_9003_51a46e139bfc),
+                pid: 2,
+            };
+            if let Ok(mut value) = d
+                .OpenPropertyStore(STGM_READ)
+                .and_then(|props| props.GetValue(&USB_PARENT))
+            {
+                let text = PropVariantToStringAlloc(&value);
+                let _ = PropVariantClear(&mut value);
+                if let Ok(text) = text {
+                    let name = text.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(text.0.cast()));
+                    if let Some(parent) = name.strip_prefix("{1}.") {
+                        return Ok(matches_parent(parent, prefix));
+                    }
+                }
+            }
+        }
         let id = d.GetId()?;
         let name = id.to_string();
         CoTaskMemFree(Some(id.0.cast()));
@@ -135,7 +159,7 @@ fn is_fifine(d: &IMMDevice) -> Result<bool> {
             CM_Locate_DevNodeW(&mut node, path.as_ptr(), 0) == CR_SUCCESS
                 && CM_Get_Parent(&mut parent, node, 0) == CR_SUCCESS
                 && CM_Get_Device_IDW(parent, buf.as_mut_ptr(), buf.len() as u32, 0) == CR_SUCCESS
-                && matches_parent(&String::from_utf16_lossy(&buf)),
+                && matches_parent(&String::from_utf16_lossy(&buf), prefix),
         )
     }
 }
@@ -156,7 +180,7 @@ fn process(slot: &mut Option<Device>, action: Action, fast: bool) -> Result<Stat
             let mut missing = Status::Missing;
             for i in 0..list.GetCount()? {
                 let device = list.Item(i)?;
-                if !is_fifine(&device)? {
+                if !audio_parent_matches(&device, FIFINE)? {
                     continue;
                 }
                 if device.GetState()? != DEVICE_STATE_ACTIVE {
@@ -224,9 +248,15 @@ fn process(slot: &mut Option<Device>, action: Action, fast: bool) -> Result<Stat
 }
 #[test]
 fn only_q6t_audio_parent() {
-    assert!(matches_parent(r"USB\VID_3142&PID_0c66&MI_00\9&abc"));
-    assert!(!matches_parent(r"USB\VID_3142&PID_0C66&MI_03\9&abc"));
-    assert!(!matches_parent(r"USB\VID_379A&PID_6300&MI_00\9&abc"));
+    assert!(matches_parent(r"USB\VID_3142&PID_0c66&MI_00\9&abc", FIFINE));
+    assert!(!matches_parent(
+        r"USB\VID_3142&PID_0C66&MI_03\9&abc",
+        FIFINE
+    ));
+    assert!(!matches_parent(
+        r"USB\VID_379A&PID_6300&MI_00\9&abc",
+        FIFINE
+    ));
 }
 #[test]
 #[ignore = "requires Fifine Q6T"]
