@@ -1,4 +1,5 @@
 use crate::battery::{Battery, PadState, Power};
+use crate::mouse::Link;
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -27,20 +28,27 @@ pub enum WheelTarget {
 struct Strip {
     pad: PadState,
     mouse: Option<i32>,
+    mouse_active: bool,
     headset: Option<i32>,
     sun: i32,
     mic: i32,
     width: i32,
 }
 impl Strip {
-    fn new(pad: PadState, headset: bool, mouse: bool) -> Self {
+    fn new(pad: PadState, headset: bool, mouse: Link<Power>) -> Self {
         let mouse_left = Self::pad_width(pad);
-        let start = mouse_left + i32::from(mouse) * BATTERY_WIDTH;
+        let start = mouse_left
+            + match mouse {
+                Link::Absent => 0,
+                Link::Receiver => CONTROL_WIDTH,
+                Link::Active(_) => BATTERY_WIDTH,
+            };
         let sun = start + i32::from(headset) * BATTERY_WIDTH;
         let mic = sun + CONTROL_WIDTH;
         Self {
             pad,
-            mouse: mouse.then_some(mouse_left),
+            mouse: (mouse != Link::Absent).then_some(mouse_left),
+            mouse_active: matches!(mouse, Link::Active(_)),
             headset: headset.then_some(start),
             sun,
             mic,
@@ -59,17 +67,18 @@ impl Strip {
             && (0..self.scaled(Self::pad_width(self.pad), width)).contains(&x)
     }
     fn current() -> Self {
-        Self::new(PAD.get(), HEADSET.get().is_some(), MOUSE.get().is_some())
+        Self::new(PAD.get(), HEADSET.get().is_some(), MOUSE.get())
     }
     fn scaled(&self, x: i32, width: i32) -> i32 {
         (x * width + self.width / 2) / self.width
     }
     fn mouse_hit(&self, x: i32, width: i32) -> bool {
-        self.mouse.is_some_and(|left| {
-            (self.scaled(left + i32::from(left > 0), width)
-                ..self.scaled(left + BATTERY_WIDTH, width))
-                .contains(&x)
-        })
+        self.mouse_active
+            && self.mouse.is_some_and(|left| {
+                (self.scaled(left + i32::from(left > 0), width)
+                    ..self.scaled(left + BATTERY_WIDTH, width))
+                    .contains(&x)
+            })
     }
     fn zone(&self, x: i32, width: i32) -> Option<WheelTarget> {
         let px = |n| self.scaled(n, width);
@@ -90,7 +99,7 @@ impl Strip {
 }
 
 thread_local! {
-    static MOUSE:Cell<Option<Power>>=const{Cell::new(None)};
+    static MOUSE:Cell<Link<Power>>=const{Cell::new(Link::Absent)};
     static MUTED:Cell<bool>=const{Cell::new(false)};
     static MIC:Cell<Option<(bool,u32)>>=const{Cell::new(None)};
     static MIC_PREVIEW:Cell<Option<Instant>>=const{Cell::new(None)};
@@ -102,7 +111,7 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Panel {
-    mouse: Option<Power>,
+    mouse: Link<Power>,
     hwnd: HWND,
     sample: PadState,
     headset: Option<Battery>,
@@ -115,7 +124,7 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 impl Panel {
-    pub fn update_mouse(&mut self, level: Option<Power>) {
+    pub fn update_mouse(&mut self, level: Link<Power>) {
         if self.mouse != level {
             self.mouse = level;
             self.update(self.sample);
@@ -177,7 +186,7 @@ impl Panel {
             }
         }
         PAD.set(PadState::Absent);
-        MOUSE.set(None);
+        MOUSE.set(Link::Absent);
         LEVELS.set([None; 2]);
         MIC_PREVIEW.set(None);
         HEADSET.set(None);
@@ -202,9 +211,8 @@ impl Panel {
                 return;
             };
             let dpi = GetDpiForWindow(bar) as i32;
-            let width = Strip::new(self.sample, self.headset.is_some(), self.mouse.is_some()).width
-                * dpi
-                / 96;
+            let width =
+                Strip::new(self.sample, self.headset.is_some(), self.mouse).width * dpi / 96;
             let height = (32 * dpi / 96).min(area.bottom - area.top);
             let x = edge.left - area.left - width - 4 * dpi / 96;
             let y = (area.bottom - area.top - height) / 2;
@@ -300,9 +308,10 @@ impl Panel {
                     _ => label(sample.battery()),
                 },
                 match self.mouse {
-                    Some(Power::ChargingWithoutLevel) => "Заряжается".into(),
-                    Some(Power::Level(b)) => label(Some(b)),
-                    None => label(None),
+                    Link::Active(Power::ChargingWithoutLevel) => "Заряжается".into(),
+                    Link::Active(Power::Level(b)) => label(Some(b)),
+                    Link::Receiver => "Виден приёмник".into(),
+                    Link::Absent => label(None),
                 },
                 label(self.headset)
             );
@@ -544,7 +553,16 @@ fn paint(hwnd: HWND) {
             );
         }
         let [volume, brightness] = LEVELS.get();
-        if let (Some(left), Some(battery)) = (strip.mouse, MOUSE.get()) {
+        if let (Some(left), Link::Receiver) = (strip.mouse, MOUSE.get()) {
+            draw(
+                left,
+                left + CONTROL_WIDTH,
+                17,
+                w!("Segoe MDL2 Assets"),
+                ICON,
+                "\u{e962}",
+            );
+        } else if let (Some(left), Link::Active(battery)) = (strip.mouse, MOUSE.get()) {
             let (color, text) = match battery {
                 Power::Level(b) => (battery_color(Some(b)), label(Some(b))),
                 Power::ChargingWithoutLevel => (ICON, "Заряд".into()),
@@ -676,9 +694,9 @@ fn battery_updates_are_independent() {
     assert!(panel.update_headset(powered));
     assert_eq!(battery_color(panel.headset), MUTED_RED);
     assert!(panel.update_headset(headphones));
-    panel.update_mouse(headphones.map(Power::Level));
-    panel.update_mouse(powered.map(Power::Level));
-    assert_eq!(panel.mouse, powered.map(Power::Level));
+    panel.update_mouse(Link::Active(Power::Level(headphones.unwrap())));
+    panel.update_mouse(Link::Active(Power::Level(powered.unwrap())));
+    assert_eq!(panel.mouse, Link::Active(Power::Level(powered.unwrap())));
     assert_eq!(label(panel.sample.battery()), "99%");
     assert_eq!(battery_color(panel.headset), 0x777aff);
     panel.remove();
@@ -712,7 +730,7 @@ fn taskbar_hit_test() {
         y: (rect.top + rect.bottom) / 2,
     });
     let hit = points.map(|point| panel.wheel_target(point));
-    panel.update_mouse(Some(Power::ChargingWithoutLevel));
+    panel.update_mouse(Link::Active(Power::ChargingWithoutLevel));
     panel.refresh(null_mut());
     let expanded = bounds(panel.hwnd).expect("panel with Pulsar");
     assert!(expanded.left < rect.left);
@@ -730,7 +748,28 @@ fn taskbar_hit_test() {
             0
         );
     }
-    panel.update_mouse(None);
+    panel.update_mouse(Link::Receiver);
+    panel.refresh(null_mut());
+    let sleeping = bounds(panel.hwnd).expect("panel with sleeping Pulsar");
+    assert!(expanded.left < sleeping.left && sleeping.left < rect.left);
+    assert_eq!(sleeping.right, rect.right);
+    unsafe {
+        let strip = Strip::current();
+        let x = strip.scaled(strip.mouse.unwrap() + 22, sleeping.right - sleeping.left);
+        SendMessageW(panel.hwnd, WM_LBUTTONUP, 0, x as isize);
+        let mut msg = zeroed();
+        assert_eq!(
+            PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 8, PM_REMOVE),
+            0
+        );
+    }
+    panel.update_mouse(Link::Active(Power::Level(Battery {
+        percent: 90,
+        charging: false,
+    })));
+    panel.refresh(null_mut());
+    assert_eq!(bounds(panel.hwnd).unwrap().left, expanded.left);
+    panel.update_mouse(Link::Absent);
     panel.refresh(null_mut());
     assert_eq!(bounds(panel.hwnd).unwrap().left, rect.left);
     // Route test posts to this window, never to a live audio worker.
@@ -791,7 +830,7 @@ fn dock_and_connected_click_zones() {
         PadState::Connected(None),
         test_pad(),
     ] {
-        let strip = Strip::new(pad, true, true);
+        let strip = Strip::new(pad, true, Link::Active(Power::ChargingWithoutLevel));
         let width = strip.width * 2;
         let edge = strip.mouse.unwrap() * 2;
         assert_eq!(
@@ -807,6 +846,37 @@ fn dock_and_connected_click_zones() {
     }
 }
 #[test]
+fn mouse_sleep_wake_and_removal() {
+    let awake = Link::Active(Power::Level(Battery {
+        percent: 72,
+        charging: true,
+    }));
+    for pad in [PadState::Absent, PadState::Receiver, test_pad()] {
+        for headset in [false, true] {
+            let base = Strip::new(pad, headset, Link::Absent);
+            for (state, extra) in [
+                (awake, BATTERY_WIDTH),
+                (Link::Receiver, CONTROL_WIDTH),
+                (awake, BATTERY_WIDTH),
+                (Link::Absent, 0),
+            ] {
+                let strip = Strip::new(pad, headset, state);
+                assert_eq!(strip.width, base.width + extra);
+                assert_eq!(strip.headset, base.headset.map(|x| x + extra));
+                assert_eq!(strip.sun, base.sun + extra);
+                if let Some(x) = strip.mouse {
+                    for scale in [1, 2] {
+                        let center = (x + 22) * scale;
+                        assert_eq!(strip.mouse_hit(center, strip.width * scale), state == awake);
+                        assert_eq!(strip.zone(center, strip.width * scale), None);
+                        assert!(!strip.mouse_hit((x + extra + 1) * scale, strip.width * scale));
+                    }
+                }
+            }
+        }
+    }
+}
+#[test]
 fn compact_zones() {
     use WheelTarget::*;
     for (pad, headset, width) in [
@@ -816,8 +886,8 @@ fn compact_zones() {
         (false, false, 88),
     ] {
         let state = if pad { test_pad() } else { PadState::Absent };
-        let s = Strip::new(state, headset, false);
-        let bigger = Strip::new(state, headset, true);
+        let s = Strip::new(state, headset, Link::Absent);
+        let bigger = Strip::new(state, headset, Link::Active(Power::ChargingWithoutLevel));
         assert_eq!(bigger.width, width + 75);
         assert_eq!(bigger.zone(bigger.mouse.unwrap() + 30, bigger.width), None);
         assert!(bigger.mouse_hit((bigger.mouse.unwrap() + 30) * 2, bigger.width * 2));
@@ -845,7 +915,7 @@ fn compact_zones() {
 #[test]
 fn wheel_zones_follow_dividers() {
     use WheelTarget::*;
-    let strip = Strip::new(test_pad(), true, false);
+    let strip = Strip::new(test_pad(), true, Link::Absent);
     for width in [238, 298, 357, 476] {
         assert_eq!(
             [35, 75, 90, 130, 150, 165, 194, 216, strip.width]

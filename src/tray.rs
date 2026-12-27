@@ -451,9 +451,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_TIMER if wparam == RECT_TIMER => {
             with_state(|state| {
-                state
-                    .panel
-                    .update_mouse(state.mouse.get().map(|s| s.battery));
+                state.panel.update_mouse(state.mouse.power());
                 state.panel.sync_mic(state.mic.status(), false);
                 state.update_levels();
                 if let Some(sample) = state

@@ -157,7 +157,7 @@ impl Receiver {
         }
         Ok(path)
     }
-    fn connect() -> Result<Self> {
+    fn adapter() -> Result<Self> {
         let link = Self {
             short: open(&Self::collection(5)?, 8)?,
             block: open(&Self::collection(3)?, 520)?,
@@ -166,6 +166,10 @@ impl Receiver {
         if &id[2..6] != b"2610" {
             return Err("Приёмник не подтвердил модель HATOR 2610".into());
         }
+        Ok(link)
+    }
+    fn connect() -> Result<Self> {
+        let link = Self::adapter()?;
         link.linked()?;
         Ok(link)
     }
@@ -322,11 +326,35 @@ impl Snapshot {
         Some(Action::Select(s, index))
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Link<T> {
+    #[default]
+    Absent,
+    Receiver,
+    Active(T),
+}
 #[derive(Clone, Default)]
-pub struct Shared(pub Arc<Mutex<Option<Snapshot>>>);
+pub struct Shared(Arc<Mutex<Link<Snapshot>>>);
 impl Shared {
     pub fn get(&self) -> Option<Snapshot> {
-        *self.0.lock().unwrap()
+        match *self.0.lock().unwrap() {
+            Link::Active(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn power(&self) -> Link<Power> {
+        match *self.0.lock().unwrap() {
+            Link::Active(s) => Link::Active(s.battery),
+            Link::Receiver => Link::Receiver,
+            Link::Absent => Link::Absent,
+        }
+    }
+    fn publish(&self, sample: Option<Snapshot>, adapter: bool) {
+        *self.0.lock().unwrap() = match sample {
+            Some(s) => Link::Active(s),
+            None if adapter => Link::Receiver,
+            None => Link::Absent,
+        };
     }
 }
 // Vendor collection 4 only. Report 7 follows physical changes even when
@@ -569,7 +597,10 @@ impl Client {
                 let now = result.as_ref().ok().copied();
                 let error = result.as_ref().err().cloned();
                 let changed = latest.get() != now || error != last_error;
-                *latest.0.lock().unwrap() = now;
+                latest.publish(now, receiver.is_some());
+                if error.as_deref() == Some(OFF) || receiver.is_none() {
+                    trend = ChargeTrend::default();
+                }
                 last_error = error;
                 if explicit || changed {
                     if events
@@ -610,7 +641,7 @@ impl Client {
                         trend.update(&mut power);
                         if snapshot.battery != power {
                             snapshot.battery = power;
-                            *latest.0.lock().unwrap() = Some(*snapshot);
+                            latest.publish(Some(*snapshot), true);
                             if events.send((false, Ok(*snapshot))).is_err() {
                                 break 'worker;
                             }
@@ -675,7 +706,9 @@ fn perform_with_stage(
     receiver: &mut Option<Receiver>,
 ) -> Result<Snapshot> {
     *receiver = None;
-    let r = receiver.insert(Receiver::connect()?);
+    // Keep the verified adapter visible even when the radio link is asleep.
+    let r = receiver.insert(Receiver::adapter()?);
+    r.linked()?;
     let battery = r.battery()?;
     let bank = r.bank()?;
     let mut current = Settings::parse(&bank)?;
