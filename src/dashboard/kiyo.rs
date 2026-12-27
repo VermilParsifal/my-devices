@@ -1,0 +1,407 @@
+use super::*;
+mod driver;
+use driver::{Control, Event, LABELS, Mode, Session};
+
+#[derive(Default)]
+pub(super) struct CameraPage {
+    mic: headphones::Endpoint,
+    session: Option<Session>,
+    controls: [Option<Control>; 19],
+    modes: Vec<Mode>,
+    mode: Option<Mode>,
+    texture: Option<egui::TextureHandle>,
+    preview: bool,
+    mirror: bool,
+    ready: bool,
+    error: Option<String>,
+}
+impl CameraPage {
+    pub fn close(&mut self) {
+        self.session = None;
+        self.texture = None;
+        self.preview = false;
+        self.ready = false;
+    }
+    fn open(&mut self, ctx: &Context, preview: bool) {
+        self.close();
+        self.preview = preview && self.mode.is_some();
+        self.error = None;
+        self.session = Some(Session::new(
+            ctx.clone(),
+            self.mode.filter(|_| self.preview),
+        ));
+    }
+    fn poll(&mut self, ctx: &Context) {
+        let Some(session) = &self.session else { return };
+        for event in session.events.try_iter() {
+            match event {
+                Event::Ready(modes, controls) => {
+                    self.ready = true;
+                    self.controls = controls;
+                    self.modes = modes;
+                    if self.mode.is_none_or(|m| !self.modes.contains(&m)) {
+                        self.mode = self
+                            .modes
+                            .iter()
+                            .find(|m| m.width == 1280 && m.height == 720)
+                            .or(self.modes.first())
+                            .copied();
+                    }
+                }
+                Event::Updated(i, p, ok) => {
+                    if p.is_some() {
+                        self.controls[i] = p
+                    }
+                    if !ok {
+                        self.error = Some(format!(
+                            "Камера не подтвердила настройку «{}». Обнови данные.",
+                            LABELS[i]
+                        ));
+                    }
+                }
+                Event::Error(e) => {
+                    self.ready = false;
+                    self.error = Some(e);
+                    self.texture = None;
+                    self.preview = false;
+                    return;
+                }
+            }
+        }
+        if self.preview
+            && let Ok((size, bytes)) = session.frames.try_recv()
+        {
+            let image = egui::ColorImage::from_rgba_premultiplied(size, &bytes);
+            match &mut self.texture {
+                Some(t) => t.set(image, Default::default()),
+                None => {
+                    self.texture = Some(ctx.load_texture("kiyo-preview", image, Default::default()))
+                }
+            }
+        }
+    }
+    pub fn show(&mut self, ui: &mut Ui) -> bool {
+        if self.session.is_none() {
+            self.open(ui.ctx(), false)
+        }
+        self.poll(ui.ctx());
+        let mut back = false;
+        ui.horizontal_wrapped(|ui| {
+            back = ui.button("← Устройства").clicked();
+            ui.heading("Razer Kiyo");
+            if self.ready {
+                ui.colored_label(READY, "Подключена");
+            } else if self.error.is_none() {
+                ui.spinner();
+            }
+            if ui.button("Обновить").clicked() {
+                self.open(ui.ctx(), self.preview)
+            }
+        });
+        ui.add_space(GUTTER);
+        if let Some(e) = &self.error {
+            ui.colored_label(SUN, e);
+            ui.add_space(8.);
+        }
+        if ui.available_width() >= 890. {
+            ui.columns(2, |cols| {
+                self.view(&mut cols[0]);
+                self.settings(&mut cols[1]);
+            });
+        } else {
+            self.view(ui);
+            ui.add_space(GUTTER);
+            self.settings(ui);
+        }
+        back
+    }
+    fn view(&mut self, ui: &mut Ui) {
+        panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.heading(if self.preview {
+                    "Предпросмотр"
+                } else {
+                    "Веб-камера"
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.preview {
+                        ui.colored_label(READY, "●  Камера включена");
+                    } else {
+                        ui.colored_label(MUTED, "RZ19-0232");
+                    }
+                });
+            });
+            ui.add_space(10.);
+            let width = ui.available_width();
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(width, (width * 0.71).min(380.)), Sense::hover());
+            if let Some(t) = &self.texture {
+                let size = t.resolution_vec2();
+                let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                let uv = if self.mirror {
+                    Rect {
+                        min: pos2(1., 0.),
+                        max: pos2(0., 1.),
+                    }
+                } else {
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
+                };
+                ui.painter().image(
+                    t.id(),
+                    Rect::from_center_size(rect.center(), size * scale),
+                    uv,
+                    Color32::WHITE,
+                );
+            } else if self.preview {
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    "Ожидание кадра…",
+                    FontId::proportional(16.),
+                    MUTED,
+                );
+            } else {
+                model(ui.painter(), rect);
+            }
+            ui.add_space(10.);
+            ui.horizontal_wrapped(|ui| {
+                let label = if self.preview {
+                    "Остановить"
+                } else {
+                    "Предпросмотр"
+                };
+                if ui
+                    .add_enabled(
+                        self.preview || (self.ready && self.mode.is_some()),
+                        egui::Button::new(RichText::new(label).color(BACKGROUND).strong())
+                            .fill(if self.preview { READY } else { SUN })
+                            .min_size(vec2(138., 32.)),
+                    )
+                    .clicked()
+                {
+                    self.open(ui.ctx(), !self.preview);
+                }
+                ui.checkbox(&mut self.mirror, "Зеркально");
+            });
+            ui.add_space(8.);
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Формат");
+                if let Some(current) = self.mode {
+                    egui::ComboBox::from_id_salt("kiyo-mode")
+                        .width(197.)
+                        .selected_text(current.label())
+                        .show_ui(ui, |ui| {
+                            for m in &self.modes {
+                                ui.selectable_value(&mut self.mode, Some(*m), m.label());
+                            }
+                        });
+                    if self.mode != Some(current) && self.preview {
+                        self.open(ui.ctx(), true);
+                    }
+                } else {
+                    ui.label("—");
+                }
+            });
+            ui.small("Формат и отражение действуют только здесь. Обновление картинки до 30 к/с.");
+        });
+        ui.add_space(GUTTER);
+        self.mic.kiyo(ui);
+        ui.add_space(GUTTER);
+        panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.strong("Кольцевая подсветка");
+            ui.label("Поверни кольцо по часовой стрелке, чтобы сделать свет ярче, или обратно, чтобы приглушить.");
+        });
+    }
+    fn settings(&mut self, ui: &mut Ui) {
+        if !self.ready {
+            return;
+        }
+        for (title, ids) in [
+            ("Объектив", &[16usize, 13, 10, 11, 12, 15][..]),
+            ("Свет и цвет", &[14, 9, 7, 0, 1, 3, 4, 2, 5, 6][..]),
+            ("Коррекция", &[17, 18, 8][..]),
+        ] {
+            if !ids.iter().any(|&i| self.controls[i].is_some()) {
+                continue;
+            }
+            panel().show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.heading(title);
+                ui.add_space(5.);
+                for &i in ids {
+                    if let Some(p) = &mut self.controls[i]
+                        && row(ui, i, p)
+                        && let Some(session) = &self.session
+                    {
+                        self.error = None;
+                        let _ = session.set.send((i, *p));
+                    }
+                }
+                if ids.contains(&13) && self.controls[13].is_some_and(|p| p.value == p.min) {
+                    ui.small("Для сдвига кадра сначала увеличь масштаб.");
+                }
+            });
+            ui.add_space(GUTTER);
+        }
+        if self.controls.iter().all(Option::is_none) {
+            ui.label("Драйвер не сообщил доступные настройки.");
+        }
+    }
+}
+fn row(ui: &mut Ui, id: usize, p: &mut Control) -> bool {
+    let mut send = false;
+    ui.horizontal(|ui| {
+        ui.add_sized([139., 26.], egui::Label::new(LABELS[id]).halign(Align::Min));
+        if id == 17 {
+            for (v, name) in ["Выкл.", "50 Гц", "60 Гц"].iter().enumerate() {
+                send |= ui.selectable_value(&mut p.value, v as i32, *name).changed();
+            }
+        } else if p.min == 0 && p.max == 1 {
+            let mut checked = p.value != 0;
+            if ui.checkbox(&mut checked, "Включено").changed() {
+                p.value = i32::from(checked);
+                send = true;
+            }
+        } else {
+            let auto = p.caps & 1 != 0;
+            ui.spacing_mut().slider_width =
+                (ui.available_width() - if auto { 171. } else { 108. }).max(55.);
+            let r = ui.add_enabled(
+                p.flags != 1 && p.caps & 2 != 0,
+                egui::Slider::new(&mut p.value, p.min..=p.max)
+                    .step_by(p.step.max(1) as f64)
+                    .suffix(if id == 7 {
+                        " K"
+                    } else if id == 13 {
+                        "%"
+                    } else {
+                        ""
+                    }),
+            );
+            send = r.drag_stopped() || (r.changed() && !r.dragged());
+            if auto {
+                let mut enabled = p.flags == 1;
+                if ui.checkbox(&mut enabled, "Авто").changed() {
+                    p.flags = if enabled { 1 } else { 2 };
+                    send = true;
+                }
+            }
+            if ui
+                .add_enabled(p.flags != 1 && p.value != p.initial, egui::Button::new("↺"))
+                .on_hover_text(format!("По умолчанию · {}", p.initial))
+                .clicked()
+            {
+                p.value = p.initial;
+                send = true;
+            }
+        }
+    });
+    send
+}
+
+#[test]
+fn camera_layout_fits_and_does_not_start_capture() {
+    let ctx = Context::default();
+    let mut page = CameraPage {
+        ready: true,
+        ..Default::default()
+    };
+    for i in [0, 1, 3, 4, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18] {
+        page.controls[i] = Some(Control {
+            min: 0,
+            max: if matches!(i, 8 | 18) { 1 } else { 255 },
+            step: 1,
+            caps: 3,
+            flags: 2,
+            ..Default::default()
+        });
+    }
+    for width in [440., 524., 1064.] {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
+                ..Default::default()
+            },
+            |ui| {
+                page.view(ui);
+                page.settings(ui);
+                assert!(ui.min_rect().width() <= width + 1., "{:?}", ui.min_rect());
+            },
+        );
+        output.textures_delta.clear();
+        assert!(page.session.is_none());
+    }
+}
+fn model(p: &Painter, rect: Rect) {
+    let s = (rect.height() / 350.).min(rect.width() / 340.);
+    let at = |x: f32, y: f32| rect.center() + vec2(x, y) * s;
+    let c = |r, g, b| Color32::from_rgb(r, g, b);
+    let dark = c(9, 16, 24);
+    let rim = c(84, 111, 134);
+    let box_at = |x: f32, y: f32, w: f32, h: f32, r: f32, color| {
+        p.rect_filled(
+            Rect::from_center_size(at(x, y), vec2(w, h) * s),
+            r * s,
+            color,
+        )
+    };
+    // Folding clip, hinge and the bevel along the front edge.
+    box_at(0., 149., 244., 36., 11., dark);
+    box_at(0., 144., 242., 33., 10., rim);
+    box_at(0., 147., 240., 31., 9., c(39, 55, 72));
+    box_at(0., 159., 222., 4., 2., BACKGROUND);
+    box_at(0., 117., 132., 39., 8., dark);
+    box_at(0., 118., 119., 35., 6., c(51, 70, 89));
+    box_at(0., 130., 106., 4., 2., rim);
+    let center = at(0., -27.);
+    let circle = |r: f32, color| p.circle_filled(center, r * s, color);
+    let ring = |r: f32, w: f32, color| p.circle_stroke(center, r * s, Stroke::new(w * s, color));
+    circle(142., dark);
+    circle(139., rim);
+    circle(137., c(36, 51, 66));
+    for i in 0..180 {
+        let a = std::f32::consts::TAU * i as f32 / 180.;
+        let d = Vec2::angled(a) * s;
+        p.line_segment([center + d * 131., center + d * 136.], Stroke::new(s, rim));
+    }
+    circle(130., dark);
+    circle(126., c(139, 165, 184));
+    circle(124., c(202, 218, 229));
+    ring(111., 20., c(220, 232, 240));
+    circle(98., rim);
+    circle(96., dark);
+    circle(93., c(47, 66, 84));
+    for r in (51..93).step_by(3) {
+        ring(r as f32, 0.7, c(56, 77, 97));
+    }
+    p.text(
+        at(0., -95.),
+        Align2::CENTER_CENTER,
+        "R A Z E R",
+        FontId::proportional(12. * s),
+        c(160, 182, 199),
+    );
+    for (r, color) in [
+        (49., dark),
+        (46., rim),
+        (44., BACKGROUND),
+        (38., c(56, 76, 98)),
+        (36., dark),
+        (29., c(20, 39, 58)),
+        (22., c(30, 62, 84)),
+        (17., c(13, 25, 42)),
+        (10., c(5, 11, 21)),
+    ] {
+        circle(r, color);
+    }
+    ring(25., 1., c(73, 104, 134));
+    p.circle_filled(at(-12., -41.), 5. * s, c(135, 181, 211));
+    p.circle_filled(at(-5., -34.), 2. * s, c(222, 235, 247));
+    p.circle_filled(at(66., -27.), 4. * s, dark);
+    p.circle_filled(at(-66., -27.), 3. * s, dark);
+    for i in -3..=3 {
+        p.circle_filled(at(i as f32 * 5., 40.), 1.5 * s, dark);
+    }
+}

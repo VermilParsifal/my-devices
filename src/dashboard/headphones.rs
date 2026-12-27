@@ -20,7 +20,7 @@ pub(super) struct SettingsPage {
     audio: [Endpoint; 2],
 }
 #[derive(Default)]
-struct Endpoint {
+pub(super) struct Endpoint {
     state: Option<Result<State, String>>,
     last: Option<Instant>,
     pending: Option<Receiver<Result<State, String>>>,
@@ -28,6 +28,12 @@ struct Endpoint {
 }
 impl Endpoint {
     fn render(&mut self, ui: &mut Ui, mic: bool) {
+        self.render_device(ui, mic, false)
+    }
+    pub(super) fn kiyo(&mut self, ui: &mut Ui) {
+        self.render_device(ui, true, true)
+    }
+    fn render_device(&mut self, ui: &mut Ui, mic: bool, kiyo: bool) {
         if let Some(rx) = &self.pending {
             if let Ok(r) = rx.try_recv() {
                 self.pending = None;
@@ -42,7 +48,9 @@ impl Endpoint {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new(if mic {
+                    RichText::new(if kiyo {
+                        "Микрофон Kiyo"
+                    } else if mic {
                         "Микрофон гарнитуры"
                     } else {
                         "Наушники"
@@ -51,7 +59,7 @@ impl Endpoint {
                     .color(TEXT),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.colored_label(MUTED, "USB · 2,4 ГГц");
+                    ui.colored_label(MUTED, if kiyo { "USB" } else { "USB · 2,4 ГГц" });
                 });
             });
             ui.add_space(8.);
@@ -63,7 +71,14 @@ impl Endpoint {
                     ui.colored_label(SUN, e.as_str());
                 }
                 Some(Ok(State::Missing)) => {
-                    ui.colored_label(MUTED, "Устройство HATOR не найдено");
+                    ui.colored_label(
+                        MUTED,
+                        if kiyo {
+                            "Вход Razer Kiyo не найден в Windows"
+                        } else {
+                            "Устройство HATOR не найдено"
+                        },
+                    );
                 }
                 Some(Ok(State::Disabled)) => {
                     ui.colored_label(MUTED, "Отключено в Windows");
@@ -125,7 +140,12 @@ impl Endpoint {
             self.pending = Some(rx);
             let ctx = ui.ctx().clone();
             std::thread::spawn(move || {
-                let _ = tx.send(audio::update(mic, change).map_err(|e| e.to_string()));
+                let result = if kiyo {
+                    audio::kiyo(change)
+                } else {
+                    audio::update(mic, change)
+                };
+                let _ = tx.send(result.map_err(|e| e.to_string()));
                 ctx.request_repaint();
             });
         }

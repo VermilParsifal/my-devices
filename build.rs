@@ -2,6 +2,16 @@
 mod icon;
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/kiyo.cpp");
+    cc::Build::new()
+        .cpp(true)
+        .file("src/kiyo.cpp")
+        .flag("/std:c++17")
+        .flag("/EHsc")
+        .compile("kiyo");
+    for lib in ["strmiids", "ole32", "oleaut32", "ksuser"] {
+        println!("cargo:rustc-link-lib={lib}");
+    }
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=src/icon.rs");
 

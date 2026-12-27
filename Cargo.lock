@@ -967,6 +967,7 @@ dependencies = [
 name = "my-devices"
 version = "0.1.0"
 dependencies = [
+ "cc",
  "eframe",
  "image",
  "my-devices-gamepad",

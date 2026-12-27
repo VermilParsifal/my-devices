@@ -15,6 +15,7 @@ use crate::monitors::{
 use crate::tray::{Event, Tray};
 mod fifine;
 mod headphones;
+mod kiyo;
 mod models;
 mod pulsar;
 use crate::microphone;
@@ -32,6 +33,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Camera,
     Mouse,
     Devices,
     Displays,
@@ -41,6 +43,7 @@ enum Page {
 }
 
 pub struct Dashboard {
+    camera: kiyo::CameraPage,
     mouse: pulsar::Editor,
     mic: microphone::Client,
     meter_at: Instant,
@@ -91,6 +94,7 @@ impl Dashboard {
             meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
+            camera: Default::default(),
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
@@ -196,6 +200,7 @@ impl Dashboard {
     }
 
     fn back_to_devices(&mut self) {
+        self.camera.close();
         self.page = Page::Devices;
         self.next_refresh = Instant::now();
         self.dragging.fill(false);
@@ -418,6 +423,8 @@ impl Dashboard {
                     if matches!(DEVICES[index].kind, Kind::Mouse) {
                         self.page = Page::Mouse;
                         self.mouse.refresh();
+                    } else if matches!(DEVICES[index].kind, Kind::Camera) {
+                        self.page = Page::Camera;
                     } else if matches!(DEVICES[index].kind, Kind::Microphone) {
                         self.page = Page::Microphone;
                         let _ = self.mic.tx.send(microphone::Action::Refresh);
@@ -500,6 +507,13 @@ impl eframe::App for Dashboard {
             self.snapshot = snapshot;
             self.loaded = true;
         }
+        if self.hidden
+            || self.quitting
+            || self.page != Page::Camera
+            || context.input(|i| i.viewport().minimized.unwrap_or(false))
+        {
+            self.camera.close();
+        }
         if !self.hidden && !self.quitting {
             self.headphones
                 .poll(context, self.page == Page::Devices, self.headset.is_some());
@@ -520,14 +534,17 @@ impl eframe::App for Dashboard {
         if self.hidden {
             self.mouse.pause();
         }
-        if (matches!(self.page, Page::Displays | Page::Headset | Page::Microphone)
-            || (self.page == Page::Mouse && !self.mouse.recording())
+        if (matches!(
+            self.page,
+            Page::Displays | Page::Headset | Page::Microphone | Page::Camera
+        ) || (self.page == Page::Mouse && !self.mouse.recording())
             || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.back_to_devices();
         }
         let scroll_id = match self.page {
+            Page::Camera => "camera-settings",
             Page::Mouse => "mouse-settings",
             Page::Devices => "device-dashboard",
             Page::Displays => "display-settings",
@@ -567,6 +584,18 @@ impl eframe::App for Dashboard {
                                     self.device_section(ui, 7..DEVICES.len(), "Компьютер", false);
                                 }
                                 Page::Displays => self.display_settings(ui),
+                                Page::Camera => {
+                                    if !self.hidden
+                                        && !self.quitting
+                                        && !ui.input(|i| i.viewport().minimized.unwrap_or(false))
+                                    {
+                                        if self.camera.show(ui) {
+                                            self.back_to_devices();
+                                        }
+                                    } else {
+                                        self.camera.close();
+                                    }
+                                }
                                 Page::Mouse => {
                                     if !self.hidden && self.mouse.show(ui) {
                                         self.back_to_devices()
@@ -880,7 +909,7 @@ fn device_card(
     });
     if !matches!(
         device.kind,
-        Kind::Gamepad | Kind::Headset | Kind::Microphone | Kind::Mouse
+        Kind::Gamepad | Kind::Headset | Kind::Microphone | Kind::Mouse | Kind::Camera
     ) {
         return false;
     }

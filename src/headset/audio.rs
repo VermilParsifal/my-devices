@@ -27,7 +27,7 @@ pub enum Change {
     Channel(u32, f32),
 }
 
-unsafe fn endpoint(flow: EDataFlow, change: Change) -> Result<State> {
+unsafe fn endpoint(flow: EDataFlow, suffix: &str, change: Change) -> Result<State> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let devices = en.EnumAudioEndpoints(
@@ -45,7 +45,7 @@ unsafe fn endpoint(flow: EDataFlow, change: Change) -> Result<State> {
             let name = name?;
             let text = name.to_string().unwrap_or_default();
             CoTaskMemFree(Some(name.0.cast()));
-            if !text.to_ascii_uppercase().ends_with("(HATOR HYPERPUNK 3)") {
+            if !text.to_ascii_uppercase().ends_with(suffix) {
                 continue;
             }
             if d.GetState()? != DEVICE_STATE_ACTIVE {
@@ -82,9 +82,19 @@ unsafe fn endpoint(flow: EDataFlow, change: Change) -> Result<State> {
     }
 }
 pub fn update(mic: bool, change: Change) -> Result<State> {
+    update_device(
+        if mic { eCapture } else { eRender },
+        "(HATOR HYPERPUNK 3)",
+        change,
+    )
+}
+pub fn kiyo(change: Change) -> Result<State> {
+    update_device(eCapture, "(RAZER KIYO)", change)
+}
+fn update_device(flow: EDataFlow, suffix: &str, change: Change) -> Result<State> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = endpoint(if mic { eCapture } else { eRender }, change);
+        let result = endpoint(flow, suffix, change);
         CoUninitialize();
         result
     }
