@@ -151,6 +151,16 @@ impl Receiver {
         Ok(())
     }
     fn request<const N: usize>(&self, cmd: u8) -> Result<[u8; N]> {
+        // Another reader can replace the receiver's pending reply. Only retry reads.
+        for _ in 0..2 {
+            if let Ok(answer) = self.read_once(cmd) {
+                return Ok(answer);
+            }
+            thread::sleep(Duration::from_millis(160));
+        }
+        self.read_once(cmd)
+    }
+    fn read_once<const N: usize>(&self, cmd: u8) -> Result<[u8; N]> {
         let query = [5, cmd, 0, 0, 0, 0, 0, 0];
         send(&self.short, &query)?;
         thread::sleep(Duration::from_millis(60));
@@ -181,6 +191,11 @@ impl Receiver {
         let bank = r[..154].try_into().unwrap();
         Settings::parse(&bank)?;
         Ok(bank)
+    }
+    fn buttons(&self) -> Result<Option<[[u8; 4]; 6]>> {
+        let report = self.request::<520>(0x22)?;
+        let slots = std::array::from_fn(|i| std::array::from_fn(|j| report[8 + i * 4 + j]));
+        Ok((slots != [[0; 4]; 6]).then_some(slots))
     }
     fn write(&self, bank: &Bank) -> Result<()> {
         Settings::parse(bank)?;
@@ -232,12 +247,7 @@ fn backup(bank: &Bank) -> Result<()> {
 #[test]
 #[ignore = "requires an awake Pulsar mouse"]
 fn live_mouse() {
-    let r = Receiver::connect().unwrap();
-    println!(
-        "{}% {:?}",
-        r.battery().unwrap(),
-        Settings::parse(&r.bank().unwrap())
-    );
+    println!("{:?}", perform(&Action::Refresh).unwrap());
 }
 #[test]
 #[ignore = "requires a receiver with sleeping or switched off Pulsar"]
@@ -250,6 +260,7 @@ use std::sync::{Arc, Mutex, mpsc};
 pub struct Snapshot {
     pub percent: u8,
     pub settings: Settings,
+    pub buttons: Option<[[u8; 4]; 6]>,
 }
 #[derive(Clone, Default)]
 pub struct Shared(pub Arc<Mutex<Option<Snapshot>>>);
@@ -319,6 +330,7 @@ fn perform(action: &Action) -> Result<Snapshot> {
     let percent = r.battery()?;
     let bank = r.bank()?;
     let current = Settings::parse(&bank)?;
+    let buttons = r.buttons().unwrap_or_default();
     if let Action::Apply { original, desired } = action {
         if current != *original {
             return Err("Настройки мыши изменились. Обнови данные перед записью.".into());
@@ -334,11 +346,13 @@ fn perform(action: &Action) -> Result<Snapshot> {
         return Ok(Snapshot {
             percent,
             settings: *desired,
+            buttons,
         });
     }
     Ok(Snapshot {
         percent,
         settings: current,
+        buttons,
     })
 }
 pub fn profile(slot: usize, save: Option<Settings>) -> Result<Settings> {
@@ -399,8 +413,53 @@ fn patch_preserves_other_bytes() {
 // Never send a vendor profile file to HID or modify the vendor's data.
 pub struct G61 {
     pub index: usize,
+    pub id: [u8; 4],
+    pub name: String,
+    pub bindings: [String; 6],
     pub dpi: [u16; 7],
     pub colors: [[u8; 3]; 7],
+}
+fn g61_binding(entry: &[u8]) -> String {
+    let code = entry[0];
+    match (entry[3], code) {
+        (1, 0x11) => "Левая кнопка".into(),
+        (1, 0x13) => "Правая кнопка".into(),
+        (1, 0x12) => "Средняя кнопка".into(),
+        (1, 0x14) => "Вперёд".into(),
+        (1, 0x15) => "Назад".into(),
+        (2, 0xa0) if entry[29] != 0 && entry[28] == 0 && entry[30..36].iter().all(|v| *v == 0) => {
+            key_name(entry[29])
+        }
+        (8, 0xae) => "Заводское назначение (08 AE)".into(),
+        _ => format!("Код G61 · {:02X} {code:02X}", entry[3]),
+    }
+}
+fn key_name(vk: u8) -> String {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+    match vk {
+        0x70..=0x87 => return format!("F{}", vk - 0x70 + 1),
+        b'0'..=b'9' | b'A'..=b'Z' => return char::from(vk).to_string(),
+        _ => {}
+    }
+    let mut name = [0u16; 80];
+    let len = unsafe {
+        let scan = MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX);
+        if scan == 0 {
+            0
+        } else {
+            let param = ((scan & 255) << 16) | if scan >> 8 == 0xe0 { 1 << 24 } else { 0 };
+            GetKeyNameTextW(param as i32, name.as_mut_ptr(), name.len() as i32)
+        }
+    };
+    if len > 0 {
+        String::from_utf16_lossy(&name[..len as usize])
+    } else {
+        format!("VK {vk:02X}")
+    }
+}
+pub fn selected_g61() -> Option<[u8; 4]> {
+    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("BY-COMBO3/curid.dct");
+    fs::read(path).ok()?.try_into().ok()
 }
 fn decode_g61(data: &[u8]) -> Vec<G61> {
     const RECORD: usize = 56724;
@@ -431,6 +490,18 @@ fn decode_g61(data: &[u8]) -> Vec<G61> {
             }
             Some(G61 {
                 index: index + 1,
+                id: r[8..12].try_into().ok()?,
+                name: String::from_utf16_lossy(
+                    &r[532..596]
+                        .chunks_exact(2)
+                        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                        .take_while(|c| *c != 0)
+                        .collect::<Vec<_>>(),
+                ),
+                bindings: std::array::from_fn(|i| {
+                    let offset = 35004 + i * 88;
+                    g61_binding(&r[offset..offset + 88])
+                }),
                 dpi,
                 colors,
             })
@@ -455,11 +526,29 @@ fn live_g61() {
     let p = g61_profiles();
     assert!(!p.is_empty());
     for s in p {
-        println!("G61 profile {} {:?}", s.index, s.dpi);
+        println!(
+            "G61 profile {} {} {:?} selected {}",
+            s.index,
+            s.name,
+            s.bindings,
+            Some(s.id) == selected_g61()
+        );
     }
 }
 #[test]
 fn reject_invalid_g61() {
     assert!(decode_g61(&[]).is_empty());
     assert!(decode_g61(&vec![0; 680688]).is_empty());
+}
+#[test]
+fn read_g61_shortcut() {
+    let mut entry = [0; 88];
+    entry[0] = 0xa0;
+    entry[3] = 2;
+    entry[29] = 0x74;
+    assert_eq!(g61_binding(&entry), "F5");
+    entry[29] = 0x70;
+    assert_eq!(g61_binding(&entry), "F1");
+    entry[28] = 1;
+    assert_ne!(g61_binding(&entry), "F1");
 }

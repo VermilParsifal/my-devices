@@ -10,6 +10,8 @@ pub(super) struct Editor {
     selected: usize,
     cached: Option<Settings>,
     g61: Vec<mouse::G61>,
+    g61_id: Option<[u8; 4]>,
+    viewed: usize,
     tab: usize,
 }
 impl Editor {
@@ -24,13 +26,27 @@ impl Editor {
             selected: 1,
             cached: None,
             g61: vec![],
+            g61_id: None,
+            viewed: 0,
             tab: 0,
         }
     }
     pub fn refresh(&mut self) {
+        if self.tab != 0 {
+            self.read_g61();
+        }
         if !self.writing {
             let _ = self.client.tx.send(Action::Refresh);
         }
+    }
+    fn read_g61(&mut self) {
+        self.g61 = mouse::g61_profiles();
+        self.g61_id = mouse::selected_g61();
+        self.viewed = self
+            .g61
+            .iter()
+            .position(|p| Some(p.id) == self.g61_id)
+            .unwrap_or_default();
     }
     pub fn poll(&mut self) {
         while let Ok((applied, result)) = self.client.rx.try_recv() {
@@ -99,7 +115,7 @@ impl Editor {
         }
         ui.add_space(GUTTER);
         ui.horizontal_wrapped(|ui| {
-            for (index, name) in ["Чувствительность", "Профили"].iter().enumerate()
+            for (index, name) in ["Чувствительность", "Профили", "Кнопки"].iter().enumerate()
             {
                 let active = self.tab == index;
                 if ui
@@ -116,14 +132,20 @@ impl Editor {
                 {
                     self.tab = index;
                     self.message.clear();
+                    if index != 0 {
+                        self.read_g61();
+                    }
                     if index == 1 {
                         self.cached = mouse::profile(self.selected, None).ok();
-                        self.g61 = mouse::g61_profiles();
                     }
                 }
             }
         });
         ui.add_space(8.);
+        if self.tab == 2 {
+            self.buttons(ui, now);
+            return back;
+        }
         let Some(mut edit) = self.draft else {
             ui.label("Включи мышь и подключи приёмник 2,4 ГГц. Настройки появятся автоматически.");
             return back;
@@ -203,6 +225,77 @@ impl Editor {
         }
         back
     }
+    fn buttons(&mut self, ui: &mut Ui, now: Option<mouse::Snapshot>) {
+        let raw = now.and_then(|s| s.buttons);
+        panel().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Назначения кнопок");
+            let note = match (now, raw) {
+                (None, _) => "Мышь недоступна. Ниже показаны локальные профили G61.",
+                (_, None) => "Мышь не сообщила назначения. Данные G61 могут отличаться.",
+                _ => "Назначения из G61 и коды приёмника показаны отдельно.",
+            };
+            ui.colored_label(MUTED, note);
+            ui.add_space(10.);
+            ui.horizontal_wrapped(|ui| {
+                for (i, p) in self.g61.iter().enumerate() {
+                    let label = if p.name.is_empty() {
+                        format!("Профиль {}", p.index)
+                    } else {
+                        p.name.clone()
+                    };
+                    let label = if Some(p.id) == self.g61_id {
+                        format!("{label} · выбран в G61")
+                    } else {
+                        label
+                    };
+                    ui.selectable_value(&mut self.viewed, i, label);
+                }
+            });
+            let p = self.g61.get(self.viewed);
+            if p.is_none() {
+                ui.colored_label(SUN, "Совместимые профили G61 не найдены.");
+            }
+            ui.add_space(10.);
+            egui::Grid::new("pulsar-buttons")
+                .min_col_width(95.)
+                .spacing(vec2(20., 12.))
+                .show(ui, |ui| {
+                    ui.colored_label(MUTED, "Кнопка мыши");
+                    ui.colored_label(MUTED, "Профиль G61");
+                    if raw.is_some() {
+                        ui.colored_label(MUTED, "Байты HID");
+                    }
+                    ui.end_row();
+                    for (i, name) in [
+                        "Левая",
+                        "Правая",
+                        "Колесо",
+                        "Боковая передняя",
+                        "Боковая задняя",
+                        "За колесом",
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        ui.label(format!("{}   {name}", i + 1));
+                        ui.colored_label(
+                            if i == 5 { SUN } else { TEXT },
+                            p.map_or("—", |s| s.bindings[i].as_str()),
+                        );
+                        if let Some(slots) = raw {
+                            ui.monospace(format!("{:02X?}", slots[i]));
+                        }
+                        ui.end_row();
+                    }
+                });
+            ui.add_space(12.);
+            ui.colored_label(
+                MUTED,
+                "Просмотр профиля не меняет назначения, DPI и активную ступень.",
+            );
+        });
+    }
     fn profiles(&mut self, ui: &mut Ui, edit: &mut Settings) {
         panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -281,7 +374,6 @@ impl Editor {
                             if ui.button(format!("Загрузить №{}", p.index)).clicked() {
                                 edit.dpi = p.dpi;
                                 edit.colors = p.colors;
-                                edit.count = 7;
                                 self.message = format!(
                                     "G61 №{} загружен в редактор. Мышь не изменена.",
                                     p.index
