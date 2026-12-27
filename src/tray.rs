@@ -43,6 +43,7 @@ pub enum Event {
     Gamepad,
     Shortcut(Shortcut),
     Battery(Option<crate::battery::Battery>),
+    Headset(Option<crate::battery::Battery>),
     Show,
     Exit,
     Status { visible: bool, wheel: bool },
@@ -122,6 +123,7 @@ struct State {
     rect: Option<RECT>,
     shared: Option<std::sync::Arc<gamepad::SharedState>>,
     watch: Option<crate::battery::Watch>,
+    headset: Option<crate::headset::Watch>,
     panel: crate::panel::Panel,
     remainder: i32,
 }
@@ -160,6 +162,7 @@ fn create_window(
                 hook: null_mut(),
                 rect: None,
                 watch: crate::battery::Watch::start(shared.clone()),
+                headset: Some(crate::headset::Watch::new()),
                 shared: Some(shared),
                 panel: Default::default(),
                 remainder: 0,
@@ -332,6 +335,13 @@ unsafe extern "system" fn window_proc(
                     state.panel.update(sample);
                     state.notify(Event::Battery(sample));
                 }
+                let level = state
+                    .headset
+                    .as_mut()
+                    .and_then(crate::headset::Watch::sample);
+                if state.panel.update_headset(level) {
+                    state.notify(Event::Headset(level));
+                }
                 if state.added {
                     if let Some(pad) = &state.shared {
                         state.panel.set_phase(pad.status.lock().unwrap().phase);
@@ -475,6 +485,7 @@ mod tests {
         let (monitor_tx, commands) = mpsc::channel();
         let mut state = State {
             watch: None,
+            headset: None,
             shared: None,
             context: Context::default(),
             event_tx,

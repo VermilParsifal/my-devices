@@ -71,7 +71,7 @@ pub struct Watch {
     _stop: mpsc::Sender<()>,
 }
 impl Watch {
-    pub fn new(ctx: eframe::egui::Context) -> Self {
+    pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
         let (stop, quit) = mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -85,7 +85,6 @@ impl Watch {
                         if tx.send((Instant::now(), sample)).is_err() {
                             break;
                         }
-                        ctx.request_repaint();
                     }
                     if !matches!(
                         quit.recv_timeout(Duration::from_secs(20)),

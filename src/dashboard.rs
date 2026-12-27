@@ -33,7 +33,7 @@ enum Page {
 }
 
 pub struct Dashboard {
-    headset: crate::headset::Watch,
+    headset: Option<crate::battery::Battery>,
     gamepad: gamepad::Gamepad,
     minimize_on_start: bool,
     battery: Option<crate::battery::Battery>,
@@ -70,7 +70,7 @@ impl Dashboard {
             gamepad.shared.clone(),
         );
         let mut app = Self {
-            headset: crate::headset::Watch::new(context.clone()),
+            headset: None,
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
@@ -365,7 +365,7 @@ impl Dashboard {
                     .copied()
                     .unwrap_or_default();
                 let battery = if matches!(DEVICES[index].kind, Kind::Headset) {
-                    self.headset.sample()
+                    self.headset
                 } else {
                     self.battery
                 };
@@ -399,6 +399,7 @@ impl eframe::App for Dashboard {
                 }
                 Event::Shortcut(cmd) => self.gamepad.shortcut(cmd),
                 Event::Battery(sample) => self.battery = sample,
+                Event::Headset(sample) => self.headset = sample,
                 Event::Show => self.show(context),
                 Event::Exit => {
                     self.quitting = true;

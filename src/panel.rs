@@ -11,16 +11,19 @@ use windows_sys::core::w;
 
 const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
 const KEY: u32 = 0xff00ff;
+const WIDTH: i32 = 182;
 
 thread_local! {
     static PHASE:Cell<gamepad::BridgePhase>=const{Cell::new(gamepad::BridgePhase::WaitingController)};
     static SAMPLE: Cell<Option<Battery>> = const { Cell::new(None) };
+    static HEADSET: Cell<Option<Battery>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
 pub struct Panel {
     hwnd: HWND,
     sample: Option<Battery>,
+    headset: Option<Battery>,
     placement: Option<(i32, i32, i32, i32)>,
 }
 
@@ -46,8 +49,10 @@ impl Panel {
             }
         }
         SAMPLE.set(None);
+        HEADSET.set(None);
         *self = Self {
             sample: self.sample,
+            headset: self.headset,
             ..Self::default()
         };
     }
@@ -65,7 +70,7 @@ impl Panel {
                 return;
             };
             let dpi = GetDpiForWindow(bar) as i32;
-            let width = 108 * dpi / 96;
+            let width = WIDTH * dpi / 96;
             let height = (32 * dpi / 96).min(area.bottom - area.top);
             let x = edge.left - area.left - width - 4 * dpi / 96;
             let y = (area.bottom - area.top - height) / 2;
@@ -93,7 +98,7 @@ impl Panel {
                 self.hwnd = CreateWindowExW(
                     WS_EX_NOACTIVATE | WS_EX_LAYERED,
                     CLASS,
-                    w!("8BitDo · Яркость"),
+                    w!("8BitDo · HATOR · Яркость"),
                     WS_CHILD | WS_CLIPSIBLINGS,
                     x,
                     y,
@@ -137,6 +142,14 @@ impl Panel {
         }
     }
 
+    pub fn update_headset(&mut self, sample: Option<Battery>) -> bool {
+        if self.headset == sample {
+            return false;
+        }
+        self.headset = sample;
+        self.update(self.sample);
+        true
+    }
     pub fn update(&mut self, sample: Option<Battery>) {
         self.sample = sample;
         if self.hwnd.is_null() {
@@ -144,9 +157,11 @@ impl Panel {
         }
         unsafe {
             SAMPLE.set(sample);
-            let title = sample.map_or_else(
-                || "8BitDo · Яркость".into(),
-                |b| format!("8BitDo · {}% · Яркость", b.percent),
+            HEADSET.set(self.headset);
+            let title = format!(
+                "8BitDo {} · HATOR {} · Яркость",
+                label(sample),
+                label(self.headset)
             );
             let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
             SetWindowTextW(self.hwnd, wide.as_ptr());
@@ -171,13 +186,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
     }
 }
 
+fn label(sample: Option<Battery>) -> String {
+    sample.map_or_else(|| "—".into(), |b| format!("{}%", b.percent))
+}
+
+fn battery_color(sample: Option<Battery>) -> u32 {
+    match sample {
+        Some(b) if b.charging => 0xb6ec85,
+        Some(b) if b.percent <= 20 => 0x777aff,
+        Some(_) => 0xfff6eb,
+        None => 0xb3a394,
+    }
+}
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = zeroed();
         let dc = BeginPaint(hwnd, &mut ps);
         let mut r: RECT = zeroed();
         GetClientRect(hwnd, &mut r);
-        let px = |n: i32| (n * r.right + 54) / 108;
+        let px = |n: i32| (n * r.right + WIDTH / 2) / WIDTH;
         let saved = SaveDC(dc);
         let brush = GetStockObject(DC_BRUSH);
         SelectObject(dc, brush);
@@ -223,13 +251,7 @@ fn paint(hwnd: HWND) {
             DeleteObject(font);
         };
         let sample = SAMPLE.get();
-        let color = match sample {
-            Some(b) if b.charging => 0xb6ec85,
-            Some(b) if b.percent <= 20 => 0x777aff,
-            Some(_) => 0xfff6eb,
-            None => 0xb3a394,
-        };
-        let label = sample.map_or_else(|| "—".into(), |b| format!("{}%", b.percent));
+        let headset = HEADSET.get();
         use gamepad::BridgePhase::*;
         let icon_color = match PHASE.get() {
             MouseMode => 0xf5d564,
@@ -240,19 +262,48 @@ fn paint(hwnd: HWND) {
             WaitingController => 0xb3a394,
         };
         draw(4, 30, 18, w!("Segoe MDL2 Assets"), icon_color, "\u{e7fc}");
-        draw(29, 73, 14, w!("Segoe UI Semibold"), color, &label);
-        SetDCBrushColor(dc, 0x594837);
-        FillRect(
-            dc,
-            &RECT {
-                left: px(75),
-                right: px(76),
-                top: px(7),
-                bottom: r.bottom - px(7),
-            },
-            brush,
+        draw(
+            29,
+            73,
+            14,
+            w!("Segoe UI Semibold"),
+            battery_color(sample),
+            &label(sample),
         );
-        draw(76, 107, 17, w!("Segoe MDL2 Assets"), 0x79ceff, "\u{e706}");
+        draw(
+            78,
+            105,
+            17,
+            w!("Segoe MDL2 Assets"),
+            if headset.is_some() {
+                0xe3caab
+            } else {
+                0xb3a394
+            },
+            "\u{e7f6}",
+        );
+        draw(
+            104,
+            148,
+            14,
+            w!("Segoe UI Semibold"),
+            battery_color(headset),
+            &label(headset),
+        );
+        SetDCBrushColor(dc, 0x594837);
+        for x in [75, 150] {
+            FillRect(
+                dc,
+                &RECT {
+                    left: px(x),
+                    right: px(x + 1),
+                    top: px(7),
+                    bottom: r.bottom - px(7),
+                },
+                brush,
+            );
+        }
+        draw(151, 181, 17, w!("Segoe MDL2 Assets"), 0x79ceff, "\u{e706}");
         RestoreDC(dc, saved);
         EndPaint(hwnd, &ps);
     }
@@ -260,20 +311,53 @@ fn paint(hwnd: HWND) {
 
 #[cfg(test)]
 #[test]
+fn battery_updates_are_independent() {
+    let mut panel = Panel::default();
+    let pad = Some(Battery {
+        percent: 99,
+        charging: false,
+    });
+    let headphones = Some(Battery {
+        percent: 18,
+        charging: false,
+    });
+    panel.update(pad);
+    assert!(panel.update_headset(headphones));
+    assert!(!panel.update_headset(headphones));
+    assert_eq!(label(panel.sample), "99%");
+    assert_eq!(battery_color(panel.headset), 0x777aff);
+    panel.remove();
+    assert_eq!(panel.headset, headphones);
+    panel.update(None);
+    assert_eq!(label(panel.headset), "18%");
+    assert!(panel.update_headset(None));
+    assert_eq!(label(panel.headset), "—");
+}
+
+#[cfg(test)]
+#[test]
 #[ignore = "requires the interactive Windows taskbar"]
 fn taskbar_hit_test() {
     let mut panel = Panel::default();
+    panel.update(Some(Battery {
+        percent: 100,
+        charging: false,
+    }));
+    panel.update_headset(Some(Battery {
+        percent: 100,
+        charging: true,
+    }));
     panel.refresh(null_mut());
     unsafe {
         UpdateWindow(panel.hwnd);
     }
     let rect = bounds(panel.hwnd).expect("panel creation");
-    let point = POINT {
-        x: (rect.left + rect.right) / 2,
+    let points = [35, 112, 165].map(|x| POINT {
+        x: rect.left + (rect.right - rect.left) * x / WIDTH,
         y: (rect.top + rect.bottom) / 2,
-    };
-    let hit = panel.contains(point);
+    });
+    let hit = points.map(|point| panel.contains(point));
     panel.remove();
-    assert!(hit, "panel is obscured at {}, {}", point.x, point.y);
-    assert!(!panel.contains(point));
+    assert_eq!(hit, [true; 3]);
+    assert!(!panel.contains(points[0]));
 }
