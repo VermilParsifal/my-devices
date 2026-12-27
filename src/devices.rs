@@ -75,7 +75,7 @@ pub const DEVICES: &[Device] = &[
     Device {
         name: "HATOR Hyperpunk 3 Wireless",
         category: "Гарнитура",
-        detail: "Заряд по USB не определяется",
+        detail: "Нет данных Bluetooth LE",
         kind: Kind::Headset,
         detect: Detection::Usb("379A&PID_6300"),
     },

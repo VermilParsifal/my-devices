@@ -33,6 +33,7 @@ enum Page {
 }
 
 pub struct Dashboard {
+    headset: crate::headset::Watch,
     gamepad: gamepad::Gamepad,
     minimize_on_start: bool,
     battery: Option<crate::battery::Battery>,
@@ -69,6 +70,7 @@ impl Dashboard {
             gamepad.shared.clone(),
         );
         let mut app = Self {
+            headset: crate::headset::Watch::new(context.clone()),
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
@@ -362,7 +364,12 @@ impl Dashboard {
                     .get(index)
                     .copied()
                     .unwrap_or_default();
-                if device_card(ui, &DEVICES[index], presence, width, self.battery) {
+                let battery = if matches!(DEVICES[index].kind, Kind::Headset) {
+                    self.headset.sample()
+                } else {
+                    self.battery
+                };
+                if device_card(ui, &DEVICES[index], presence, width, battery) {
                     self.open_gamepad();
                 }
             },
@@ -677,8 +684,9 @@ fn device_card(
             },
         );
         ui.horizontal(|ui| status(ui, presence));
-        if matches!(device.kind, Kind::Gamepad)
-            && matches!(presence, Presence::Connected | Presence::XInput)
+        if (matches!(device.kind, Kind::Gamepad)
+            && matches!(presence, Presence::Connected | Presence::XInput))
+            || (matches!(device.kind, Kind::Headset) && battery.is_some())
         {
             let label = battery.map_or_else(
                 || "Заряд —".to_owned(),

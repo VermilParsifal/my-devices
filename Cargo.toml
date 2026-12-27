@@ -8,6 +8,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+windows = { version = "0.62.2", features = ["Devices_Bluetooth_Advertisement", "Foundation", "Storage_Streams", "Win32_System_WinRT"] }
 gamepad = {package = "my-devices-gamepad", path = "gamepad"}
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow"] }
 windows-sys = { version = "0.59", features = [

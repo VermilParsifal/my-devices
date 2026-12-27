@@ -3,6 +3,7 @@
 mod battery;
 mod dashboard;
 mod devices;
+mod headset;
 mod icon;
 mod monitors;
 mod panel;
