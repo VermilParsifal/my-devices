@@ -150,33 +150,49 @@ impl Profile {
 #[derive(Clone, Copy)]
 enum Dialog {
     Add,
-    Rename(usize),
     Delete(usize),
+}
+struct Rename {
+    index: usize,
+    name: String,
+    focus: bool,
+}
+enum EditAction {
+    Save,
+    Cancel,
 }
 #[derive(Default)]
 pub(super) struct Library {
     list: Vec<Profile>,
+    #[cfg(test)]
+    test_path: Option<PathBuf>,
     name: String,
     pub(super) loaded: bool,
     pending: Option<Profile>,
     selected: Option<usize>,
     initialized: bool,
     dialog: Option<Dialog>,
+    rename: Option<Rename>,
     focus_name: bool,
 }
 impl Library {
     pub(super) fn cancel(&mut self) {
         self.pending = None;
         self.initialized = false;
+        self.rename = None;
         self.dialog = None;
     }
-    fn path() -> std::io::Result<PathBuf> {
+    fn path(&self) -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        if let Some(path) = &self.test_path {
+            return Ok(path.clone());
+        }
         Ok(preference_path()
             .ok_or_else(|| std::io::Error::other("Нет LOCALAPPDATA"))?
             .with_file_name("kiyo-profiles.json"))
     }
     fn read(&mut self) -> std::io::Result<()> {
-        let path = Self::path()?;
+        let path = self.path()?;
         if path.try_exists()? {
             self.list = serde_json::from_slice(&std::fs::read(path)?)?;
         }
@@ -184,7 +200,7 @@ impl Library {
         Ok(())
     }
     fn write(&mut self, list: Vec<Profile>) -> std::io::Result<()> {
-        let path = Self::path()?;
+        let path = self.path()?;
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
@@ -280,18 +296,9 @@ impl CameraPage {
             .show(ctx, |ui| {
                 ui.set_width(330.);
                 match dialog {
-                    Dialog::Add | Dialog::Rename(_) => {
-                        let rename = if let Dialog::Rename(i) = dialog {
-                            Some(i)
-                        } else {
-                            None
-                        };
-                        if rename.is_some() {
-                            ui.heading("Переименовать пресет");
-                        } else {
-                            ui.heading("Новый пресет");
-                            ui.label("Сохранить текущие настройки камеры и изображения");
-                        }
+                    Dialog::Add => {
+                        ui.heading("Новый пресет");
+                        ui.label("Сохранить текущие настройки камеры и изображения");
                         let entry = ui.add(
                             egui::TextEdit::singleline(&mut self.library.name)
                                 .hint_text("Название пресета")
@@ -302,21 +309,14 @@ impl CameraPage {
                             entry.request_focus();
                         }
                         let name = self.library.name.trim();
-                        let valid = self.available_name(name, rename);
+                        let valid = self.available_name(name, None);
                         if !valid && !name.is_empty() {
                             ui.colored_label(SUN, "Это название уже занято");
                         }
                         ui.add_space(8.);
                         ui.horizontal(|ui| {
                             accept = ui
-                                .add_enabled(
-                                    valid,
-                                    egui::Button::new(if rename.is_some() {
-                                        "Переименовать"
-                                    } else {
-                                        "Создать"
-                                    }),
-                                )
+                                .add_enabled(valid, egui::Button::new("Создать"))
                                 .clicked()
                                 || (valid
                                     && entry.lost_focus()
@@ -346,16 +346,6 @@ impl CameraPage {
         } else if accept {
             match dialog {
                 Dialog::Add => self.save_profile(self.library.name.trim().to_owned(), None),
-                Dialog::Rename(i) => {
-                    let mut list = self.library.list.clone();
-                    list[i].name = self.library.name.trim().to_owned();
-                    match self.library.write(list) {
-                        Ok(()) => self.library.dialog = None,
-                        Err(e) => {
-                            self.error = Some(format!("Не удалось переименовать пресет · {e}"))
-                        }
-                    }
-                }
                 Dialog::Delete(i) => {
                     let mut list = self.library.list.clone();
                     list.remove(i);
@@ -382,6 +372,58 @@ impl CameraPage {
                     && p.belongs_to(self)
                     && p.name.to_lowercase() == name.to_lowercase()
             })
+    }
+    fn inline_name(&self, ui: &mut Ui, edit: &mut Rename, width: f32) -> Option<EditAction> {
+        use egui::text::{CCursor, CCursorRange};
+        let mut out = egui::TextEdit::singleline(&mut edit.name)
+            .char_limit(40)
+            .desired_width(width)
+            .min_size(vec2(width, 26.))
+            .frame(
+                Frame::new()
+                    .fill(BACKGROUND)
+                    .stroke(Stroke::new(1., SUN))
+                    .corner_radius(6)
+                    .inner_margin(Margin::symmetric(6, 2)),
+            )
+            .show(ui);
+        if std::mem::take(&mut edit.focus) {
+            out.response.request_focus();
+            out.state.cursor.set_char_range(Some(CCursorRange::two(
+                CCursor::new(0),
+                CCursor::new(edit.name.chars().count()),
+            )));
+            out.state.store(ui.ctx(), out.response.id);
+        }
+        let name = edit.name.trim();
+        let valid = self.available_name(name, Some(edit.index));
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        if !valid {
+            let why = if name.is_empty() {
+                "Введи название"
+            } else {
+                "Это название уже занято"
+            };
+            ui.painter().rect_stroke(
+                out.response.rect,
+                6.,
+                Stroke::new(1., Color32::from_rgb(255, 133, 128)),
+                egui::StrokeKind::Inside,
+            );
+            out.response.response.clone().on_hover_text(why);
+            if enter {
+                out.response.request_focus();
+            }
+        }
+        let save = edit_button(ui, true, valid);
+        let cancel = edit_button(ui, false, true);
+        if cancel {
+            Some(EditAction::Cancel)
+        } else if valid && (save || enter) {
+            Some(EditAction::Save)
+        } else {
+            None
+        }
     }
     pub(super) fn profiles(&mut self, ui: &mut Ui) {
         if self.device.is_none() {
@@ -416,6 +458,8 @@ impl CameraPage {
         let mut apply = None;
         let mut dialog = None;
         let mut update = false;
+        let mut rename = self.library.rename.take();
+        let mut edit_action = None;
         ui.horizontal(|ui| {
             ui.strong("Пресет");
             let width = (ui.available_width() - if changed { 98. } else { 0. }).min(258.);
@@ -440,76 +484,89 @@ impl CameraPage {
                 ],
                 Stroke::new(1.6, if response.hovered() { SUN } else { MUTED }),
             ));
-            egui::Popup::menu(&response)
+            let popup = egui::Popup::menu(&response)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .width(width)
                 .gap(4.)
-                .frame(panel().inner_margin(5).corner_radius(9))
-                .show(|ui| {
-                    ui.set_width(width - 12.);
-                    ui.spacing_mut().item_spacing = vec2(2., 2.);
-                    ui.spacing_mut().interact_size = vec2(24., 24.);
-                    let full = ui.available_width();
-                    if ui
-                        .add_enabled(
-                            standard.is_some(),
-                            preset_row("Стандарт", selected.is_none() && is_default, full),
-                        )
-                        .on_hover_text("Настройки камеры по умолчанию, без обработки")
-                        .clicked()
-                    {
-                        apply = standard.map(|p| (p, None));
-                    }
-                    egui::ScrollArea::vertical()
-                        .max_height(208.)
-                        .auto_shrink([false, true])
-                        .show(ui, |ui| {
-                            for (i, p) in self
-                                .library
-                                .list
-                                .iter()
-                                .enumerate()
-                                .filter(|(_, p)| p.belongs_to(self))
-                            {
-                                ui.push_id(i, |ui| {
-                                    ui.horizontal(|ui| {
-                                        let w = ui.available_width()
-                                            - 2. * (24. + ui.spacing().item_spacing.x);
-                                        if ui
-                                            .add(preset_row(&p.name, selected == Some(i), w))
-                                            .on_hover_text(format!(
-                                                "{} · {}",
-                                                p.name,
-                                                p.mode.label()
-                                            ))
-                                            .clicked()
-                                        {
-                                            apply = Some((p.clone(), Some(i)));
-                                        }
-                                        if pencil(ui, &p.name) {
-                                            dialog = Some(Dialog::Rename(i));
-                                        }
-                                        if trash(ui, &p.name) {
-                                            dialog = Some(Dialog::Delete(i));
-                                        }
-                                    })
-                                });
-                            }
-                        });
-                    ui.separator();
-                    if ui
-                        .add(
-                            egui::Button::new((
-                                RichText::new("+  Добавить").color(SUN),
-                                egui::Atom::grow(),
-                            ))
-                            .min_size(vec2(full, 26.))
-                            .frame_when_inactive(false),
-                        )
-                        .clicked()
-                    {
-                        dialog = Some(Dialog::Add);
-                    }
-                });
+                .frame(panel().inner_margin(5).corner_radius(9));
+            let popup_id = popup.get_id();
+            popup.show(|ui| {
+                ui.set_width(width - 12.);
+                ui.spacing_mut().item_spacing = vec2(2., 2.);
+                ui.spacing_mut().interact_size = vec2(24., 24.);
+                let full = ui.available_width();
+                if ui
+                    .add_enabled(
+                        standard.is_some(),
+                        preset_row("Стандарт", selected.is_none() && is_default, full),
+                    )
+                    .on_hover_text("Настройки камеры по умолчанию, без обработки")
+                    .clicked()
+                {
+                    apply = standard.map(|p| (p, None));
+                }
+                egui::ScrollArea::vertical()
+                    .max_height(208.)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        for (i, p) in self
+                            .library
+                            .list
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| p.belongs_to(self))
+                        {
+                            ui.push_id(i, |ui| {
+                                ui.horizontal(|ui| {
+                                    let w = ui.available_width()
+                                        - 2. * (24. + ui.spacing().item_spacing.x);
+                                    if let Some(edit) = rename.as_mut().filter(|e| e.index == i) {
+                                        edit_action = self.inline_name(ui, edit, w);
+                                        return;
+                                    }
+                                    if ui
+                                        .add(preset_row(&p.name, selected == Some(i), w))
+                                        .on_hover_text(format!("{} · {}", p.name, p.mode.label()))
+                                        .clicked()
+                                    {
+                                        apply = Some((p.clone(), Some(i)));
+                                    }
+                                    if pencil(ui, &p.name) {
+                                        rename = Some(Rename {
+                                            index: i,
+                                            name: p.name.clone(),
+                                            focus: true,
+                                        });
+                                        ui.ctx().request_repaint();
+                                    }
+                                    if trash(ui, &p.name) {
+                                        dialog = Some(Dialog::Delete(i));
+                                    }
+                                })
+                            });
+                        }
+                    });
+                ui.separator();
+                if ui
+                    .add(
+                        egui::Button::new((
+                            RichText::new("+  Добавить").color(SUN),
+                            egui::Atom::grow(),
+                        ))
+                        .min_size(vec2(full, 26.))
+                        .frame_when_inactive(false),
+                    )
+                    .clicked()
+                {
+                    dialog = Some(Dialog::Add);
+                }
+                if apply.is_some() || dialog.is_some() {
+                    ui.close();
+                }
+            });
+            if !egui::Popup::is_id_open(ui.ctx(), popup_id) || apply.is_some() || dialog.is_some() {
+                rename = None;
+            }
             if changed {
                 update = ui
                     .button("Сохранить")
@@ -518,6 +575,20 @@ impl CameraPage {
             }
         });
         ui.add_space(6.);
+        if let Some(edit) = rename {
+            match edit_action {
+                Some(EditAction::Cancel) => {}
+                Some(EditAction::Save) => {
+                    let mut list = self.library.list.clone();
+                    list[edit.index].name = edit.name.trim().to_owned();
+                    if let Err(e) = self.library.write(list) {
+                        self.error = Some(format!("Не удалось переименовать пресет · {e}"));
+                        self.library.rename = Some(edit);
+                    }
+                }
+                None => self.library.rename = Some(edit),
+            }
+        }
         if let Some((p, id)) = apply {
             self.apply_profile(ui.ctx(), p, id);
             return;
@@ -527,11 +598,7 @@ impl CameraPage {
         }
         if let Some(d) = dialog {
             self.library.dialog = Some(d);
-            self.library.name = if let Dialog::Rename(i) = d {
-                self.library.list[i].name.clone()
-            } else {
-                String::new()
-            };
+            self.library.name.clear();
             self.library.focus_name = true;
             ui.ctx().request_repaint();
         } else {
@@ -547,10 +614,47 @@ fn preset_row(name: &str, active: bool, width: f32) -> egui::Button<'_> {
         .truncate()
         .corner_radius(6);
     if active {
-        button.fill(BACKGROUND).stroke(Stroke::new(1., SUN))
+        button.fill(BACKGROUND).stroke(Stroke::NONE)
     } else {
         button.frame_when_inactive(false)
     }
+}
+fn edit_button(ui: &mut Ui, save: bool, enabled: bool) -> bool {
+    let r = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(vec2(24., 24.)).frame(false),
+    );
+    let hint = if save {
+        "Сохранить имя · Enter"
+    } else {
+        "Отменить · Esc"
+    };
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, hint));
+    let c = r.rect.center();
+    let stroke = Stroke::new(
+        1.6,
+        if !enabled {
+            OUTLINE
+        } else if r.hovered() {
+            SUN
+        } else if save {
+            READY
+        } else {
+            MUTED
+        },
+    );
+    if save {
+        ui.painter().add(egui::Shape::line(
+            vec![c + vec2(-5., 0.), c + vec2(-1., 4.), c + vec2(6., -4.)],
+            stroke,
+        ));
+    } else {
+        for x in [-4., 4.] {
+            ui.painter()
+                .line_segment([c + vec2(x, -4.), c + vec2(-x, 4.)], stroke);
+        }
+    }
+    r.on_hover_text(hint).clicked()
 }
 fn pencil(ui: &mut Ui, name: &str) -> bool {
     let r = ui.add_sized([24., 24.], egui::Button::new("").frame(false));
@@ -792,16 +896,21 @@ fn standard_uses_supported_defaults_and_reserves_its_name() {
 
 #[test]
 fn trash_opens_confirmation_and_escape_keeps_profile() {
-    check_preset_actions(false, 440.);
+    check_preset_actions(false, 440., false);
 }
 
 #[test]
 fn pencil_opens_rename_without_applying_preset() {
-    check_preset_actions(true, 940.);
+    check_preset_actions(true, 940., false);
+}
+
+#[test]
+fn enter_saves_only_the_new_preset_name() {
+    check_preset_actions(true, 440., true);
 }
 
 #[cfg(test)]
-fn check_preset_actions(rename: bool, width: f32) {
+fn check_preset_actions(rename: bool, width: f32, save: bool) {
     use egui::{Event, Modifiers, PointerButton};
     let ctx = Context::default();
     let m = Mode {
@@ -819,6 +928,11 @@ fn check_preset_actions(rename: bool, width: f32) {
         ..Default::default()
     };
     page.library.loaded = true;
+    let temp = std::env::temp_dir().join(format!(
+        "kiyo-edit-{}-{rename}-{save}.json",
+        std::process::id()
+    ));
+    page.library.test_path = Some(temp.clone());
     let mut p = Profile::capture(&page, "Тест".into()).unwrap();
     p.mirror = true;
     page.library.list.push(p);
@@ -879,8 +993,11 @@ fn check_preset_actions(rename: bool, width: f32) {
     assert!(text_pos("+  Добавить").y > icon.y);
     if rename {
         click(&mut page, icon - vec2(26., 0.));
-        assert!(matches!(page.library.dialog, Some(Dialog::Rename(0))));
-        assert_eq!(page.library.name, "Тест");
+        assert!(page.library.dialog.is_none());
+        assert_eq!(page.library.rename.as_ref().unwrap().name, "Тест");
+        frame(&mut page, vec![]);
+        frame(&mut page, vec![Event::Text("Новое".into())]);
+        assert_eq!(page.library.rename.as_ref().unwrap().name, "Новое");
     } else {
         click(&mut page, icon);
         assert!(matches!(page.library.dialog, Some(Dialog::Delete(0))));
@@ -890,7 +1007,11 @@ fn check_preset_actions(rename: bool, width: f32) {
     frame(
         &mut page,
         vec![Event::Key {
-            key: egui::Key::Escape,
+            key: if save {
+                egui::Key::Enter
+            } else {
+                egui::Key::Escape
+            },
             physical_key: None,
             pressed: true,
             repeat: false,
@@ -898,5 +1019,14 @@ fn check_preset_actions(rename: bool, width: f32) {
         }],
     );
     assert!(page.library.dialog.is_none());
+    assert!(page.library.rename.is_none());
+    if save {
+        page.library.read().unwrap();
+        std::fs::remove_file(temp).unwrap();
+        assert_eq!(page.library.list[0].name, "Новое");
+        assert!(page.library.list[0].mirror && !page.mirror);
+    } else {
+        assert_eq!(page.library.list[0].name, "Тест");
+    }
     assert_eq!(page.library.list.len(), 1);
 }
