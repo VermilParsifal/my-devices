@@ -880,7 +880,11 @@ fn device_card(
                         "Заряд {}%{}",
                         b.percent,
                         if b.charging && matches!(device.kind, Kind::Mouse) {
-                            " · Заряд растёт"
+                            if b.percent == 100 {
+                                " · На питании"
+                            } else {
+                                " · На зарядке"
+                            }
                         } else if b.charging {
                             " · Заряжается"
                         } else {

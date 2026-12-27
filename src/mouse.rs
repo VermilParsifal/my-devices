@@ -400,47 +400,90 @@ const POWER_JUMP: u8 = 5;
 #[derive(Default)]
 struct ChargeTrend {
     previous: Option<u8>,
-    growth: u8,
+    last_sample: Option<Instant>,
+    full_since: Option<Instant>,
+    peak: u8,
+    first_rise: Option<Instant>,
+    samples: [u8; 5],
     last_rise: Option<Instant>,
     plugged: bool,
 }
 impl ChargeTrend {
     fn observe(&mut self, percent: u8, now: Instant) -> bool {
+        if self
+            .last_sample
+            .is_some_and(|t| now.duration_since(t) > Duration::from_secs(60))
+        {
+            *self = Self::default();
+        }
+        self.last_sample = Some(now);
         let previous = self.previous.replace(percent);
-        if percent == 100 {
-            *self = Self {
-                previous: Some(percent),
-                ..Default::default()
-            };
-            return false;
+        if percent != 100 {
+            self.full_since = None;
+        } else if now.duration_since(*self.full_since.get_or_insert(now)) >= Duration::from_secs(60)
+        {
+            // Startup with the charger already connected has no upward edge.
+            self.plugged = true;
+            self.peak = 100;
+            self.last_rise = Some(now);
         }
         if self
             .last_rise
             .is_some_and(|t| now.duration_since(t) >= Duration::from_secs(240))
         {
-            self.growth = 0;
+            self.first_rise = None;
             self.last_rise = None;
             self.plugged = false;
         }
         if let Some(old) = previous {
-            if percent.saturating_sub(old) >= POWER_JUMP {
+            // External power on this receiver can alternate between 99 and 100.
+            // A single initial 100 is not evidence of a connected charger.
+            if percent.saturating_sub(old) >= POWER_JUMP || (percent == 100 && old < 100) {
                 self.plugged = true;
+                self.peak = percent;
                 self.last_rise = Some(now);
-            } else if old.saturating_sub(percent) >= POWER_JUMP || (percent < old && !self.plugged)
+            } else if (self.plugged && self.peak.saturating_sub(percent) >= POWER_JUMP)
+                || (percent < old && !self.plugged)
             {
-                self.growth = 0;
+                self.first_rise = None;
                 self.last_rise = None;
                 self.plugged = false;
             } else if percent > old {
-                self.growth = self.growth.saturating_add(percent - old);
+                // On unplug the reading briefly undershoots (88 -> 90 -> 91).
+                // Only trust smaller increases when spread out over time.
+                let since = *self.first_rise.get_or_insert(now);
+                if !self.plugged && now.duration_since(since) >= Duration::from_secs(8) {
+                    self.plugged = true;
+                    self.peak = percent;
+                }
+                self.peak = self.peak.max(percent);
                 self.last_rise = Some(now);
             }
         }
-        self.plugged || self.growth >= 2
+        self.plugged
     }
     fn update(&mut self, power: &mut Power) {
         match power {
-            Power::Level(b) => b.charging = self.observe(b.percent, Instant::now()),
+            Power::Level(b) => {
+                let now = Instant::now();
+                let reset = self
+                    .last_sample
+                    .is_none_or(|t| now.duration_since(t) > Duration::from_secs(60))
+                    || self
+                        .previous
+                        .is_some_and(|v| v.abs_diff(b.percent) >= POWER_JUMP);
+                let was_plugged = self.plugged;
+                b.charging = self.observe(b.percent, now);
+                if reset || was_plugged != b.charging {
+                    self.samples.fill(b.percent);
+                } else {
+                    self.samples.rotate_left(1);
+                    self.samples[4] = b.percent;
+                    let mut sorted = self.samples;
+                    sorted.sort_unstable();
+                    b.percent = sorted[2];
+                }
+            }
             Power::ChargingWithoutLevel => *self = Self::default(),
         }
     }
@@ -517,9 +560,11 @@ impl Client {
                     s.confirmed = true;
                 }
 
-                match result.as_mut().map(|s| &mut s.battery) {
-                    Ok(power) => trend.update(power),
-                    _ => trend = ChargeTrend::default(),
+                // DPI events reuse the already filtered snapshot.
+                if !matches!(action, Action::Stage(_))
+                    && let Ok(s) = &mut result
+                {
+                    trend.update(&mut s.battery);
                 }
                 let now = result.as_ref().ok().copied();
                 let error = result.as_ref().err().cloned();
@@ -854,10 +899,90 @@ fn pulsar_charge_trend_requires_growth_and_expires() {
         (90, 78, true),
         (330, 78, false),
         (340, 99, true),
-        (350, 100, false),
+        (350, 100, true),
     ] {
         assert_eq!(trend.observe(level, t + Duration::from_secs(sec)), expected);
     }
+}
+#[test]
+fn pulsar_continuous_full_charge_without_a_rising_edge() {
+    let mut trend = ChargeTrend::default();
+    let t = Instant::now();
+    for sec in 0..=360 {
+        assert_eq!(trend.observe(100, t + Duration::from_secs(sec)), sec >= 60);
+    }
+    assert!(trend.observe(99, t + Duration::from_secs(361)));
+    assert!(!trend.observe(90, t + Duration::from_secs(362)));
+    assert!(!trend.observe(100, t + Duration::from_secs(500)));
+}
+#[test]
+fn pulsar_full_charge_jitter_and_unplug() {
+    let mut trend = ChargeTrend::default();
+    let t = Instant::now();
+    for (i, (level, expected)) in [
+        (100, false),
+        (99, false),
+        (100, true),
+        (99, true),
+        (100, true),
+        (98, true),
+        (96, true),
+        (95, false),
+        (85, false),
+        (100, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert_eq!(
+            trend.observe(level, t + Duration::from_secs(i as u64)),
+            expected
+        );
+    }
+    assert!(!trend.observe(99, t + Duration::from_secs(75)));
+}
+#[test]
+fn pulsar_live_trace_filters_noise_but_keeps_power_edges() {
+    let mut trend = ChargeTrend::default();
+    for (connected, levels) in [
+        (false, &[90, 89, 92, 90, 91, 90, 91, 90, 89][..]),
+        (true, &[98, 99, 98, 99, 98, 99, 98, 99, 98, 100, 99]),
+        (false, &[88, 90, 91, 90, 91, 90, 91, 90]),
+    ] {
+        for (i, &percent) in levels.iter().enumerate() {
+            let mut p = Power::Level(Battery {
+                percent,
+                charging: false,
+            });
+            trend.update(&mut p);
+            assert_eq!(p.charging(), connected);
+            let Power::Level(b) = p else { unreachable!() };
+            if i == 0 {
+                assert_eq!(b.percent, percent);
+            }
+            if percent == 92 || percent == 100 {
+                assert_ne!(b.percent, percent);
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "requires connecting and disconnecting external power on a Pulsar"]
+fn live_pulsar_power() {
+    let receiver = Receiver::connect().unwrap();
+    let mut trend = ChargeTrend::default();
+    let mut last = None;
+    for tick in 0..90 {
+        if let Ok(mut power) = receiver.battery() {
+            trend.update(&mut power);
+            if last != Some(power) {
+                println!("{tick}: {power:?}");
+                last = Some(power);
+            }
+        }
+        thread::sleep(POWER_INTERVAL);
+    }
+    assert!(last.is_some(), "No power reports received");
 }
 #[test]
 fn startup_waits_for_first_physical_stage_before_changing_shell_rgb() {

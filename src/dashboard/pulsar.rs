@@ -106,6 +106,12 @@ impl Editor {
                 use crate::battery::Power;
                 let (color, text) = match s.battery {
                     Power::ChargingWithoutLevel => (READY, "Заряжается".to_owned()),
+                    Power::Level(b) if b.percent == 100 && b.charging => {
+                        (READY, "100%  ·  Вероятно, на питании".to_owned())
+                    }
+                    Power::Level(b) if b.percent == 100 => {
+                        (READY, "100%  ·  Полный заряд".to_owned())
+                    }
                     Power::Level(b) if b.charging => {
                         (READY, format!("{}%  ·  Вероятно, заряжается", b.percent))
                     }
