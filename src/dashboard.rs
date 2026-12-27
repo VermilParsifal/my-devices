@@ -13,6 +13,7 @@ use crate::monitors::{
     self, Command, DISPLAY_LABELS, DISPLAY_NAMES, Placement, Snapshot, WHEEL_STEP,
 };
 use crate::tray::{Event, Tray};
+mod headphones;
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 32);
 const SURFACE: Color32 = Color32::from_rgb(24, 35, 47);
@@ -29,11 +30,13 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 enum Page {
     Devices,
     Displays,
+    Headset,
     Gamepad,
 }
 
 pub struct Dashboard {
     headset: Option<crate::battery::Battery>,
+    headphones: headphones::SettingsPage,
     gamepad: gamepad::Gamepad,
     minimize_on_start: bool,
     battery: Option<crate::battery::Battery>,
@@ -71,6 +74,7 @@ impl Dashboard {
         );
         let mut app = Self {
             headset: None,
+            headphones: Default::default(),
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
@@ -370,7 +374,12 @@ impl Dashboard {
                     self.battery
                 };
                 if device_card(ui, &DEVICES[index], presence, width, battery) {
-                    self.open_gamepad();
+                    if matches!(DEVICES[index].kind, Kind::Headset) {
+                        self.page = Page::Headset;
+                        self.headphones.refresh(ui.ctx());
+                    } else {
+                        self.open_gamepad();
+                    }
                 }
             },
         );
@@ -457,7 +466,7 @@ impl eframe::App for Dashboard {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if (self.page == Page::Displays
+        if (matches!(self.page, Page::Displays | Page::Headset)
             || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
@@ -466,6 +475,7 @@ impl eframe::App for Dashboard {
         let scroll_id = match self.page {
             Page::Devices => "device-dashboard",
             Page::Displays => "display-settings",
+            Page::Headset => "headset-settings",
             Page::Gamepad => {
                 if !self.hidden
                     && self.gamepad.show(
@@ -500,6 +510,11 @@ impl eframe::App for Dashboard {
                                     self.device_section(ui, 7..DEVICES.len(), "Компьютер", false);
                                 }
                                 Page::Displays => self.display_settings(ui),
+                                Page::Headset => {
+                                    if !self.hidden && self.headphones.show(ui, self.headset) {
+                                        self.back_to_devices()
+                                    }
+                                }
                                 Page::Gamepad => unreachable!(),
                             });
                     });
@@ -710,15 +725,20 @@ fn device_card(
             ui.add_space(14.0);
         }
     });
-    if !matches!(device.kind, Kind::Gamepad) {
+    if !matches!(device.kind, Kind::Gamepad | Kind::Headset) {
         return false;
     }
     let rect = card.response.rect;
     let response = ui
-        .interact(rect, card.response.id.with("gamepad"), Sense::click())
+        .interact(rect, card.response.id.with(device.category), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand);
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Настройки геймпада"));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::Role::Button,
+            true,
+            format!("Настройки · {}", device.name),
+        )
+    });
     let active = response.hovered() || response.has_focus();
     if active {
         ui.painter()
@@ -940,8 +960,8 @@ fn save_preference(enabled: bool) -> std::io::Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn only_the_gamepad_card_opens_its_settings() {
-        for (index, expected) in [(2, true), (0, false)] {
+    fn interactive_device_cards_open_settings() {
+        for (index, expected) in [(2, true), (3, true), (0, false)] {
             let ctx = Context::default();
             let mut clicked = false;
             for pressed in [None, Some(true), Some(false)] {

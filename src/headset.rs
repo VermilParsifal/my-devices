@@ -1,5 +1,8 @@
 //! HATOR Hyperpunk 3 Wireless broadcasts its level in BLE manufacturer data.
 //! Passive scanning needs neither pairing nor a GATT/audio connection.
+pub mod audio;
+mod auth;
+pub mod control;
 use crate::battery::Battery;
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -45,14 +48,24 @@ fn advertisement(args: &Args) -> windows::core::Result<Option<Battery>> {
     Ok(None)
 }
 
-fn scan() -> windows::core::Result<Option<Battery>> {
+fn locate() -> windows::core::Result<
+    Option<(
+        Battery,
+        u64,
+        windows::Devices::Bluetooth::BluetoothAddressType,
+    )>,
+> {
     let watcher = Watcher::new()?;
     watcher.SetScanningMode(BluetoothLEScanningMode::Passive)?;
     let (tx, rx) = mpsc::sync_channel(1);
     let token = watcher.Received(&TypedEventHandler::<Watcher, Args>::new(move |_, args| {
         if let Some(args) = args.as_ref() {
             if let Ok(Some(sample)) = advertisement(args) {
-                let _ = tx.try_send(sample);
+                if let (Ok(address), Ok(kind)) =
+                    (args.BluetoothAddress(), args.BluetoothAddressType())
+                {
+                    let _ = tx.try_send((sample, address, kind));
+                }
             }
         }
         Ok(())
@@ -63,6 +76,9 @@ fn scan() -> windows::core::Result<Option<Battery>> {
     let _ = watcher.Stop();
     let _ = watcher.RemoveReceived(token);
     result
+}
+fn scan() -> windows::core::Result<Option<Battery>> {
+    Ok(locate()?.map(|v| v.0))
 }
 
 pub struct Watch {
