@@ -10,6 +10,7 @@ pub(super) struct Editor {
     writing: bool,
     follow: bool,
     saved_follow: bool,
+    default_stage: Option<usize>,
     selected: usize,
     cached: Option<Settings>,
     g61: Vec<mouse::G61>,
@@ -29,6 +30,7 @@ impl Editor {
         Self {
             follow,
             saved_follow: follow,
+            default_stage: mouse::default_stage(),
             client: Client::start(ctx),
             original: None,
             draft: None,
@@ -41,6 +43,14 @@ impl Editor {
             g61_id: None,
             editor: Default::default(),
             tab: 0,
+        }
+    }
+    pub fn sync_default(&self) {
+        if !self.writing
+            && let Some(s) = self.client.shared.get()
+            && let Some(action) = s.taskbar_action(self.default_stage)
+        {
+            let _ = self.client.tx.send(action);
         }
     }
     pub fn refresh(&mut self) {
@@ -156,7 +166,7 @@ impl Editor {
             });
             if !s.confirmed {
                 ui.small(
-                    "Для уточнения ступени нажми нижнюю кнопку DPI или выбери DPI на панели задач.",
+                    "Нижняя кнопка переключает DPI. Клик по мыши на панели применяет ступень по умолчанию.",
                 );
             }
         } else if self.error.is_none() {
@@ -193,7 +203,14 @@ impl Editor {
         };
         ui.add_enabled_ui(!self.writing, |ui| {
             if self.tab == 0 {
-                stages(ui, &mut edit);
+                let mut default = self.default_stage;
+                stages(ui, &mut edit, &mut default);
+                if default != self.default_stage {
+                    match mouse::save_default_stage(default) {
+                        Ok(()) => self.default_stage = default,
+                        Err(e) => self.message = e,
+                    }
+                }
                 lighting(ui, &mut edit, &mut self.follow);
             } else {
                 self.profiles(ui, &mut edit)
@@ -397,7 +414,7 @@ fn lighting(ui: &mut Ui, s: &mut Settings, follow: &mut bool) {
         }
     });
 }
-fn stages(ui: &mut Ui, s: &mut Settings) {
+fn stages(ui: &mut Ui, s: &mut Settings, default: &mut Option<usize>) {
     panel().show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal_wrapped(|ui| {
@@ -427,7 +444,7 @@ fn stages(ui: &mut Ui, s: &mut Settings) {
             ui.colored_label(MUTED, "Выделена ступень после записи");
         });
         ui.small(
-            "Записываются все включённые ступени. Цвет рядом с DPI задаёт индикатор переключения.",
+            "ЛКМ по мыши на панели задач применяет отмеченную ступень и её цвет.",
         );
         ui.add_space(4.);
         for i in 0..s.count {
@@ -453,12 +470,18 @@ fn stages(ui: &mut Ui, s: &mut Settings) {
                     }
                     ui.color_edit_button_srgb(&mut s.colors[i])
                         .on_hover_text("Цвет индикатора DPI");
-                    ui.spacing_mut().slider_width = (ui.available_width() - 105.).max(120.);
+                    ui.spacing_mut().slider_width = (ui.available_width() - 215.).max(60.);
                     ui.add(
                         egui::Slider::new(&mut s.dpi[i], 100..=16000)
                             .step_by(100.)
                             .suffix(" DPI"),
                     );
+                    let mut checked = *default == Some(i);
+                    if ui.checkbox(&mut checked, "По умолчанию")
+                        .on_hover_text("Сохраняется на ПК сразу. Без галочки используется текущая или последняя сохранённая ступень.")
+                        .changed() {
+                        *default = checked.then_some(i);
+                    }
                 });
             });
         }
@@ -503,7 +526,9 @@ fn stages_render_without_editing() {
                 ..Default::default()
             },
             |ui| {
-                stages(ui, &mut edit);
+                let mut default = Some(1);
+                stages(ui, &mut edit, &mut default);
+                assert_eq!(default, Some(1));
                 lighting(ui, &mut edit, &mut false);
                 assert!(ui.min_rect().width() <= w + 1.);
             },

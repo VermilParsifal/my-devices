@@ -450,16 +450,7 @@ impl eframe::App for Dashboard {
         let was_hidden = self.hidden;
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::MouseSync(snapshot, index) => {
-                    if self.mouse.client.shared.get() == Some(snapshot) {
-                        let action = if snapshot.confirmed {
-                            crate::mouse::Action::SyncColor(snapshot.settings)
-                        } else {
-                            crate::mouse::Action::Select(snapshot.settings, index)
-                        };
-                        let _ = self.mouse.client.tx.send(action);
-                    }
-                }
+                Event::MouseSync => self.mouse.sync_default(),
                 Event::Gamepad => {
                     self.show(context);
                     self.open_gamepad();

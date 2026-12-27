@@ -297,6 +297,17 @@ pub struct Snapshot {
     pub settings: Settings,
     pub buttons: Option<[[u8; 4]; 6]>,
 }
+impl Snapshot {
+    pub fn taskbar_action(self, default: Option<usize>) -> Option<Action> {
+        let s = self.settings;
+        s.body?;
+        let index = default.filter(|&i| i < s.count).unwrap_or(s.active);
+        if self.confirmed && index == s.active {
+            return (s.body != Some(s.colors[index])).then_some(Action::SyncColor(s));
+        }
+        Some(Action::Select(s, index))
+    }
+}
 #[derive(Clone, Default)]
 pub struct Shared(pub Arc<Mutex<Option<Snapshot>>>);
 impl Shared {
@@ -578,6 +589,22 @@ fn select_stage(bank: Bank, expected: Settings, live: Option<usize>, index: usiz
     s.body = Some(s.colors[index]);
     s.patch(bank)
 }
+pub fn default_stage() -> Option<usize> {
+    match fs::read(folder().ok()?.join("default-stage"))
+        .ok()?
+        .as_slice()
+    {
+        [n @ 1..=7] => Some(usize::from(*n) - 1),
+        _ => None,
+    }
+}
+pub fn save_default_stage(index: Option<usize>) -> Result<()> {
+    fs::write(
+        folder()?.join("default-stage"),
+        [index.map_or(0, |i| (i + 1) as u8)],
+    )
+    .map_err(|e| format!("Не удалось сохранить ступень по умолчанию · {e}"))
+}
 fn save_follow(enabled: bool) -> Result<()> {
     fs::write(folder()?.join("follow-dpi"), [u8::from(enabled)])
         .map_err(|e| format!("Настройки записаны, не удалось сохранить синхронизацию на ПК · {e}"))
@@ -705,6 +732,31 @@ fn body_follows_only_verified_stage_and_preserves_other_fields() {
     wanted[73..76].copy_from_slice(&[0, 0, 255]);
     assert_eq!(after, wanted);
     let saved = Settings::parse(&bank).unwrap();
+    let mut snapshot = Snapshot {
+        settings: saved,
+        percent: 75,
+        buttons: None,
+        confirmed: false,
+    };
+    assert!(matches!(
+        snapshot.taskbar_action(Some(1)),
+        Some(Action::Select(_, 1))
+    ));
+    assert!(matches!(
+        snapshot.taskbar_action(None),
+        Some(Action::Select(_, 2))
+    ));
+    snapshot.confirmed = true;
+    assert!(matches!(
+        snapshot.taskbar_action(Some(1)),
+        Some(Action::Select(_, 1))
+    ));
+    assert!(matches!(
+        snapshot.taskbar_action(Some(6)),
+        Some(Action::SyncColor(_))
+    ));
+    snapshot.settings.body = Some(saved.colors[2]);
+    assert!(snapshot.taskbar_action(Some(2)).is_none());
     assert_eq!(select_stage(bank, saved, None, 1).unwrap(), wanted);
     assert!(select_stage(bank, saved, None, 3).is_err());
     assert!(select_stage(bank, saved, Some(1), 0).is_err());
