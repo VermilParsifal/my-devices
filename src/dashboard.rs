@@ -885,12 +885,10 @@ fn device_card(
                 ui.label(RichText::new(device.name).size(16.0).strong().color(TEXT));
             },
         );
-        ui.horizontal(|ui| {
-            if matches!((device.kind, presence), (Kind::Gamepad, Presence::Receiver)) {
-                status_label(ui, "На док-станции", SUN);
-            } else {
-                status(ui, presence);
-            }
+        ui.horizontal(|ui| match (device.kind, presence) {
+            (Kind::Gamepad, Presence::Receiver) => status_label(ui, "На док-станции", SUN),
+            (Kind::Mouse, Presence::Receiver) => status_label(ui, "В режиме сна", SUN),
+            _ => status(ui, presence),
         });
         if (matches!(device.kind, Kind::Gamepad)
             && matches!(presence, Presence::Connected | Presence::XInput))
