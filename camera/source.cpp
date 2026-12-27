@@ -107,6 +107,9 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
         output.Reset();
         input.Reset();
     }
+    UINT32 width = 0, height = 0;
+    DWORD effects = 0;
+    ULONGLONG nextCheck = 0;
     HRESULT failure = S_OK;
     HRESULT start(IMFMediaSource *physical, IMFMediaType *desired, IMFMediaEventQueue *queue)
     {
@@ -115,6 +118,8 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
         UINT32 w, h, f, d;
         TRY(MFGetAttributeSize(desired, MF_MT_FRAME_SIZE, &w, &h));
         TRY(MFGetAttributeRatio(desired, MF_MT_FRAME_RATE, &f, &d));
+        width = w;
+        height = h;
         duration = 10000000LL * d / f;
         ComPtr<IMFAttributes> attr;
         TRY(MFCreateAttributes(&attr, 3));
@@ -207,6 +212,24 @@ struct Pump final : RuntimeClass<Classic, IMFSourceReaderCallback>, Counted
                 ComPtr<IMFSample> delivery;
                 ComPtr<IMFMediaBuffer> data;
                 TRY(slot->ConvertToContiguousBuffer(&data));
+                if (lastFrame >= nextCheck)
+                {
+                    effects = outputSettings() & (mirrorFlag | monoFlag);
+                    nextCheck = lastFrame + 150;
+                }
+                if (effects)
+                {
+                    BYTE *pixels = nullptr;
+                    DWORD size = 0;
+                    TRY(data->Lock(&pixels, nullptr, &size));
+                    if (size != width * height * 3 / 2)
+                    {
+                        data->Unlock();
+                        return MF_E_INVALIDMEDIATYPE;
+                    }
+                    transformNV12(pixels, width, height, effects);
+                    TRY(data->Unlock());
+                }
                 TRY(MFCreateSample(&delivery));
                 TRY(delivery->AddBuffer(data.Get()));
                 TRY(delivery->SetSampleTime(MFGetSystemTime()));
@@ -339,7 +362,7 @@ struct Source final
         TRY(handler->GetMediaTypeCount(&n));
         std::vector<ComPtr<IMFMediaType>> types;
         std::vector<IMFMediaType *> raw;
-        for (auto [height, rate] : {std::pair{1080u, 30u}, {720u, 60u}, {720u, 30u}})
+        const auto [height, rate] = formats[outputSettings() & 3];
         {
             for (DWORD i = 0; i < n; i++)
             {

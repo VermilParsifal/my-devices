@@ -133,10 +133,13 @@ fn distinct_capture_modes() {
     assert_eq!(modes[2].codec(), "H.264");
 }
 unsafe extern "C" {
+    pub fn kiyo_output() -> u32;
+    pub fn kiyo_set_output(value: u32) -> i32;
     fn kiyo_open(out: *mut *mut c_void) -> i32;
     fn kiyo_close(c: *mut c_void);
     fn kiyo_modes(c: *mut c_void, modes: *mut Mode, capacity: i32) -> i32;
     fn kiyo_control(c: *mut c_void, id: i32, p: *mut Control, set: i32) -> i32;
+    fn kiyo_status(c: *mut c_void) -> u32;
     fn kiyo_device(c: *mut c_void) -> *const u16;
     fn kiyo_unlocked() -> bool;
     fn kiyo_shared(c: *mut c_void) -> i32;
@@ -186,6 +189,7 @@ fn check(hr: i32) -> Result<(), Failure> {
         return Ok(());
     }
     let message: String = match hr as u32 {
+        0xC00D7167 => "Windows требует перезагрузки для запуска Kiyo.".into(),
         0xC00D3EA3 => "Другое приложение перехватило камеру".into(),
         0x80070490 => "Kiyo не найдена. Проверь подключение USB.".into(),
         0x800705AA | 0x80070020 | 0x800700AA => {
@@ -200,7 +204,7 @@ fn check(hr: i32) -> Result<(), Failure> {
     };
     Err(Failure {
         message,
-        retry: hr as u32 != 0x80070005,
+        retry: !matches!(hr as u32, 0x80070005 | 0xc00d7167),
     })
 }
 impl Camera {
@@ -236,7 +240,7 @@ impl Camera {
     }
 }
 pub enum Event {
-    Device(String),
+    Device(String, u32),
     Ready(Vec<Mode>, [Option<Control>; 19]),
     Stream(Mode),
     Rate(f64),
@@ -298,7 +302,7 @@ impl Session {
                         "Изменился порт или камера. Останови просмотр и обнови данные.".into(),
                     );
                 }
-                notify(Event::Device(path));
+                notify(Event::Device(path, unsafe { kiyo_status(c.0) }));
                 let modes = c.modes();
                 let mut shared_mode = Mode::default();
                 let size = if shared {
@@ -306,7 +310,7 @@ impl Session {
                         return Ok(());
                     }
                     check(unsafe { kiyo_shared(c.0) }).map_err(|mut e| {
-                        e.message = format!("my-devices Camera · {}", e.message);
+                        e.message = format!("Virtual Kiyo · {}", e.message);
                         e
                     })?;
                     Some([800, 450])
@@ -419,7 +423,7 @@ impl Session {
 #[ignore = "requires a connected Kiyo and permission to start video"]
 fn live_preview() {
     let session = Session::new(Context::default(), None);
-    let Ok(Event::Device(identity)) = session.events.recv_timeout(Duration::from_secs(6)) else {
+    let Ok(Event::Device(identity, _)) = session.events.recv_timeout(Duration::from_secs(6)) else {
         panic!("no device")
     };
     let Event::Ready(modes, controls) =
@@ -444,7 +448,7 @@ fn live_preview() {
         let preview = Session::bound(Context::default(), Some(m), Some(identity.clone()), false);
         assert!(matches!(
             preview.events.recv_timeout(Duration::from_secs(6)),
-            Ok(Event::Device(id)) if id==identity
+            Ok(Event::Device(id,_)) if id==identity
         ));
         assert!(matches!(
             preview.events.recv_timeout(Duration::from_secs(6)),

@@ -1,6 +1,7 @@
 // DirectShow capture. All COM objects live on one MTA worker, never on the UI thread.
 #define NOMINMAX
 #include <windows.h>
+#include <cfgmgr32.h>
 #include <dshow.h>
 #include <ks.h>
 #include <ksmedia.h>
@@ -118,6 +119,7 @@ struct __declspec(uuid("0579154A-2B53-4994-B0D0-E773148EFF85")) Counter final : 
 struct Camera
 {
     ComPtr<SharedPreview> shared;
+    bool sensor = false;
     std::wstring device;
     ComPtr<Counter> counter;
     ComPtr<IPin> pin;
@@ -146,13 +148,13 @@ struct Camera
             run->Stop();
     }
 };
-static HRESULT find_kiyo(IBaseFilter **out, std::wstring &device)
+static HRESULT find_kiyo(IBaseFilter **out, std::wstring &device, REFCLSID category)
 {
     ComPtr<ICreateDevEnum> devices;
     CHECK(
         CoCreateInstance(CLSID_SystemDeviceEnum, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&devices)));
     ComPtr<IEnumMoniker> list;
-    if (devices->CreateClassEnumerator(CLSID_VideoInputDeviceCategory, &list, 0) != S_OK)
+    if (devices->CreateClassEnumerator(category, &list, 0) != S_OK)
         return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
     ComPtr<IMoniker> item;
     while (list->Next(1, item.ReleaseAndGetAddressOf(), nullptr) == S_OK)
@@ -173,10 +175,46 @@ static HRESULT find_kiyo(IBaseFilter **out, std::wstring &device)
     }
     return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
 }
+// KsProxy also accepts a sensor link, even when no video moniker is registered.
+struct SensorPath final : RuntimeClass<RuntimeClassFlags<ClassicCom>, IPropertyBag>
+{
+    std::wstring path;
+    STDMETHODIMP Read(LPCOLESTR name, VARIANT *value, IErrorLog *) override
+    {
+        if (!name || !value)
+            return E_POINTER;
+        if (_wcsicmp(name, L"DevicePath"))
+            return E_INVALIDARG;
+        value->vt = VT_BSTR;
+        value->bstrVal = SysAllocString(path.c_str());
+        return value->bstrVal ? S_OK : E_OUTOFMEMORY;
+    }
+    STDMETHODIMP Write(LPCOLESTR, VARIANT *) override
+    {
+        return E_NOTIMPL;
+    }
+};
 extern "C" HRESULT kiyo_open(Camera **out)
 {
     auto c = std::make_unique<Camera>();
-    CHECK(find_kiyo(&c->source, c->device));
+    auto found = find_kiyo(&c->source, c->device, CLSID_VideoInputDeviceCategory);
+    if (found == HRESULT_FROM_WIN32(ERROR_NOT_FOUND))
+    {
+        c->sensor = true;
+        TRY(MFStartup(MF_VERSION));
+        ComPtr<IMFActivate> sensor;
+        found = findCamera(true, &sensor, c->device);
+        sensor.Reset();
+        MFShutdown();
+        TRY(found);
+        auto bag = Make<SensorPath>();
+        bag->path = c->device;
+        ComPtr<IPersistPropertyBag> proxy;
+        TRY(CoCreateInstance(CLSID_Proxy, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&proxy)));
+        TRY(proxy->Load(bag.Get(), nullptr));
+        found = proxy.As(&c->source);
+    }
+    CHECK(found);
     c->source.As(&c->image);
     c->source.As(&c->lens);
     c->source.As(&c->ks);
@@ -451,4 +489,36 @@ extern "C" HRESULT kiyo_frame(Camera *c, unsigned char *dst, int width, int heig
         }
     }
     return S_OK;
+}
+
+extern "C" DWORD kiyo_output()
+{
+    return outputSettings();
+}
+extern "C" HRESULT kiyo_set_output(DWORD value)
+{
+    return saveOutput(value);
+}
+
+// Read the PnP status for this video interface without starting a stream.
+extern "C" DWORD kiyo_status(Camera *c)
+{
+    DWORD state = c->sensor ? 1 : 0;
+    const auto end = c->device.find(L"#{");
+    if (end == std::wstring::npos || end <= 4)
+        return state;
+    auto name = c->device.substr(4, end - 4);
+    std::replace(name.begin(), name.end(), L'#', L'\\');
+    DEVINST dev;
+    if (CM_Locate_DevNodeW(&dev, name.data(), CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS)
+        return state;
+    constexpr DEVPROPKEY reboot = {
+        {0x540b947e, 0x8b40, 0x45bc, {0xa8, 0xa2, 0x6a, 0x0b, 0x89, 0x4c, 0xbd, 0xa2}}, 16};
+    DEVPROPTYPE type;
+    BYTE value = 0;
+    ULONG len = sizeof(value);
+    if (CM_Get_DevNode_PropertyW(dev, &reboot, &type, &value, &len, 0) == CR_SUCCESS &&
+        type == DEVPROP_TYPE_BOOLEAN && value)
+        state |= 2;
+    return state;
 }

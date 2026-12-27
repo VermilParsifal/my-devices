@@ -83,8 +83,9 @@ int main(int argc, char **argv)
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
-    HRESULT hr = test(argc > 1 && !strcmp(argv[1], "physical"), argc > 2 ? atoi(argv[2]) : 720,
-                      argc > 3 ? atoi(argv[3]) : 30, argc > 4);
+    auto [height, fps] = formats[outputSettings() & 3];
+    HRESULT hr = test(argc > 1 && !strcmp(argv[1], "physical"), argc > 2 ? atoi(argv[2]) : height,
+                      argc > 3 ? atoi(argv[3]) : fps, argc > 4);
     printf("result %08lx\n", hr);
     MFShutdown();
     CoUninitialize();

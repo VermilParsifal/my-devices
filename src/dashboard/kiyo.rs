@@ -6,6 +6,7 @@ use driver::{Control, Event, LABELS, Mode, Session};
 #[derive(Default)]
 pub(super) struct CameraPage {
     device: Option<String>,
+    status: u32,
     library: profiles::Library,
     received: Option<Instant>,
     retry: Option<Instant>,
@@ -20,6 +21,7 @@ pub(super) struct CameraPage {
     texture: Option<egui::TextureHandle>,
     preview: bool,
     shared: bool,
+    output: Option<u32>,
     mirror: bool,
     ready: bool,
     error: Option<String>,
@@ -72,7 +74,10 @@ impl CameraPage {
         let events: Vec<_> = session.events.try_iter().collect();
         for event in events {
             match event {
-                Event::Device(id) => self.device = Some(id),
+                Event::Device(id, status) => {
+                    self.device = Some(id);
+                    self.status = status;
+                }
                 Event::Ready(modes, controls) => {
                     self.ready = true;
                     self.controls = controls;
@@ -148,6 +153,10 @@ impl CameraPage {
         }
     }
     pub fn show(&mut self, ui: &mut Ui) -> bool {
+        if self.output.is_none() {
+            self.output = Some(unsafe { driver::kiyo_output() });
+            self.shared = true;
+        }
         if self.session.is_none() {
             self.open(ui.ctx(), false)
         }
@@ -166,6 +175,9 @@ impl CameraPage {
             }
         });
         ui.add_space(GUTTER);
+        if self.status & 2 != 0 {
+            ui.colored_label(SUN,"Для Virtual Kiyo Windows требует перезагрузку. Пока доступен прямой просмотр Razer Kiyo.");
+        }
         if let Some(e) = &self.error {
             ui.colored_label(SUN, e);
             ui.add_space(8.);
@@ -249,7 +261,7 @@ impl CameraPage {
                 {
                     self.open(ui.ctx(), !self.preview);
                 }
-                ui.checkbox(&mut self.mirror, "Зеркально");
+                ui.checkbox(&mut self.mirror, "Зеркало превью");
             });
             ui.add_space(8.);
             ui.separator();
@@ -270,8 +282,9 @@ impl CameraPage {
     fn capture_settings(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
             let old = self.shared;
-            ui.selectable_value(&mut self.shared, false, "Razer Kiyo");
-            ui.selectable_value(&mut self.shared, true, "my-devices Camera");
+
+            ui.selectable_value(&mut self.shared, true, "Virtual Kiyo");
+            ui.selectable_value(&mut self.shared, false, "Razer Kiyo · напрямую");
             if old != self.shared && self.preview {
                 self.open(ui.ctx(), true);
             } else if old != self.shared && !self.ready {
@@ -279,10 +292,56 @@ impl CameraPage {
             }
         });
         if self.shared {
-            ui.small(
-                "Совместный просмотр. Режим задаёт приложение, управляющее виртуальной камерой.",
-            );
+            let old = self.output.unwrap_or(0);
+            let mut value = old;
+            ui.strong("Выход для всех приложений");
+            ui.horizontal_wrapped(|ui| {
+                for (i, (h, f)) in [(1080, 30), (720, 60), (720, 30)].into_iter().enumerate() {
+                    let supported = self.modes.iter().any(|m| {
+                        m.format == driver::MJPG
+                            && m.height == h
+                            && m.width == h * 16 / 9
+                            && (m.fps() - f as f64).abs() < 0.01
+                    });
+                    if supported
+                        && ui
+                            .selectable_label(value & 3 == i as u32, format!("{h}p{f}"))
+                            .clicked()
+                    {
+                        value = (value & !3) | i as u32;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (flag, label) in [(4, "Отразить видео"), (8, "Чёрно-белое")]
+                {
+                    let mut enabled = value & flag != 0;
+                    if ui.checkbox(&mut enabled, label).changed() {
+                        value ^= flag;
+                    }
+                }
+            });
+            if value != old {
+                let hr = unsafe { driver::kiyo_set_output(value) };
+                if hr < 0 {
+                    self.error = Some(format!(
+                        "Не удалось сохранить настройки Virtual Kiyo ({hr:08X})."
+                    ));
+                } else {
+                    self.output = Some(value);
+                    if old & 3 != value & 3 && self.preview {
+                        self.open(ui.ctx(), true);
+                    }
+                }
+            }
+            ui.small(if self.status & 1 == 0 {
+                "Razer Kiyo видна в списке камер DirectShow."
+            } else {
+                "Razer Kiyo скрыта из обычного списка DirectShow."
+            });
+            ui.small("Фильтры действуют сразу. После смены режима заново открой камеру в других приложениях.");
         } else {
+            ui.small("Прямой просмотр занимает физическую камеру. Для совместной работы выбери Virtual Kiyo.");
             ui.strong("Режим захвата");
             if let Some(current) = self.mode {
                 let mut selected = current;
@@ -322,7 +381,13 @@ impl CameraPage {
         }
         ui.add_space(6.);
         if let Some(m) = self.actual.filter(|_| self.texture.is_some()) {
-            let matched = self.shared || self.mode.is_some_and(|requested| requested.same(m));
+            let matched = if self.shared {
+                let (h, f) =
+                    [(1080, 30), (720, 60), (720, 30)][(self.output.unwrap_or(0) & 3) as usize];
+                m.height == h && (m.fps() - f as f64).abs() < 0.01
+            } else {
+                self.mode.is_some_and(|requested| requested.same(m))
+            };
             ui.colored_label(
                 if matched { READY } else { SUN },
                 format!("Камера  ·  {}", m.label()),
@@ -549,7 +614,14 @@ fn camera_layout_fits_and_does_not_start_capture() {
             ..Default::default()
         });
     }
-    for width in [440., 524., 1064.] {
+    for (width, shared) in [
+        (440., false),
+        (524., false),
+        (1064., false),
+        (440., true),
+        (524., true),
+    ] {
+        page.shared = shared;
         let mut output = ctx.run_ui(
             egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),

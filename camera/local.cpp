@@ -38,6 +38,9 @@ HRESULT check(int height, int fps)
             break;
         }
     }
+    ComPtr<IMFMediaType> extra;
+    if (SUCCEEDED(reader->GetNativeMediaType(video, 1, &extra)))
+        return E_UNEXPECTED;
     puts("ready");
     fflush(stdout);
     for (int i = 0; i < 15; i++)
@@ -65,11 +68,17 @@ int main()
 {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     MFStartup(MF_VERSION);
-    HRESULT hr = check(720, 30);
-    if (SUCCEEDED(hr))
-        hr = check(720, 60);
-    if (SUCCEEDED(hr))
-        hr = check(1080, 30);
+    BYTE sample[12] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    transformNV12(sample, 4, 2, mirrorFlag);
+    BYTE expected[12] = {3, 2, 1, 0, 7, 6, 5, 4, 10, 11, 8, 9};
+    if (memcmp(sample, expected, 12))
+        return 2;
+    transformNV12(sample, 4, 2, monoFlag);
+    for (int i = 8; i < 12; i++)
+        if (sample[i] != 128)
+            return 3;
+    auto [h, f] = formats[outputSettings() & 3];
+    HRESULT hr = check(h, f);
     printf("result %08lx\n", hr);
     fflush(stdout);
     MFShutdown();

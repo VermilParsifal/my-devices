@@ -6,6 +6,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kiyo_h264.h");
     println!("cargo:rerun-if-changed=src/kiyo_shared.h");
     println!("cargo:rerun-if-changed=camera/common.h");
+    println!("cargo:rerun-if-changed=camera/output.h");
     cc::Build::new()
         .cpp(true)
         .file("src/kiyo.cpp")
@@ -13,6 +14,7 @@ fn main() {
         .flag("/EHsc")
         .compile("kiyo");
     for lib in [
+        "cfgmgr32",
         "strmiids",
         "ole32",
         "oleaut32",
