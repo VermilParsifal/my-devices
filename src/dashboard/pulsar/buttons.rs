@@ -306,9 +306,9 @@ fn step_name(mouse: bool, key: u8) -> String {
     }
 }
 fn texture(ctx: &Context) -> Option<egui::TextureHandle> {
-    let path = std::path::PathBuf::from(std::env::var_os("ProgramFiles(x86)")?)
-        .join("G61 Pulsar Wireless/skins/mouse/mouse_nr.png");
-    let image = image::open(path).ok()?.to_rgba8();
+    let image = image::load_from_memory(include_bytes!("../../../assets/pulsar.png"))
+        .ok()?
+        .to_rgba8();
     if image.dimensions() != (512, 360) {
         return None;
     }
@@ -323,7 +323,8 @@ fn preview(
     texture: Option<&egui::TextureHandle>,
     selected: &mut usize,
     keys: &b::Keys,
-) {
+) -> bool {
+    let mut clicked = false;
     ui.horizontal(|ui| {
         ui.strong("Pulsar 2 Pro");
         ui.colored_label(MUTED, "Выбери кнопку на корпусе");
@@ -361,6 +362,7 @@ fn preview(
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
                 .on_hover_text(format!("{} · {}", NAMES[i], title(keys[i])));
             if response.clicked() {
+                clicked = true;
                 *selected = i
             }
             let on = *selected == i;
@@ -412,11 +414,13 @@ fn preview(
                     )
                     .clicked()
                 {
+                    clicked = true;
                     *selected = i
                 }
             }
         });
     }
+    clicked
 }
 fn diagram(ui: &mut Ui, selected: &mut usize) {
     let w = ui.available_width();
@@ -548,15 +552,7 @@ impl Editor {
             r.stop()
         }
     }
-    pub(super) fn show(
-        &mut self,
-        ui: &mut Ui,
-        now: Option<mouse::Snapshot>,
-        client: &Client,
-        g61: &[mouse::G61],
-        current: Option<[u8; 4]>,
-    ) {
-        let raw = now.and_then(|s| s.buttons);
+    pub(super) fn model(&mut self, ui: &mut Ui, raw: Option<b::Keys>) -> bool {
         if !self.initialized {
             self.image = texture(ui.ctx());
             if let Some(keys) = raw {
@@ -566,6 +562,26 @@ impl Editor {
             }
             self.initialized = true;
         }
+
+        ui.add_enabled_ui(self.pending.is_none() && self.recording.is_none(), |ui| {
+            preview(
+                ui,
+                self.image.as_ref(),
+                &mut self.selected,
+                &self.draft.keys,
+            )
+        })
+        .inner
+    }
+    pub(super) fn show(
+        &mut self,
+        ui: &mut Ui,
+        now: Option<mouse::Snapshot>,
+        client: &Client,
+        g61: &[mouse::G61],
+        current: Option<[u8; 4]>,
+    ) {
+        let raw = now.and_then(|s| s.buttons);
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(result) => {
@@ -635,43 +651,15 @@ impl Editor {
                 ui.colored_label(MUTED, source);
             });
             ui.add_space(10.);
-            if ui.available_width() > 820. {
-                ui.columns(2, |cols| {
-                    panel().show(&mut cols[0], |ui| {
-                        preview(
-                            ui,
-                            self.image.as_ref(),
-                            &mut self.selected,
-                            &self.draft.keys,
-                        )
-                    });
-                    panel().show(&mut cols[1], |ui| {
-                        edit(
-                            ui,
-                            &mut self.draft,
-                            &mut self.selected,
-                            &mut self.recording,
-                            &mut self.cursor,
-                        )
-                    });
-                });
-            } else {
-                preview(
+            panel().show(ui, |ui| {
+                edit(
                     ui,
-                    self.image.as_ref(),
+                    &mut self.draft,
                     &mut self.selected,
-                    &self.draft.keys,
-                );
-                panel().show(ui, |ui| {
-                    edit(
-                        ui,
-                        &mut self.draft,
-                        &mut self.selected,
-                        &mut self.recording,
-                        &mut self.cursor,
-                    )
-                });
-            }
+                    &mut self.recording,
+                    &mut self.cursor,
+                )
+            });
             ui.add_space(10.);
             if before != self.draft || self.recording.is_some() {
                 self.confirm = false;
@@ -764,8 +752,7 @@ impl Editor {
     }
 }
 #[test]
-#[ignore = "requires installed G61 artwork"]
-fn installed_mouse() {
+fn embedded_mouse() {
     let ctx = Context::default();
     let tex = texture(&ctx).expect("Pulsar image");
     let mut selected = 1;

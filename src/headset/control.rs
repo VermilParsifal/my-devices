@@ -22,7 +22,6 @@ struct Link {
     token: i64,
     rx: Receiver<Vec<u8>>,
     buf: Vec<u8>,
-    sn: u8,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -32,15 +31,33 @@ impl Drop for Link {
     }
 }
 fn success(status: GattCommunicationStatus) -> Result<()> {
-    if status != GattCommunicationStatus::Success {
-        return Err(format!("Ошибка Bluetooth LE ({})", status.0).into());
+    match status {
+        GattCommunicationStatus::Success => Ok(()),
+        GattCommunicationStatus::Unreachable => {
+            Err("Windows не удалось связаться с HATOR по Bluetooth LE.".into())
+        }
+        GattCommunicationStatus::AccessDenied => {
+            Err("Windows запретила доступ к Bluetooth LE.".into())
+        }
+        _ => Err("Ошибка протокола Bluetooth LE.".into()),
     }
-    Ok(())
+}
+fn explain(err: Box<dyn std::error::Error>, stage: &str) -> Box<dyn std::error::Error> {
+    match err.downcast_ref::<mpsc::RecvTimeoutError>() {
+        Some(mpsc::RecvTimeoutError::Timeout) => {
+            format!("Нет ответа по Bluetooth LE за 3 с · {stage}.").into()
+        }
+        Some(mpsc::RecvTimeoutError::Disconnected) => "Соединение с гарнитурой прервано.".into(),
+        None => err,
+    }
 }
 impl Link {
-    fn connect() -> Result<Self> {
-        let (_, address, kind) = super::locate()?
-            .ok_or("Нет сигнала HATOR. Включи Bluetooth и закрой SyncHUB на телефоне.")?;
+    fn connect(cached: bool) -> Result<Self> {
+        const NO_SIGNAL: &str = "За 8 с не получен сигнал Bluetooth LE от HATOR. Проверь Bluetooth и питание гарнитуры.";
+        let (address, kind) = match super::recent_address().filter(|_| cached) {
+            Some(pair) => pair,
+            None => super::locate()?.map(|(_, a, k)| (a, k)).ok_or(NO_SIGNAL)?,
+        };
         let device =
             BluetoothLEDevice::FromBluetoothAddressWithBluetoothAddressTypeAsync(address, kind)?
                 .join()?;
@@ -75,7 +92,6 @@ impl Link {
             token,
             rx,
             buf: vec![],
-            sn: 0,
         };
         success(
             link.nt
@@ -84,7 +100,9 @@ impl Link {
                 )?
                 .join()?,
         )?;
-        link.auth()?;
+        std::thread::sleep(Duration::from_millis(180));
+        link.auth()
+            .map_err(|e| explain(e, "подключение к гарнитуре"))?;
         Ok(link)
     }
     fn write(&self, data: &[u8]) -> Result<()> {
@@ -136,17 +154,24 @@ impl Link {
         Ok(())
     }
     fn request(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>> {
-        self.sn = self.sn.wrapping_add(1);
-        let mut data = vec![
-            254,
-            220,
-            186,
-            192,
-            op,
-            0,
-            (payload.len() + 1) as u8,
-            self.sn,
-        ];
+        // Only retry attribute reads. Never replay writes after a missing reply.
+        let first = self.request_once(op, payload);
+        if op == 7
+            && first.as_ref().is_err_and(|e| {
+                e.downcast_ref::<mpsc::RecvTimeoutError>() == Some(&mpsc::RecvTimeoutError::Timeout)
+            })
+        {
+            self.buf.clear();
+            return self.request_once(op, payload);
+        }
+        first
+    }
+    fn request_once(&mut self, op: u8, payload: &[u8]) -> Result<Vec<u8>> {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // Avoid reusing the same sequence number on every reconnect.
+        static NEXT: AtomicU8 = AtomicU8::new(1);
+        let sn = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut data = vec![254, 220, 186, 192, op, 0, (payload.len() + 1) as u8, sn];
         data.extend(payload);
         data.push(239);
         self.write(&data)?;
@@ -157,7 +182,7 @@ impl Link {
                     if pkt[3] & 64 != 0 && pkt.len() >= 9 {
                         self.write(&[254, 220, 186, 0, pkt[4], 0, 2, 0, pkt[7], 239])?;
                     }
-                } else if pkt.len() >= 10 && pkt[4] == op && pkt[8] == self.sn {
+                } else if pkt.len() >= 10 && pkt[4] == op && pkt[8] == sn {
                     if pkt[7] != 0 {
                         return Err(format!("HATOR отклонил команду {op:02X} ({})", pkt[7]).into());
                     }
@@ -227,8 +252,12 @@ fn eq(data: &[u8]) -> Result<(u8, [i8; 10])> {
 }
 impl Link {
     fn settings(&mut self) -> Result<Settings> {
-        let (eq, gains) = eq(&self.request(7, &[255, 0, 0, 0, 16])?)?;
-        let data = self.request(7, &[255, 0, 0, 32, 0])?;
+        let (eq, gains) = eq(&self
+            .request(7, &[255, 0, 0, 0, 16])
+            .map_err(|e| explain(e, "чтение эквалайзера"))?)?;
+        let data = self
+            .request(7, &[255, 0, 0, 32, 0])
+            .map_err(|e| explain(e, "чтение режима шумоподавления"))?;
         let anc = *attr(&data, 13)?.first().ok_or("Нет данных ANC")?;
         if anc > 2 {
             return Err("Неизвестный режим ANC".into());
@@ -283,16 +312,23 @@ pub fn execute(
     previous: Option<Settings>,
 ) -> std::result::Result<Settings, String> {
     unsafe { super::RoInitialize(super::RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
-    let result = Link::connect()
-        .and_then(|mut link| {
-            if !matches!(action, Action::Read)
-                && Some(link.device.BluetoothAddress()?) != previous.map(|s| s.address)
-            {
-                return Err("Адрес гарнитуры изменился. Прочитай настройки заново.".into());
-            }
-            link.apply(action)
-        })
-        .map_err(|e| e.to_string());
+    let attempt = |cached| {
+        Link::connect(cached)
+            .and_then(|mut link| {
+                if !matches!(action, Action::Read)
+                    && Some(link.device.BluetoothAddress()?) != previous.map(|s| s.address)
+                {
+                    return Err("Адрес гарнитуры изменился. Прочитай настройки заново.".into());
+                }
+                link.apply(action)
+            })
+            .map_err(|e| explain(e, "настройки гарнитуры").to_string())
+    };
+    let mut result = attempt(matches!(action, Action::Read));
+    if matches!(action, Action::Read) && result.is_err() {
+        std::thread::sleep(Duration::from_millis(800));
+        result = attempt(false);
+    }
     unsafe { super::RoUninitialize() };
     result
 }
@@ -319,7 +355,7 @@ mod tests {
     #[ignore = "requires a powered HATOR headset"]
     fn live_direct_charge() {
         unsafe { crate::headset::RoInitialize(crate::headset::RO_INIT_MULTITHREADED) }.unwrap();
-        let reply = Link::connect().and_then(|mut link| link.request(0xc1, &[255; 4]));
+        let reply = Link::connect(false).and_then(|mut link| link.request(0xc1, &[255; 4]));
         unsafe { crate::headset::RoUninitialize() };
         let mut group = vec![255];
         group.extend(reply.unwrap());

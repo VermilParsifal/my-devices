@@ -15,6 +15,7 @@ use crate::monitors::{
 use crate::tray::{Event, Tray};
 mod fifine;
 mod headphones;
+mod models;
 mod pulsar;
 use crate::microphone;
 
@@ -714,6 +715,38 @@ fn display_rect(display: &Placement) -> Rect {
     )
 }
 
+fn device_columns(ui: &mut Ui, model: impl FnOnce(&mut Ui), controls: impl FnOnce(&mut Ui)) {
+    ui.separator();
+    ui.add_space(6.);
+    if ui.available_width() >= 820. {
+        ui.columns(2, |cols| {
+            panel().show(&mut cols[0], model);
+            controls(&mut cols[1]);
+        });
+    } else {
+        panel().show(ui, model);
+        ui.add_space(GUTTER);
+        controls(ui);
+    }
+}
+fn device_tab(ui: &mut Ui, name: &str, active: bool) -> bool {
+    let response = ui.add(
+        egui::Button::new(
+            RichText::new(name)
+                .size(14.)
+                .color(if active { SUN } else { MUTED }),
+        )
+        .frame(false)
+        .min_size(vec2(88., 31.)),
+    );
+    if active || response.hovered() {
+        ui.painter().line_segment(
+            [response.rect.left_bottom(), response.rect.right_bottom()],
+            Stroke::new(2., if active { SUN } else { OUTLINE }),
+        );
+    }
+    response.clicked()
+}
 fn panel() -> Frame {
     Frame::new()
         .fill(SURFACE)

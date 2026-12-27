@@ -48,6 +48,16 @@ fn advertisement(args: &Args) -> windows::core::Result<Option<Battery>> {
     Ok(None)
 }
 
+type Address = (u64, windows::Devices::Bluetooth::BluetoothAddressType);
+static LAST_ADDRESS: std::sync::Mutex<Option<(Instant, Address)>> = std::sync::Mutex::new(None);
+fn recent_address() -> Option<Address> {
+    LAST_ADDRESS
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(t, _)| t.elapsed() < Duration::from_secs(25))
+        .map(|(_, a)| *a)
+}
 fn locate() -> windows::core::Result<
     Option<(
         Battery,
@@ -75,6 +85,11 @@ fn locate() -> windows::core::Result<
         .map(|_| rx.recv_timeout(Duration::from_secs(8)).ok());
     let _ = watcher.Stop();
     let _ = watcher.RemoveReceived(token);
+    if let Ok(Some((_, address, kind))) = &result
+        && let Ok(mut cache) = LAST_ADDRESS.lock()
+    {
+        *cache = Some((Instant::now(), (*address, *kind)));
+    }
     result
 }
 fn scan() -> windows::core::Result<Option<Battery>> {

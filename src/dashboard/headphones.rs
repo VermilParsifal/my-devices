@@ -145,11 +145,10 @@ fn level(ui: &mut Ui, name: &str, v: &mut f32) -> bool {
     .inner
 }
 fn choice(ui: &mut Ui, text: &str, selected: bool) -> bool {
-    let mut b =
-        egui::Button::new(RichText::new(text).color(if selected { BACKGROUND } else { TEXT }))
-            .min_size(vec2(62., 29.));
+    let mut b = egui::Button::new(RichText::new(text).color(if selected { SUN } else { TEXT }))
+        .min_size(vec2(62., 29.));
     if selected {
-        b = b.fill(SUN)
+        b = b.fill(BACKGROUND).stroke(Stroke::new(1., SUN))
     }
     ui.add(b).clicked()
 }
@@ -164,7 +163,6 @@ impl SettingsPage {
         if self.pending.is_some() {
             return;
         }
-        self.error = None;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         let ctx = ctx.clone();
@@ -175,6 +173,9 @@ impl SettingsPage {
         });
     }
     pub(super) fn preset(&self) -> Option<&'static str> {
+        if self.error.is_some() {
+            return None;
+        }
         self.current.map(|s| PRESETS[s.eq as usize])
     }
     pub(super) fn poll(&mut self, ctx: &Context, overview: bool, detected: bool) {
@@ -187,6 +188,7 @@ impl SettingsPage {
                     {
                         self.gains = s.gains.map(|v| v.clamp(-12, 12));
                     }
+                    self.error = None;
                     self.current = Some(s);
                     self.last_read = Some(Instant::now());
                     self.pending = None;
@@ -200,7 +202,7 @@ impl SettingsPage {
                             .unwrap_or_else(|| "Соединение прервано".into()),
                     );
                     self.pending = None;
-                    self.current = None;
+
                     self.last_read = Some(Instant::now());
                 }
             }
@@ -236,81 +238,106 @@ impl SettingsPage {
             }
         });
         ui.add_space(GUTTER);
-        ui.columns(2, |cols| {
-            for (i, e) in self.audio.iter_mut().enumerate() {
-                e.render(&mut cols[i], i == 1)
-            }
-        });
-        ui.add_space(GUTTER);
-        ui.horizontal_wrapped(|ui| {
-            ui.heading("Настройки гарнитуры");
-            ui.colored_label(MUTED, "Bluetooth LE");
-            if self.pending.is_some() {
-                ui.spinner();
-                ui.label("Ожидаем ответ…");
-            } else if ui.button("Прочитать заново").clicked() {
-                self.refresh(ui.ctx());
-            }
-        });
-        if let Some(e) = &self.error {
-            ui.colored_label(SUN, e);
+        if self.error.is_some()
+            && battery.is_some()
+            && self
+                .last_read
+                .is_some_and(|t| t.elapsed() > Duration::from_secs(30))
+        {
+            self.start(ui.ctx(), Action::Read);
         }
-        if let Some(s) = self.current {
-            ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                panel().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Окружающий звук").size(16.));
-                        for (i, name) in MODES.iter().enumerate() {
-                            if choice(ui, name, i == s.anc as usize) && i != s.anc as usize {
-                                self.start(ui.ctx(), Action::Anc(i as u8))
-                            }
-                        }
-                    });
-                });
+        let muted = match self.audio[0].state.as_ref() {
+            Some(Ok(State::Active { mute, .. })) => Some(*mute),
+            _ => None,
+        };
+        device_columns(
+            ui,
+            |ui| models::headset(ui, battery, muted),
+            |ui| {
+                self.audio[0].render(ui, false);
                 ui.add_space(GUTTER);
-                panel().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Эквалайзер").size(17.));
-                        ui.colored_label(READY, format!("Активен · {}", PRESETS[s.eq as usize]));
-                    });
-                    ui.add_space(6.);
-                    ui.horizontal_wrapped(|ui| {
-                        for (i, name) in PRESETS[..8].iter().enumerate() {
-                            if choice(ui, name, i == s.eq as usize) && i != s.eq as usize {
-                                self.start(ui.ctx(), Action::Eq(i as u8, [0; 10]))
-                            }
-                        }
-                    });
-                    ui.add_space(10.);
-                    ui.separator();
-                    ui.label("Свой пресет · дБ");
-                    ui.columns(10, |cols| {
-                        for ((col, v), freq) in cols.iter_mut().zip(&mut self.gains).zip([
-                            "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
-                        ]) {
-                            col.vertical_centered(|ui| {
-                                ui.colored_label(SUN, format!("{:+}", *v));
-                                ui.spacing_mut().slider_width = 108.;
-                                ui.add(egui::Slider::new(v, -12..=12).vertical().show_value(false));
-                                ui.colored_label(MUTED, freq);
-                            });
-                        }
-                    });
-                    ui.add_space(8.);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.button("Применить свой пресет").clicked() {
-                            self.start(ui.ctx(), Action::Eq(8, self.gains))
-                        }
-                        if ui.button("Обнулить полосы").clicked() {
-                            self.gains = [0; 10]
-                        }
-                        ui.small("Запись в гарнитуру заменит пользовательский пресет.");
-                    });
+                self.audio[1].render(ui, true);
+                ui.add_space(GUTTER);
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading("Настройки гарнитуры");
+                    ui.colored_label(MUTED, "Bluetooth LE");
+                    if self.pending.is_some() {
+                        ui.spinner();
+                        ui.label("Ожидаем ответ…");
+                    } else if ui.button("Прочитать заново").clicked() {
+                        self.refresh(ui.ctx());
+                    }
                 });
-            });
-        }
+                if let Some(e) = &self.error {
+                    ui.colored_label(SUN, e);
+                    ui.colored_label(MUTED,"Звук по 2,4 ГГц работает независимо. Если гарнитурой управляет телефон, закрой на нём SyncHUB.");
+                    if self.current.is_some() {
+                        ui.label("Показаны последние полученные настройки.");
+                    }
+                }
+                if let Some(s) = self.current {
+                    ui.add_enabled_ui(self.pending.is_none() && self.error.is_none(), |ui| {
+                        panel().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Окружающий звук").size(16.));
+                                for (i, name) in MODES.iter().enumerate() {
+                                    if choice(ui, name, i == s.anc as usize) && i != s.anc as usize
+                                    {
+                                        self.start(ui.ctx(), Action::Anc(i as u8))
+                                    }
+                                }
+                            });
+                        });
+                        ui.add_space(GUTTER);
+                        panel().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Эквалайзер").size(17.));
+                                ui.colored_label(READY, PRESETS[s.eq as usize]);
+                            });
+                            ui.add_space(6.);
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, name) in PRESETS[..8].iter().enumerate() {
+                                    if choice(ui, name, i == s.eq as usize) && i != s.eq as usize {
+                                        self.start(ui.ctx(), Action::Eq(i as u8, [0; 10]))
+                                    }
+                                }
+                            });
+                            ui.add_space(10.);
+                            ui.separator();
+                            ui.label("Свой пресет · дБ");
+                            ui.columns(10, |cols| {
+                                for ((col, v), freq) in cols.iter_mut().zip(&mut self.gains).zip([
+                                    "31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k",
+                                ]) {
+                                    col.vertical_centered(|ui| {
+                                        ui.colored_label(SUN, format!("{:+}", *v));
+                                        ui.spacing_mut().slider_width = 108.;
+                                        ui.add(
+                                            egui::Slider::new(v, -12..=12)
+                                                .vertical()
+                                                .show_value(false),
+                                        );
+                                        ui.colored_label(MUTED, freq);
+                                    });
+                                }
+                            });
+                            ui.add_space(8.);
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Применить свой пресет").clicked() {
+                                    self.start(ui.ctx(), Action::Eq(8, self.gains))
+                                }
+                                if ui.button("Обнулить полосы").clicked() {
+                                    self.gains = [0; 10]
+                                }
+                                ui.small("Запись в гарнитуру заменит пользовательский пресет.");
+                            });
+                        });
+                    });
+                }
+            },
+        );
         back
     }
 }

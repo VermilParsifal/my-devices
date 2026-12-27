@@ -94,21 +94,40 @@ impl Editor {
         if let Some(error) = &self.error {
             ui.colored_label(SUN, error);
         }
+        ui.separator();
+        if ui.available_width() >= 820. {
+            ui.columns(2, |cols| {
+                self.model(&mut cols[0], now);
+                self.controls(&mut cols[1], now);
+            });
+        } else {
+            self.model(ui, now);
+            self.controls(ui, now);
+        }
+        back
+    }
+    fn model(&mut self, ui: &mut Ui, now: Option<mouse::Snapshot>) {
+        panel().show(ui, |ui| {
+            if self.editor.model(ui, now.and_then(|s| s.buttons)) && self.tab != 2 {
+                self.tab = 2;
+                self.read_g61();
+            }
+            ui.add_space(6.);
+            ui.small("Назначения из редактора");
+        });
+        ui.add_space(GUTTER);
         if let Some(s) = now {
             let c = s.settings;
             ui.columns(3, |cols| {
                 for (col, (name, value)) in cols.iter_mut().zip([
-                    ("По данным приёмника", format!("{} DPI", c.dpi[c.active])),
-                    (
-                        "Активная ступень",
-                        format!("{} из {}", c.active + 1, c.count),
-                    ),
-                    ("Частота опроса", format!("{} Гц", RATES[c.rate])),
+                    ("Сенсор", format!("{} DPI", c.dpi[c.active])),
+                    ("Ступень", format!("{} из {}", c.active + 1, c.count)),
+                    ("Опрос", format!("{} Гц", RATES[c.rate])),
                 ]) {
                     panel().show(col, |ui| {
                         ui.set_width(ui.available_width());
                         ui.colored_label(MUTED, name);
-                        ui.label(RichText::new(value).size(21.).color(TEXT).strong());
+                        ui.label(RichText::new(value).size(16.).color(TEXT).strong());
                     });
                 }
             });
@@ -116,22 +135,13 @@ impl Editor {
             ui.spinner();
         }
         ui.add_space(GUTTER);
+    }
+    fn controls(&mut self, ui: &mut Ui, now: Option<mouse::Snapshot>) {
         ui.horizontal_wrapped(|ui| {
             for (index, name) in ["Чувствительность", "Профили", "Кнопки"].iter().enumerate()
             {
                 let active = self.tab == index;
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(*name).color(if active {
-                            BACKGROUND
-                        } else {
-                            TEXT
-                        }))
-                        .fill(if active { SUN } else { SURFACE })
-                        .min_size(vec2(110., 30.)),
-                    )
-                    .clicked()
-                {
+                if device_tab(ui, name, active) {
                     self.tab = index;
                     self.message.clear();
                     if index != 0 {
@@ -147,11 +157,11 @@ impl Editor {
         if self.tab == 2 {
             self.editor
                 .show(ui, now, &self.client, &self.g61, self.g61_id);
-            return back;
+            return;
         }
         let Some(mut edit) = self.draft else {
             ui.label("Включи мышь и подключи приёмник 2,4 ГГц. Настройки появятся автоматически.");
-            return back;
+            return;
         };
         ui.add_enabled_ui(!self.writing, |ui| {
             if self.tab == 0 {
@@ -226,7 +236,6 @@ impl Editor {
         if !self.message.is_empty() {
             ui.colored_label(SUN, &self.message);
         }
-        back
     }
     fn profiles(&mut self, ui: &mut Ui, edit: &mut Settings) {
         panel().show(ui, |ui| {
