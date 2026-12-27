@@ -147,11 +147,6 @@ impl Profile {
         Ok(changes)
     }
 }
-#[derive(Clone, Copy)]
-enum Dialog {
-    Add,
-    Delete(usize),
-}
 struct Rename {
     index: usize,
     name: String,
@@ -166,21 +161,19 @@ pub(super) struct Library {
     list: Vec<Profile>,
     #[cfg(test)]
     test_path: Option<PathBuf>,
-    name: String,
     pub(super) loaded: bool,
     pending: Option<Profile>,
     selected: Option<usize>,
     initialized: bool,
-    dialog: Option<Dialog>,
+    confirm_delete: Option<usize>,
     rename: Option<Rename>,
-    focus_name: bool,
 }
 impl Library {
     pub(super) fn cancel(&mut self) {
         self.pending = None;
         self.initialized = false;
         self.rename = None;
-        self.dialog = None;
+        self.confirm_delete = None;
     }
     fn path(&self) -> std::io::Result<PathBuf> {
         #[cfg(test)]
@@ -279,14 +272,34 @@ impl CameraPage {
         match self.library.write(list) {
             Ok(()) => {
                 self.library.selected = Some(index);
-                self.library.dialog = None;
+                if replace.is_none() {
+                    self.library.rename = Some(Rename {
+                        index,
+                        name: self.library.list[index].name.clone(),
+                        focus: true,
+                    });
+                }
             }
             Err(e) => self.error = Some(format!("Не удалось сохранить пресет · {e}")),
         }
     }
 
-    fn preset_dialog(&mut self, ctx: &Context) {
-        let Some(dialog) = self.library.dialog else {
+    fn add_profile(&mut self) {
+        let used: std::collections::HashSet<_> = self
+            .library
+            .list
+            .iter()
+            .filter(|p| p.belongs_to(self))
+            .map(|p| p.name.to_lowercase())
+            .collect();
+        let mut number = 1;
+        while used.contains(&format!("пресет {number}")) {
+            number += 1;
+        }
+        self.save_profile(format!("Пресет {number}"), None);
+    }
+    fn delete_dialog(&mut self, ctx: &Context) {
+        let Some(i) = self.library.confirm_delete else {
             return;
         };
         let mut accept = false;
@@ -295,72 +308,32 @@ impl CameraPage {
             .frame(panel())
             .show(ctx, |ui| {
                 ui.set_width(330.);
-                match dialog {
-                    Dialog::Add => {
-                        ui.heading("Новый пресет");
-                        ui.label("Сохранить текущие настройки камеры и изображения");
-                        let entry = ui.add(
-                            egui::TextEdit::singleline(&mut self.library.name)
-                                .hint_text("Название пресета")
-                                .char_limit(40)
-                                .desired_width(ui.available_width()),
-                        );
-                        if std::mem::take(&mut self.library.focus_name) {
-                            entry.request_focus();
-                        }
-                        let name = self.library.name.trim();
-                        let valid = self.available_name(name, None);
-                        if !valid && !name.is_empty() {
-                            ui.colored_label(SUN, "Это название уже занято");
-                        }
-                        ui.add_space(8.);
-                        ui.horizontal(|ui| {
-                            accept = ui
-                                .add_enabled(valid, egui::Button::new("Создать"))
-                                .clicked()
-                                || (valid
-                                    && entry.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)));
-                            cancel = ui.button("Отмена").clicked();
-                        });
-                    }
-                    Dialog::Delete(i) => {
-                        ui.heading("Удалить пресет?");
-                        ui.label(format!("«{}»", self.library.list[i].name));
-                        ui.small("Текущие настройки камеры останутся без изменений.");
-                        ui.add_space(8.);
-                        ui.horizontal(|ui| {
-                            cancel = ui.button("Отмена").clicked();
-                            accept = ui
-                                .button(
-                                    RichText::new("Удалить")
-                                        .color(Color32::from_rgb(255, 133, 128)),
-                                )
-                                .clicked();
-                        });
-                    }
-                }
+                ui.heading("Удалить пресет?");
+                ui.label(format!("«{}»", self.library.list[i].name));
+                ui.small("Текущие настройки камеры останутся без изменений.");
+                ui.add_space(8.);
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Отмена").clicked();
+                    accept = ui
+                        .button(RichText::new("Удалить").color(Color32::from_rgb(255, 133, 128)))
+                        .clicked();
+                });
             });
         if cancel || modal.should_close() {
-            self.library.dialog = None;
+            self.library.confirm_delete = None;
         } else if accept {
-            match dialog {
-                Dialog::Add => self.save_profile(self.library.name.trim().to_owned(), None),
-                Dialog::Delete(i) => {
-                    let mut list = self.library.list.clone();
-                    list.remove(i);
-                    match self.library.write(list) {
-                        Ok(()) => {
-                            self.library.selected = self
-                                .library
-                                .selected
-                                .filter(|&id| id != i)
-                                .map(|id| if id > i { id - 1 } else { id });
-                            self.library.dialog = None;
-                        }
-                        Err(e) => self.error = Some(format!("Не удалось удалить пресет · {e}")),
-                    }
+            let mut list = self.library.list.clone();
+            list.remove(i);
+            match self.library.write(list) {
+                Ok(()) => {
+                    self.library.selected = self
+                        .library
+                        .selected
+                        .filter(|&id| id != i)
+                        .map(|id| if id > i { id - 1 } else { id });
+                    self.library.confirm_delete = None;
                 }
+                Err(e) => self.error = Some(format!("Не удалось удалить пресет · {e}")),
             }
         }
     }
@@ -388,6 +361,7 @@ impl CameraPage {
             )
             .show(ui);
         if std::mem::take(&mut edit.focus) {
+            out.response.scroll_to_me(None);
             out.response.request_focus();
             out.state.cursor.set_char_range(Some(CCursorRange::two(
                 CCursor::new(0),
@@ -456,7 +430,8 @@ impl CameraPage {
             None => "Текущие настройки",
         };
         let mut apply = None;
-        let mut dialog = None;
+        let mut delete = None;
+        let mut add = false;
         let mut update = false;
         let mut rename = self.library.rename.take();
         let mut edit_action = None;
@@ -540,7 +515,7 @@ impl CameraPage {
                                         ui.ctx().request_repaint();
                                     }
                                     if trash(ui, &p.name) {
-                                        dialog = Some(Dialog::Delete(i));
+                                        delete = Some(i);
                                     }
                                 })
                             });
@@ -558,13 +533,13 @@ impl CameraPage {
                     )
                     .clicked()
                 {
-                    dialog = Some(Dialog::Add);
+                    add = true;
                 }
-                if apply.is_some() || dialog.is_some() {
+                if apply.is_some() || delete.is_some() {
                     ui.close();
                 }
             });
-            if !egui::Popup::is_id_open(ui.ctx(), popup_id) || apply.is_some() || dialog.is_some() {
+            if !egui::Popup::is_id_open(ui.ctx(), popup_id) || apply.is_some() || delete.is_some() {
                 rename = None;
             }
             if changed {
@@ -596,13 +571,14 @@ impl CameraPage {
         if update && let Some(i) = selected {
             self.save_profile(self.library.list[i].name.clone(), Some(i));
         }
-        if let Some(d) = dialog {
-            self.library.dialog = Some(d);
-            self.library.name.clear();
-            self.library.focus_name = true;
+        if add {
+            self.add_profile();
+            ui.ctx().request_repaint();
+        } else if let Some(i) = delete {
+            self.library.confirm_delete = Some(i);
             ui.ctx().request_repaint();
         } else {
-            self.preset_dialog(ui.ctx());
+            self.delete_dialog(ui.ctx());
         }
     }
 }
@@ -896,21 +872,27 @@ fn standard_uses_supported_defaults_and_reserves_its_name() {
 
 #[test]
 fn trash_opens_confirmation_and_escape_keeps_profile() {
-    check_preset_actions(false, 440., false);
+    check_preset_actions("delete", 440., false);
 }
 
 #[test]
 fn pencil_opens_rename_without_applying_preset() {
-    check_preset_actions(true, 940., false);
+    check_preset_actions("rename", 940., false);
 }
 
 #[test]
 fn enter_saves_only_the_new_preset_name() {
-    check_preset_actions(true, 440., true);
+    check_preset_actions("rename", 440., true);
 }
 
+#[test]
+fn add_captures_settings_and_edits_inline() {
+    check_preset_actions("add", 440., true);
+    check_preset_actions("add", 940., false);
+}
 #[cfg(test)]
-fn check_preset_actions(rename: bool, width: f32, save: bool) {
+fn check_preset_actions(action: &str, width: f32, save: bool) {
+    let add = action == "add";
     use egui::{Event, Modifiers, PointerButton};
     let ctx = Context::default();
     let m = Mode {
@@ -929,7 +911,7 @@ fn check_preset_actions(rename: bool, width: f32, save: bool) {
     };
     page.library.loaded = true;
     let temp = std::env::temp_dir().join(format!(
-        "kiyo-edit-{}-{rename}-{save}.json",
+        "kiyo-edit-{}-{action}-{save}.json",
         std::process::id()
     ));
     page.library.test_path = Some(temp.clone());
@@ -991,16 +973,27 @@ fn check_preset_actions(rename: bool, width: f32, save: bool) {
     };
     assert!((text_pos("Стандарт").x - text_pos("Тест").x).abs() < 3.);
     assert!(text_pos("+  Добавить").y > icon.y);
-    if rename {
-        click(&mut page, icon - vec2(26., 0.));
-        assert!(page.library.dialog.is_none());
-        assert_eq!(page.library.rename.as_ref().unwrap().name, "Тест");
+    if action != "delete" {
+        if add {
+            click(&mut page, text_pos("+  Добавить") + vec2(10., 6.));
+            assert_eq!(page.library.selected, Some(1));
+            page.library.read().unwrap();
+            assert_eq!(page.library.list[1].name, "Пресет 1");
+            assert!(!page.library.list[1].mirror);
+        } else {
+            click(&mut page, icon - vec2(26., 0.));
+        }
+        assert!(page.library.confirm_delete.is_none());
+        assert_eq!(
+            page.library.rename.as_ref().unwrap().name,
+            if add { "Пресет 1" } else { "Тест" }
+        );
         frame(&mut page, vec![]);
         frame(&mut page, vec![Event::Text("Новое".into())]);
         assert_eq!(page.library.rename.as_ref().unwrap().name, "Новое");
     } else {
         click(&mut page, icon);
-        assert!(matches!(page.library.dialog, Some(Dialog::Delete(0))));
+        assert_eq!(page.library.confirm_delete, Some(0));
     }
     assert!(!page.mirror);
     frame(&mut page, vec![]);
@@ -1018,8 +1011,19 @@ fn check_preset_actions(rename: bool, width: f32, save: bool) {
             modifiers: Modifiers::NONE,
         }],
     );
-    assert!(page.library.dialog.is_none());
+    assert!(page.library.confirm_delete.is_none());
     assert!(page.library.rename.is_none());
+    if add {
+        page.library.read().unwrap();
+        std::fs::remove_file(temp).unwrap();
+        assert_eq!(page.library.list[0].name, "Тест");
+        assert_eq!(
+            page.library.list[1].name,
+            if save { "Новое" } else { "Пресет 1" }
+        );
+        assert_eq!(page.library.list.len(), 2);
+        return;
+    }
     if save {
         page.library.read().unwrap();
         std::fs::remove_file(temp).unwrap();
