@@ -1,4 +1,4 @@
-use crate::battery::Battery;
+use crate::battery::{Battery, Power};
 use std::cell::Cell;
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -79,7 +79,7 @@ impl Strip {
 }
 
 thread_local! {
-    static MOUSE:Cell<Option<Battery>>=const{Cell::new(None)};
+    static MOUSE:Cell<Option<Power>>=const{Cell::new(None)};
     static MUTED:Cell<bool>=const{Cell::new(false)};
     static MIC:Cell<Option<(bool,u32)>>=const{Cell::new(None)};
     static MIC_PREVIEW:Cell<Option<Instant>>=const{Cell::new(None)};
@@ -91,7 +91,7 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Panel {
-    mouse: Option<Battery>,
+    mouse: Option<Power>,
     hwnd: HWND,
     sample: Option<Battery>,
     headset: Option<Battery>,
@@ -104,7 +104,7 @@ fn bounds(hwnd: HWND) -> Option<RECT> {
 }
 
 impl Panel {
-    pub fn update_mouse(&mut self, level: Option<Battery>) {
+    pub fn update_mouse(&mut self, level: Option<Power>) {
         if self.mouse != level {
             self.mouse = level;
             self.update(self.sample);
@@ -285,7 +285,11 @@ impl Panel {
             let title = format!(
                 "8BitDo {} · Pulsar {} · HATOR {} · Яркость · Fifine Q6T",
                 label(sample),
-                label(self.mouse),
+                match self.mouse {
+                    Some(Power::ChargingWithoutLevel) => "Заряжается".into(),
+                    Some(Power::Level(b)) => label(Some(b)),
+                    None => label(None),
+                },
                 label(self.headset)
             );
             let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
@@ -422,6 +426,10 @@ fn paint(hwnd: HWND) {
         }
         let [volume, brightness] = LEVELS.get();
         if let (Some(left), Some(battery)) = (strip.mouse, MOUSE.get()) {
+            let (color, text) = match battery {
+                Power::Level(b) => (battery_color(Some(b)), label(Some(b))),
+                Power::ChargingWithoutLevel => (0xb6ec85, "Заряд".into()),
+            };
             draw(
                 left + 3,
                 left + 30,
@@ -435,8 +443,8 @@ fn paint(hwnd: HWND) {
                 left + 73,
                 14,
                 w!("Segoe UI Semibold"),
-                battery_color(Some(battery)),
-                &label(Some(battery)),
+                color,
+                &text,
             );
         }
         if let Some(left) = strip.headset {
@@ -469,12 +477,12 @@ fn paint(hwnd: HWND) {
         }
         // Use a small vector bolt so the indicator also works without emoji fonts.
         for (left, power) in [
-            (Some(0), sample),
+            (Some(0), sample.map(Power::Level)),
             (strip.mouse, MOUSE.get()),
-            (strip.headset, headset),
+            (strip.headset, headset.map(Power::Level)),
         ] {
             if let Some(x) = left
-                && power.is_some_and(|b| b.charging)
+                && power.is_some_and(Power::charging)
             {
                 let points = [
                     (27, 3),
@@ -582,9 +590,9 @@ fn battery_updates_are_independent() {
     assert!(panel.update_headset(powered));
     assert_eq!(battery_color(panel.headset), 0xb6ec85);
     assert!(panel.update_headset(headphones));
-    panel.update_mouse(headphones);
-    panel.update_mouse(powered);
-    assert_eq!(panel.mouse, powered);
+    panel.update_mouse(headphones.map(Power::Level));
+    panel.update_mouse(powered.map(Power::Level));
+    assert_eq!(panel.mouse, powered.map(Power::Level));
     assert_eq!(label(panel.sample), "99%");
     assert_eq!(battery_color(panel.headset), 0x777aff);
     panel.remove();
@@ -618,10 +626,7 @@ fn taskbar_hit_test() {
         y: (rect.top + rect.bottom) / 2,
     });
     let hit = points.map(|point| panel.wheel_target(point));
-    panel.update_mouse(Some(Battery {
-        percent: 78,
-        charging: true,
-    }));
+    panel.update_mouse(Some(Power::ChargingWithoutLevel));
     panel.refresh(null_mut());
     let expanded = bounds(panel.hwnd).expect("panel with Pulsar");
     assert!(expanded.left < rect.left);

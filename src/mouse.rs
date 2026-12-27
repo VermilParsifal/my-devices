@@ -1,6 +1,7 @@
 //! HATOR G61 wireless (SinoWealth 258a:002f, identity 2610).
 //! Protocol references and device-specific checks are documented in README.md.
 pub mod bindings;
+use crate::battery::{Battery, Power};
 use std::{
     fs::{self, File, OpenOptions},
     io::Write,
@@ -199,12 +200,8 @@ impl Receiver {
         }
         Ok(answer)
     }
-    fn battery(&self) -> Result<u8> {
-        let r = self.request::<8>(0x90)?;
-        if r[2] != 0x11 || r[3] > 100 {
-            return Err("Нет данных о заряде".into());
-        }
-        Ok(r[3])
+    fn battery(&self) -> Result<Power> {
+        decode_power(self.request::<8>(0x90)?).ok_or_else(|| "Нет данных о заряде".into())
     }
     fn bank(&self) -> Result<Bank> {
         let r = self.request::<520>(0x21)?;
@@ -306,7 +303,7 @@ use std::sync::{Arc, Mutex, mpsc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub confirmed: bool,
-    pub battery: crate::battery::Battery,
+    pub battery: Power,
     pub settings: Settings,
     pub buttons: Option<[[u8; 4]; 6]>,
 }
@@ -377,7 +374,22 @@ pub enum Action {
         follow: bool,
     },
 }
-// Pulsar 2610 replies 05 90 11 <percent> both on and off the charger.
+// G61 v1.0.6 decodes report 05/90 by type, not by the USB path.
+// 10 carries status, not 1% or 2%. Our receiver kept emitting 11 on external power.
+fn decode_power(report: [u8; 8]) -> Option<Power> {
+    match report {
+        [5, 0x90, 0x10, 1, ..] => Some(Power::ChargingWithoutLevel),
+        [5, 0x90, 0x10, 2, ..] => Some(Power::Level(Battery {
+            percent: 100,
+            charging: false,
+        })),
+        [5, 0x90, 0x11, percent @ 0..=100, ..] => Some(Power::Level(Battery {
+            percent,
+            charging: false,
+        })),
+        _ => None,
+    }
+}
 // Require two percentage points of growth without a drop to reject single-step jitter.
 #[derive(Default)]
 struct ChargeTrend {
@@ -476,9 +488,9 @@ impl Client {
                     s.confirmed = true;
                 }
 
-                match &mut result {
-                    Ok(s) => s.battery.charging = trend.observe(s.battery.percent, Instant::now()),
-                    Err(_) => trend = ChargeTrend::default(),
+                match result.as_mut().map(|s| &mut s.battery) {
+                    Ok(Power::Level(b)) => b.charging = trend.observe(b.percent, Instant::now()),
+                    _ => trend = ChargeTrend::default(),
                 }
                 let now = result.as_ref().ok().copied();
                 let error = result.as_ref().err().cloned();
@@ -559,10 +571,7 @@ fn sync_color(bank: &Bank, expected: Settings, index: usize) -> Result<Option<Ba
 }
 fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snapshot> {
     let r = Receiver::connect()?;
-    let battery = crate::battery::Battery {
-        percent: r.battery()?,
-        charging: false,
-    };
+    let battery = r.battery()?;
     let bank = r.bank()?;
     let mut current = Settings::parse(&bank)?;
     let buttons = r.buttons().unwrap_or_default();
@@ -728,6 +737,34 @@ fn verify_all_stages_including_inactive_colors() {
     }
 }
 #[test]
+fn g61_power_type_distinguishes_status_from_percentage() {
+    let report = |kind, value| decode_power([5, 0x90, kind, value, 0, 0, 0, 0]);
+    assert_eq!(report(0x10, 1), Some(Power::ChargingWithoutLevel));
+    assert_eq!(
+        report(0x10, 2),
+        Some(Power::Level(Battery {
+            percent: 100,
+            charging: false
+        }))
+    );
+    assert_eq!(
+        report(0x11, 1),
+        Some(Power::Level(Battery {
+            percent: 1,
+            charging: false
+        }))
+    );
+    assert_eq!(
+        report(0x11, 0x58),
+        Some(Power::Level(Battery {
+            percent: 88,
+            charging: false
+        }))
+    );
+    assert_eq!(report(0x11, 101), None);
+    assert_eq!(report(0x10, 0), None);
+}
+#[test]
 fn pulsar_charge_trend_requires_growth_and_expires() {
     let t = Instant::now();
     let mut trend = ChargeTrend::default();
@@ -829,10 +866,10 @@ fn body_follows_only_verified_stage_and_preserves_other_fields() {
     let saved = Settings::parse(&bank).unwrap();
     let mut snapshot = Snapshot {
         settings: saved,
-        battery: crate::battery::Battery {
+        battery: Power::Level(Battery {
             percent: 75,
             charging: false,
-        },
+        }),
         buttons: None,
         confirmed: false,
     };

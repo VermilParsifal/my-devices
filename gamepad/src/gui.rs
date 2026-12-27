@@ -899,7 +899,15 @@ impl Gamepad {
                         }
                         Action::NvidiaDirect { command } => {
                             changed |= choose(ui, command);
-                            ui.weak("NVIDIA App · напрямую без клавиатуры");
+                            if let Some(key) = crate::nvidia::fallback(*command) {
+                                let keys = nvidia.iter()
+                                    .find(|(k, _)| *k == key)
+                                    .and_then(|(_, s)| s.as_deref())
+                                    .unwrap_or("не назначено");
+                                ui.weak(format!("NVIDIA App · при лимите {keys}"));
+                            } else {
+                                ui.weak("NVIDIA App · только напрямую");
+                            }
                         }
                         Action::Nvidia { command } => {
                             changed |= choose(ui, command);

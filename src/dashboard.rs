@@ -404,9 +404,9 @@ impl Dashboard {
                 let battery = if matches!(DEVICES[index].kind, Kind::Mouse) {
                     mouse.map(|s| s.battery)
                 } else if matches!(DEVICES[index].kind, Kind::Headset) {
-                    self.headset
+                    self.headset.map(crate::battery::Power::Level)
                 } else {
-                    self.battery
+                    self.battery.map(crate::battery::Power::Level)
                 };
                 if device_card(
                     ui,
@@ -843,7 +843,7 @@ fn device_card(
     device: &Device,
     presence: Presence,
     width: f32,
-    battery: Option<crate::battery::Battery>,
+    battery: Option<crate::battery::Power>,
     preset: Option<&str>,
     mic: microphone::Status,
 ) -> bool {
@@ -872,7 +872,10 @@ fn device_card(
         {
             let mut label = battery.map_or_else(
                 || "Заряд —".to_owned(),
-                |b| {
+                |power| {
+                    let crate::battery::Power::Level(b) = power else {
+                        return "Заряжается".to_owned();
+                    };
                     format!(
                         "Заряд {}%{}",
                         b.percent,
@@ -897,7 +900,7 @@ fn device_card(
                 _ => {}
             }
             ui.label(RichText::new(label).size(11.0).color(
-                if battery.is_some_and(|b| b.charging) {
+                if battery.is_some_and(crate::battery::Power::charging) {
                     READY
                 } else {
                     MUTED

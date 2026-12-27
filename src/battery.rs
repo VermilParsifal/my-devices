@@ -13,6 +13,20 @@ pub struct Battery {
     pub charging: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power {
+    Level(Battery),
+    ChargingWithoutLevel,
+}
+impl Power {
+    pub fn charging(self) -> bool {
+        match self {
+            Self::Level(b) => b.charging,
+            Self::ChargingWithoutLevel => true,
+        }
+    }
+}
+
 // Ultimate 2 Wireless D-Input report, same layout as d-inputrust::hid::decode_report.
 fn decode_hid(report: &[u8]) -> Option<Battery> {
     if !matches!(report.first()?, 1 | 3 | 4) {

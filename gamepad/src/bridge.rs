@@ -117,11 +117,13 @@ pub fn spawn_bridge(shared: Arc<SharedState>) -> thread::JoinHandle<()> {
             thread::Builder::new()
                 .name("nvidia-actions".into())
                 .spawn(move || {
+                    let mut nvidia = crate::nvidia::Worker::default();
                     while let Ok(command) = nv_rx.recv() {
                         if overlay.quit.load(Ordering::Relaxed) {
                             break;
                         }
-                        let note = crate::nvidia::execute(command)
+                        let note = nvidia
+                            .execute(command)
                             .unwrap_or_else(|e| format!("NVIDIA · {e}"));
                         overlay.update_status(|s| s.last_note = Some(note));
                     }

@@ -100,22 +100,18 @@ impl Editor {
             back = ui.button("← Устройства").clicked();
             ui.heading("HATOR Pulsar 2 Pro Wireless");
             if let Some(s) = now {
-                ui.colored_label(
-                    if s.battery.percent <= 20 && !s.battery.charging {
-                        SUN
-                    } else {
-                        READY
-                    },
-                    format!(
-                        "{}%  ·  2,4 ГГц{}",
-                        s.battery.percent,
-                        if s.battery.charging {
-                            "  ·  Вероятно, заряжается"
-                        } else {
-                            ""
-                        }
+                use crate::battery::Power;
+                let (color, text) = match s.battery {
+                    Power::ChargingWithoutLevel => (READY, "Заряжается".to_owned()),
+                    Power::Level(b) if b.charging => {
+                        (READY, format!("{}%  ·  Вероятно, заряжается", b.percent))
+                    }
+                    Power::Level(b) => (
+                        if b.percent <= 20 { SUN } else { READY },
+                        format!("{}%", b.percent),
                     ),
-                );
+                };
+                ui.colored_label(color, format!("{text}  ·  2,4 ГГц"));
             }
             if ui.button("Обновить").clicked() {
                 self.refresh()
