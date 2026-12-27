@@ -6,7 +6,7 @@ const NAMES: [&str; 6] = ["Левая", "Правая", "Колесо", "Впе�
 pub(super) struct Editor {
     recording: Option<record::Recorder>,
     cursor: usize,
-    image: Option<egui::TextureHandle>,
+
     draft: b::Layout,
     selected: usize,
     profile: usize,
@@ -20,7 +20,7 @@ impl Default for Editor {
         Self {
             recording: None,
             cursor: 0,
-            image: None,
+
             draft: Default::default(),
             selected: 5,
             profile: 1,
@@ -305,99 +305,85 @@ fn step_name(mouse: bool, key: u8) -> String {
         key_name(key)
     }
 }
-fn texture(ctx: &Context) -> Option<egui::TextureHandle> {
-    let image = image::load_from_memory(include_bytes!("../../../assets/pulsar.png"))
-        .ok()?
-        .to_rgba8();
-    if image.dimensions() != (512, 360) {
-        return None;
-    }
-    Some(ctx.load_texture(
-        "Pulsar 2 Pro",
-        egui::ColorImage::from_rgba_unmultiplied([512, 360], image.as_raw()),
-        Default::default(),
-    ))
-}
-fn preview(
-    ui: &mut Ui,
-    texture: Option<&egui::TextureHandle>,
-    selected: &mut usize,
-    keys: &b::Keys,
-) -> bool {
+fn diagram(ui: &mut Ui, selected: &mut usize, keys: &b::Keys) -> bool {
+    let (origin, scale) =
+        models::artwork(ui, "Pulsar", include_bytes!("../../../assets/mouse.png"));
+    let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
     let mut clicked = false;
-    ui.horizontal(|ui| {
-        ui.strong("Pulsar 2 Pro");
-        ui.colored_label(MUTED, "Выбери кнопку на корпусе");
-    });
-    ui.add_space(5.);
-    if let Some(tex) = texture {
-        let w = ui.available_width();
-        let scale = (w / 464.).min(0.78);
-        let (rect, _) = ui.allocate_exact_size(vec2(w, 360. * scale), Sense::hover());
-        let origin = rect.center() - vec2(228., 180.) * scale;
-        ui.painter().image(
-            tex.id(),
-            Rect::from_min_size(origin, vec2(512., 360.) * scale),
-            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-            Color32::WHITE,
-        );
-        for (i, (x, y, r)) in [
-            (95., 102., 39.),
-            (218., 41., 29.),
-            (121., 49., 24.),
-            (125., 180., 22.),
-            (174., 206., 22.),
-            (187., 80., 20.),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let pos = origin + vec2(x, y) * scale;
-            let response = ui
-                .interact(
-                    Rect::from_center_size(pos, Vec2::splat(r * 2. * scale)),
-                    ui.scope_id().with(i),
-                    Sense::click(),
-                )
+    for (i, (x, y, w, h, lx, ly)) in [
+        (195., 82., 64., 125., 63., 50.),
+        (285., 82., 64., 125., 417., 50.),
+        (240., 78., 25., 63., 417., 100.),
+        (161., 147., 20., 42., 63., 142.),
+        (159., 194., 20., 43., 63., 212.),
+        (240., 133., 26., 32., 417., 158.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let point = at(x, y);
+        let label = Rect::from_center_size(at(lx, ly), vec2(112., 31.) * scale);
+        let hit = |area: Rect, part: u8| {
+            ui.interact(area, ui.scope_id().with((i, part)), Sense::click())
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{} · {}", NAMES[i], title(keys[i])));
-            if response.clicked() {
-                clicked = true;
-                *selected = i
-            }
-            let on = *selected == i;
-            let fill = if on {
-                SUN
-            } else if response.hovered() {
-                TEXT
-            } else {
-                BACKGROUND
-            };
-            let p = ui.painter();
-            if on {
-                p.circle_filled(pos, 23. * scale, Color32::from_black_alpha(95));
-            }
-            p.circle(
-                pos,
-                16. * scale,
-                fill,
-                Stroke::new(1.5, if on { BACKGROUND } else { TEXT }),
-            );
-            p.text(
-                pos,
-                Align2::CENTER_CENTER,
-                i + 1,
-                FontId::proportional(16. * scale),
-                if on || response.hovered() {
-                    BACKGROUND
-                } else {
-                    TEXT
-                },
-            );
+                .on_hover_text(title(keys[i]))
+        };
+        let body = hit(Rect::from_center_size(point, vec2(w, h) * scale), 0);
+        let name = hit(label, 1);
+        if body.clicked() || name.clicked() {
+            *selected = i;
+            clicked = true;
         }
-    } else {
-        diagram(ui, selected)
+        let on = *selected == i;
+        let hover = body.hovered() || name.hovered();
+        let ink = if on {
+            SUN
+        } else if hover {
+            TEXT
+        } else {
+            Color32::from_rgb(139, 168, 196)
+        };
+        let start = if lx < 240. {
+            label.right_center()
+        } else {
+            label.left_center()
+        };
+        let elbow = pos2(start.x + (point.x - start.x) * 0.4, start.y);
+        let p = ui.painter();
+        p.add(egui::Shape::line(
+            vec![start, elbow, point],
+            Stroke::new(1.15, ink),
+        ));
+        p.circle(
+            point,
+            if on { 6. } else { 4. },
+            ink,
+            Stroke::new(1.5, BACKGROUND),
+        );
+        p.rect(
+            label,
+            7,
+            if on {
+                SUN
+            } else {
+                Color32::from_rgb(38, 54, 71)
+            },
+            Stroke::new(1., if hover { ink } else { Color32::TRANSPARENT }),
+            StrokeKind::Inside,
+        );
+        p.text(
+            label.center(),
+            Align2::CENTER_CENTER,
+            format!("{}  {}", i + 1, NAMES[i]),
+            FontId::proportional(14. * scale),
+            if on { BACKGROUND } else { TEXT },
+        );
     }
+    clicked
+}
+fn preview(ui: &mut Ui, selected: &mut usize, keys: &b::Keys) -> bool {
+    ui.heading("Состояние мыши");
+    let mut clicked = diagram(ui, selected, keys);
     ui.separator();
     for row in 0..2 {
         ui.columns(3, |cols| {
@@ -422,127 +408,6 @@ fn preview(
     }
     clicked
 }
-fn diagram(ui: &mut Ui, selected: &mut usize) {
-    let w = ui.available_width();
-    let scale = (w / 440.).min(1.15);
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 322. * scale), Sense::hover());
-    let pt = |x: f32, y: f32| pos2(rect.center().x + x * scale, rect.top() + y * scale);
-    let p = ui.painter().clone();
-    let shell = |x: f32, y: f32| Rect::from_min_max(pt(-x, y), pt(x, 306.));
-    p.rect_filled(shell(90., 17.).translate(vec2(0., 6.)), 78, BACKGROUND);
-    p.rect_filled(shell(90., 17.), 78, OUTLINE);
-    p.rect_filled(shell(87., 19.), 77, BACKGROUND);
-    p.rect_filled(
-        Rect::from_min_max(pt(-83., 92.), pt(83., 301.)),
-        74,
-        Color32::from_rgb(39, 55, 72),
-    );
-    for t in -5..=5 {
-        let foot = |v: i32| pt(v as f32 * 10., 291. - (v * v) as f32 * 0.57);
-        p.line_segment([foot(t), foot(t + 1)], Stroke::new(2., READY));
-    }
-    p.text(
-        pt(0., 236.),
-        Align2::CENTER_CENTER,
-        "H A T O R",
-        FontId::proportional(12. * scale),
-        MUTED,
-    );
-    let parts = [
-        (-44., 78., 76., 105., -155., 40.),
-        (44., 78., 76., 105., 155., 40.),
-        (0., 76., 22., 46., 155., 92.),
-        (-88., 132., 14., 44., -155., 126.),
-        (-88., 184., 14., 44., -155., 190.),
-        (0., 149., 26., 32., 155., 154.),
-    ];
-    for (i, (x, y, dx, dy, lx, ly)) in parts.into_iter().enumerate() {
-        let area = Rect::from_center_size(pt(x, y), vec2(dx, dy) * scale);
-        let label = Rect::from_center_size(pt(lx, ly), vec2(113., 29.) * scale);
-        let hit = ui
-            .interact(area, ui.scope_id().with(("part", i)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let cap = ui
-            .interact(label, ui.scope_id().with(("callout", i)), Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        if hit.clicked() || cap.clicked() {
-            *selected = i
-        }
-        let active = i == *selected;
-        let hot = hit.hovered() || cap.hovered();
-        let color = if active {
-            SUN
-        } else if hot {
-            TEXT
-        } else {
-            MUTED
-        };
-        let fill = if active {
-            Color32::from_rgb(95, 70, 40)
-        } else if hot {
-            Color32::from_rgb(66, 88, 106)
-        } else {
-            Color32::from_rgb(49, 69, 88)
-        };
-        let edge = Stroke::new(
-            1.,
-            if active || hot {
-                color
-            } else {
-                Color32::from_rgb(74, 95, 114)
-            },
-        );
-        if i < 2 {
-            let side = if i == 0 { -1. } else { 1. };
-            let points = [
-                (6., 23.),
-                (30., 26.),
-                (49., 32.),
-                (66., 47.),
-                (78., 67.),
-                (84., 93.),
-                (83., 126.),
-                (23., 137.),
-                (15., 115.),
-                (6., 43.),
-            ];
-            p.add(egui::Shape::convex_polygon(
-                points.map(|(x, y)| pt(x * side, y)).to_vec(),
-                fill,
-                edge,
-            ));
-        } else {
-            p.rect(area, 7, fill, edge, StrokeKind::Inside);
-            if i == 2 {
-                for j in -3..=3 {
-                    let h = y + 5. * j as f32;
-                    p.line_segment([pt(-7., h), pt(7., h)], Stroke::new(1., color));
-                }
-            }
-        }
-        let anchor = pt(lx - lx.signum() * 56., ly);
-        let end = pt(x, y + if i == 2 { 18. } else { 0. });
-        let elbow = pos2(anchor.x + (end.x - anchor.x) * 0.35, anchor.y);
-        p.line_segment([anchor, elbow], edge);
-        p.line_segment([elbow, end], edge);
-        p.circle_filled(end, 3., color);
-        p.rect(
-            label,
-            8,
-            if active { SUN } else { BACKGROUND },
-            edge,
-            StrokeKind::Inside,
-        );
-        p.text(
-            label.center(),
-            Align2::CENTER_CENTER,
-            format!("{}  {}", i + 1, NAMES[i]),
-            FontId::proportional(13. * scale),
-            if active { BACKGROUND } else { color },
-        );
-    }
-}
-
 impl Editor {
     pub(super) fn recording(&self) -> bool {
         self.recording.is_some()
@@ -554,7 +419,6 @@ impl Editor {
     }
     pub(super) fn model(&mut self, ui: &mut Ui, raw: Option<b::Keys>) -> bool {
         if !self.initialized {
-            self.image = texture(ui.ctx());
             if let Some(keys) = raw {
                 self.draft.keys = keys
             } else if let Ok(last) = b::Layout::local(0, None) {
@@ -564,12 +428,7 @@ impl Editor {
         }
 
         ui.add_enabled_ui(self.pending.is_none() && self.recording.is_none(), |ui| {
-            preview(
-                ui,
-                self.image.as_ref(),
-                &mut self.selected,
-                &self.draft.keys,
-            )
+            preview(ui, &mut self.selected, &self.draft.keys)
         })
         .inner
     }
@@ -752,41 +611,46 @@ impl Editor {
     }
 }
 #[test]
-fn embedded_mouse() {
-    let ctx = Context::default();
-    let tex = texture(&ctx).expect("Pulsar image");
-    let mut selected = 1;
-    let mut output = ctx.run_ui(Default::default(), |ui| {
-        preview(ui, Some(&tex), &mut selected, &b::Layout::default().keys);
-    });
-    output.textures_delta.clear();
-}
-#[test]
-fn select_side_button() {
-    let ctx = Context::default();
-    let mut selected = 5;
-    let point = pos2(220. - 88., 132.);
-    for pressed in [None, Some(true), Some(false)] {
-        let mut events = vec![egui::Event::PointerMoved(point)];
-        if let Some(pressed) = pressed {
-            events.push(egui::Event::PointerButton {
-                pos: point,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: Default::default(),
-            });
+fn click_each_button() {
+    for (expected, (x, y)) in [
+        (195., 82.),
+        (285., 82.),
+        (240., 78.),
+        (161., 147.),
+        (159., 194.),
+        (240., 133.),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ctx = Context::default();
+        let mut selected = 6;
+        let point = pos2(x, y);
+        for pressed in [None, Some(true), Some(false)] {
+            let mut events = vec![egui::Event::PointerMoved(point)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos: point,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(480., 400.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    diagram(ui, &mut selected, &b::Layout::default().keys);
+                },
+            );
+            output.textures_delta.clear();
         }
-        let mut output = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(440., 400.))),
-                events,
-                ..Default::default()
-            },
-            |ui| diagram(ui, &mut selected),
-        );
-        output.textures_delta.clear();
+
+        assert_eq!(selected, expected);
     }
-    assert_eq!(selected, 3);
 }
 #[test]
 fn editor_render() {
@@ -797,7 +661,7 @@ fn editor_render() {
     let mut selected = 5;
     let mut output = ctx.run_ui(Default::default(), |ui| {
         ui.vertical(|ui| {
-            diagram(ui, &mut selected);
+            diagram(ui, &mut selected, &layout.keys);
             edit(ui, &mut layout, &mut selected, &mut None, &mut 0);
         });
     });

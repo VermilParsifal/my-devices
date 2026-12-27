@@ -374,7 +374,7 @@ impl Dashboard {
             columns,
             |ui, offset, width| {
                 if offset == range.len() {
-                    if displays_tile(ui, width) {
+                    if displays_tile(ui, width, &self.snapshot.layout, self.loaded) {
                         self.page = Page::Displays;
                         self.refresh();
                     }
@@ -590,7 +590,25 @@ impl eframe::App for Dashboard {
     }
 }
 
-fn displays_tile(ui: &mut Ui, width: f32) -> bool {
+fn display_count(n: usize, tv: bool) -> String {
+    if n == 0 && tv {
+        return "1 ТВ".into();
+    }
+    let noun = match (n % 10, n % 100) {
+        (_, 11..=14) => "мониторов",
+        (1, _) => "монитор",
+        (2..=4, _) => "монитора",
+        _ => "мониторов",
+    };
+    format!("{n} {noun}{}", if tv { " · ТВ" } else { "" })
+}
+#[test]
+fn display_labels() {
+    assert_eq!(display_count(3, true), "3 монитора · ТВ");
+    assert_eq!(display_count(1, false), "1 монитор");
+    assert_eq!(display_count(0, true), "1 ТВ");
+}
+fn displays_tile(ui: &mut Ui, width: f32, layout: &[Placement], loaded: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(width, 132.0), Sense::click());
     let active = response.hovered() || response.has_focus();
     let fill = if active {
@@ -604,8 +622,27 @@ fn displays_tile(ui: &mut Ui, width: f32) -> bool {
         .rect(rect, 12, fill, Stroke::new(1.0, border), StrokeKind::Inside);
     let icon = Rect::from_min_size(rect.min + vec2(14.0, 14.0), Vec2::splat(29.0));
     ui.painter()
-        .rect_filled(icon, 8, Color32::from_rgb(59, 47, 35));
-    draw_monitor(ui.painter(), icon, SUN, false, None);
+        .rect_filled(icon, 8, Color32::from_rgb(36, 51, 65));
+    draw_monitor(
+        ui.painter(),
+        icon,
+        Color32::from_rgb(176, 205, 225),
+        false,
+        None,
+    );
+    let tv = layout.iter().any(|d| d.slot == Some(3));
+    let count = layout.iter().filter(|d| d.slot != Some(3)).count();
+    ui.painter().text(
+        rect.min + vec2(14., 91.),
+        Align2::LEFT_TOP,
+        if loaded {
+            display_count(count, tv)
+        } else {
+            "Определяем…".into()
+        },
+        FontId::proportional(12.),
+        MUTED,
+    );
     ui.painter().text(
         rect.min + vec2(14.0, 57.0),
         Align2::LEFT_TOP,

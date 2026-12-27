@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="480" height="360" viewBox="0 0 480 360">
+<defs>
+<linearGradient id="shell" x2=".85" y2="1"><stop stop-color="#617991"/><stop offset=".33" stop-color="#42566c"/><stop offset=".75" stop-color="#304155"/><stop offset="1" stop-color="#1c2a39"/></linearGradient>
+<linearGradient id="rim"><stop stop-color="#172331"/><stop offset=".25" stop-color="#51667b"/><stop offset=".67" stop-color="#34475c"/><stop offset="1" stop-color="#111c28"/></linearGradient>
+<radialGradient id="pad" cx=".34" cy=".3" r=".75"><stop stop-color="#3e5165"/><stop offset=".68" stop-color="#202e3e"/><stop offset="1" stop-color="#0b141f"/></radialGradient>
+<linearGradient id="led"><stop stop-color="#608cb8"/><stop offset=".5" stop-color="#85dfcf"/><stop offset="1" stop-color="#92a0cf"/></linearGradient>
+<pattern id="mesh" width="5" height="5" patternUnits="userSpaceOnUse"><circle cx="2.5" cy="2.5" r="1.45" fill="#71899f" opacity=".35"/></pattern>
+</defs>
+<g stroke-linecap="round" stroke-linejoin="round" stroke="#0a1420" stroke-width="1.6" fill="url(#shell)">
+<path d="M238 15Q164 19 159 49C151 98 169 146 159 209C143 305 177 343 240 345C303 343 337 305 321 209C311 146 329 98 321 49Q316 19 242 15Z" stroke="#678097" fill="url(#rim)"/>
+<path d="M169 289Q184 339 240 341Q296 339 311 289" stroke="url(#led)" stroke-width="4"/>
+<path d="M164 167Q168 191 160 239C151 312 196 332 240 335C284 332 329 312 320 239Q312 191 316 167L303 151H177Z" stroke="#536e85"/>
+<path d="M164 164Q154 61 164 44Q178 25 230 17V150H177Z" stroke="#69859d"/>
+<path d="M316 164Q326 61 316 44Q302 25 250 17V150H303Z" stroke="#69859d"/>
+<path d="M164 165L177 151H303L316 165M230 19V150H250V19" fill="none"/>
+<rect x="230" y="30" width="20" height="119" rx="6" fill="#111d29"/>
+<rect x="228" y="48" width="24" height="60" rx="10" fill="url(#rim)"/>
+<path d="M231 54h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 59h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 64h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 69h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 74h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 79h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 84h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 89h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 94h18" stroke="#0b1521" stroke-width="2.5"/>
+<path d="M231 99h18" stroke="#0b1521" stroke-width="2.5"/>
+<rect x="232" y="120" width="16" height="26" rx="5" stroke="#607b94"/>
+<rect x="236" y="190" width="8" height="13" rx="4" fill="#101d2a"/><circle cx="240" cy="196" r="1.8" fill="#86cebd"/>
+<path d="M158 128Q156 133 158 169L166 166L165 126Z M158 174L166 172L162 213L153 215Z" stroke="#6d8499"/>
+<path d="M209 293v10m0-5h7m0-5v10m7 0 4-10 4 10m-6-4h5m6-6h9m-4.5 0v10m13-10q-5 0-5 5t5 5 5-5-5-5m11 10v-10h5q6 3 0 5h-5m5 0 5 5" stroke="#a5bfd3" fill="none" stroke-width="1.8"/>
+</g></svg>

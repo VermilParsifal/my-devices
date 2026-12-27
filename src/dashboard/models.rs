@@ -1,55 +1,33 @@
 use super::*;
-
-const STEEL: Color32 = Color32::from_rgb(87, 111, 134);
-const SHELL: Color32 = Color32::from_rgb(49, 67, 85);
-const EDGE: Color32 = Color32::from_rgb(33, 47, 62);
-const DARK: Color32 = Color32::from_rgb(10, 18, 28);
 const RED: Color32 = Color32::from_rgb(255, 134, 131);
-
-struct Canvas {
-    p: Painter,
-    origin: Pos2,
-    s: f32,
-}
-impl Canvas {
-    fn new(ui: &mut Ui, h: f32) -> Self {
-        let w = ui.available_width();
-        let s = (w / 390.).min(1.1);
-        let (rect, _) = ui.allocate_exact_size(vec2(w, h * s), Sense::hover());
-        Self {
-            p: ui.painter().clone(),
-            origin: rect.center_top(),
-            s,
-        }
-    }
-    fn at(&self, x: f32, y: f32) -> Pos2 {
-        self.origin + vec2(x, y) * self.s
-    }
-    fn body(&self, x: f32, y: f32, w: f32, h: f32, r: f32, color: Color32) {
-        self.p.rect_filled(
-            Rect::from_center_size(self.at(x, y), vec2(w, h) * self.s),
-            (r * self.s).round() as u8,
-            color,
-        );
-    }
-    fn disk(&self, x: f32, y: f32, r: f32, c: Color32) {
-        self.p.circle_filled(self.at(x, y), r * self.s, c);
-    }
-    fn path(&self, pts: impl Iterator<Item = (f32, f32)>, w: f32, c: Color32) {
-        self.p.add(egui::Shape::line(
-            pts.map(|(x, y)| self.at(x, y)).collect(),
-            Stroke::new(w * self.s, c),
-        ));
-    }
-    fn label(&self, x: f32, y: f32, t: &str, size: f32, c: Color32) {
-        self.p.text(
-            self.at(x, y),
-            Align2::CENTER_CENTER,
-            t,
-            FontId::proportional(size * self.s),
-            c,
-        );
-    }
+pub(super) fn artwork(ui: &mut Ui, name: &'static str, bytes: &'static [u8]) -> (Pos2, f32) {
+    let id = egui::Id::unique(("device-art", name));
+    let texture = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let img = image::load_from_memory(bytes)
+                .expect("embedded device PNG")
+                .into_rgba8();
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width() as usize, img.height() as usize],
+                img.as_raw(),
+            );
+            let tex = ui.ctx().load_texture(name, pixels, Default::default());
+            ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+            tex
+        });
+    let w = ui.available_width();
+    let scale = (w / 480.).min(1.08);
+    let (area, _) = ui.allocate_exact_size(vec2(w, 360. * scale), Sense::hover());
+    let rect = Rect::from_center_size(area.center(), vec2(480., 360.) * scale);
+    ui.painter().image(
+        texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+        Color32::WHITE,
+    );
+    (rect.min, scale)
 }
 fn level(peak: f32) -> f32 {
     ((20. * peak.max(0.000001).log10() + 60.) / 60.).clamp(0., 1.)
@@ -59,105 +37,52 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
     let peak = reading.filter(|r| !r.muted).and_then(|r| r.peak);
     let value = peak.unwrap_or(0.);
     let fraction = level(value);
-    let c = Canvas::new(ui, 364.);
-    // Pivoting metal yoke and base.
-    c.body(0., 339., 206., 19., 9., DARK);
-    c.body(0., 334., 198., 12., 6., STEEL);
-    c.body(0., 336., 194., 10., 5., SHELL);
-    c.body(0., 307., 29., 49., 7., STEEL);
-    c.body(0., 307., 21., 49., 6., EDGE);
-    for (width, color) in [(15., DARK), (12., STEEL), (8., SHELL)] {
-        c.path(
-            [
-                (-86., 179.),
-                (-86., 268.),
-                (-83., 282.),
-                (-75., 289.),
-                (-63., 292.),
-                (63., 292.),
-                (75., 289.),
-                (83., 282.),
-                (86., 268.),
-                (86., 179.),
-            ]
-            .into_iter(),
-            width,
-            color,
-        );
-    }
-    for side in [-1., 1.] {
-        c.body(side * 79., 185., 53., 26., 6., DARK);
-        c.body(side * 95., 185., 16., 36., 5., STEEL);
-        c.body(side * 95., 185., 12., 31., 4., SHELL);
-    }
-    c.body(0., 145., 132., 258., 39., STEEL);
-    c.body(0., 145., 128., 255., 38., SHELL);
-    c.body(0., 143., 112., 248., 33., EDGE);
-    c.body(0., 103., 120., 164., 34., DARK);
-    // Rows run from the bottom of the grille up to the capsule.
-    for row in 0..24 {
-        let y = 176. - row as f32 * 6.2;
-        let n = if row == 0 || row == 23 {
-            6
-        } else if row < 3 || row > 20 {
-            8
-        } else {
-            9
-        };
-        let color = if row as f32 >= fraction * 24. {
+    let (origin, scale) = artwork(ui, "Q6T", include_bytes!("../../assets/mic.png"));
+    let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
+    let p = ui.painter();
+    for row in 0..25 {
+        let y = 173. - row as f32 * 5.;
+        let lit = fraction * 25. > row as f32;
+        let color = if !lit {
             OUTLINE
-        } else if row >= 22 {
+        } else if row >= 23 {
             RED
-        } else if row >= 19 {
+        } else if row >= 20 {
             SUN
         } else {
             READY
         };
-        for col in -n..=n {
-            c.body(col as f32 * 5.6, y, 4., 3.8, 1.5, color);
+        for col in -12..=12 {
+            p.circle_filled(at(240. + col as f32 * 5., y), 1.68 * scale, color);
         }
     }
-    c.body(
-        0.,
-        191.,
-        128.,
-        4.,
-        2.,
-        if reading.is_some_and(|r| r.muted) {
-            RED
-        } else if reading.is_some() {
-            READY
-        } else {
-            OUTLINE
-        },
-    );
-    c.disk(0., 222., 20., DARK);
-    c.disk(0., 222., 17., STEEL);
-    c.disk(0., 222., 15., SHELL);
-    if let Some(r) = reading {
-        let a = (r.percent as f32 / 100. - 0.5) * 4.6;
-        c.path(
-            [
-                (a.sin() * 9., 222. - a.cos() * 9.),
-                (a.sin() * 14., 222. - a.cos() * 14.),
-            ]
-            .into_iter(),
-            2.,
-            SUN,
+    for n in 0..=5 {
+        let y = 53. + 24. * n as f32;
+        p.line_segment([at(331., y), at(344., y)], Stroke::new(1., MUTED));
+        p.text(
+            at(351., y),
+            Align2::LEFT_CENTER,
+            -12 * n,
+            FontId::proportional(12. * scale),
+            MUTED,
         );
     }
-    c.label(0., 256., "F I F I N E", 10., MUTED);
-    for (y, t) in [
-        (32., "0"),
-        (61., "−12"),
-        (90., "−24"),
-        (119., "−36"),
-        (148., "−48"),
-        (177., "−60"),
-    ] {
-        c.body(79., y, 14., 1., 0., STEEL);
-        c.label(107., y, t, 11., MUTED);
-    }
+    p.rect_filled(
+        Rect::from_center_size(at(240., 30.), vec2(28., 4.) * scale),
+        2,
+        match reading {
+            Some(r) if r.muted => RED,
+            Some(_) => READY,
+            None => OUTLINE,
+        },
+    );
+    p.text(
+        at(240., 221.),
+        Align2::CENTER_CENTER,
+        "F I F I N E",
+        FontId::proportional(10. * scale),
+        TEXT,
+    );
     let text = if reading.is_some_and(|r| r.muted) {
         "Звук выключен".into()
     } else if peak.is_none() {
@@ -181,99 +106,30 @@ pub(super) fn mic(ui: &mut Ui, reading: Option<microphone::Reading>) {
 
 pub(super) fn headset(ui: &mut Ui, battery: Option<crate::battery::Battery>, muted: Option<bool>) {
     ui.heading("Состояние гарнитуры");
-    let c = Canvas::new(ui, 334.);
-    let arch = |radius: f32| {
-        (0..=72).map(move |i| {
-            let a = i as f32 * std::f32::consts::PI / 72.;
-            (radius * a.cos(), 166. - radius * a.sin())
-        })
-    };
-    c.path(arch(134.), 32., DARK);
-    c.path(arch(135.), 27., STEEL);
-    c.path(arch(135.), 24., SHELL);
-    c.path(arch(139.), 8., Color32::from_rgb(63, 84, 105));
-    c.path(arch(117.).skip(12).take(49), 18., DARK);
-    c.path(arch(117.).skip(12).take(49), 12., EDGE);
-    for side in [-1., 1.] {
-        let x = side * 134.;
-        c.body(x, 154., 36., 50., 9., DARK);
-        c.body(x, 150., 32., 39., 7., SHELL);
-        c.label(x, 149., if side < 0. { "L" } else { "R" }, 13., TEXT);
-        c.body(x, 187., 13., 33., 3., STEEL);
-        let inner = side * 85.;
-        c.body(inner, 233., 55., 135., 26., DARK);
-        c.body(inner, 232., 48., 129., 22., OUTLINE);
-        c.body(inner, 232., 39., 123., 19., EDGE);
-        c.body(side * 76., 232., 16., 103., 8., DARK);
-        for n in 0..15 {
-            c.body(side * 95., 183. + n as f32 * 7., 7., 1., 0., STEEL);
-        }
-        c.body(side * 126., 233., 56., 129., 27., STEEL);
-        c.body(side * 127., 233., 51., 126., 25., SHELL);
-        c.body(side * 139., 232., 38., 107., 18., EDGE);
-        c.body(side * 140., 232., 32., 100., 16., DARK);
-        c.body(side * 141., 232., 28., 94., 14., SHELL);
-        c.disk(side * 141., 228., 11., EDGE);
-        c.label(side * 141., 228., "H", 14., MUTED);
-        c.body(
-            side * 114.,
-            232.,
-            3.,
-            84.,
-            1.,
-            match muted {
-                Some(true) => SUN,
-                Some(false) => READY,
-                None => OUTLINE,
-            },
-        );
-    }
-    c.path(
-        [
-            (-143., 257.),
-            (-146., 279.),
-            (-137., 299.),
-            (-117., 311.),
-            (-67., 316.),
-        ]
-        .into_iter(),
-        9.,
-        DARK,
+    let (origin, scale) = artwork(
+        ui,
+        "Hyperpunk",
+        include_bytes!("../../assets/headphones.png"),
     );
-    c.path(
-        [
-            (-143., 257.),
-            (-146., 279.),
-            (-137., 299.),
-            (-117., 311.),
-            (-67., 316.),
-        ]
-        .into_iter(),
-        4.,
-        STEEL,
-    );
-    c.body(-57., 316., 39., 16., 8., DARK);
-    c.label(0., 133., "H A T O R", 13., MUTED);
+    let p = ui.painter();
+    let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
     let color = if battery.is_some_and(|b| b.percent <= 20) {
         SUN
     } else {
         READY
     };
-    c.label(
-        0.,
-        166.,
-        &battery.map_or("—".into(), |b| format!("{}%", b.percent)),
-        24.,
+    p.text(
+        at(227., 108.),
+        Align2::CENTER_CENTER,
+        battery.map_or("—".into(), |b| format!("{}%", b.percent)),
+        FontId::proportional(23. * scale),
         color,
     );
     for i in 0..10 {
-        c.body(
-            -36. + 8. * i as f32,
-            190.,
-            6.,
-            9.,
-            2.,
-            if battery.is_some_and(|b| b.percent > i * 10) {
+        p.rect_filled(
+            Rect::from_center_size(at(191. + 8. * i as f32, 131.), vec2(6., 8.) * scale),
+            2,
+            if battery.is_some_and(|b| b.percent > 10 * i) {
                 color
             } else {
                 OUTLINE
