@@ -110,7 +110,7 @@ fn edit(
             .selected_text(title(*slot))
             .show_ui(ui, |ui| {
                 for (idx, &(name, value)) in ACTIONS.iter().enumerate() {
-                    if matches!(idx, 6 | 8 | 14) {
+                    if matches!(idx, 6 | 9 | 15) {
                         ui.separator();
                     }
                     ui.selectable_value(slot, value, name);

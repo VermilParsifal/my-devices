@@ -23,6 +23,7 @@ pub struct Settings {
     pub dpi: [u16; 7],
     pub rate: usize,
     pub colors: [[u8; 3]; 7],
+    pub body: Option<[u8; 3]>,
 }
 impl Settings {
     fn parse(b: &Bank) -> Result<Self> {
@@ -48,6 +49,7 @@ impl Settings {
             active: (b[11] >> 4) as usize - 1,
             rate: (b[10] & 15) as usize - 1,
             dpi,
+            body: (b[69] == 2).then_some([b[73], b[74], b[75]]),
             colors: std::array::from_fn(|i| std::array::from_fn(|j| b[45 + 3 * i + j])),
         })
     }
@@ -64,6 +66,12 @@ impl Settings {
             }
             b[13 + 2 * i] = (dpi / 100 - 1) as u8;
             b[45 + 3 * i..48 + 3 * i].copy_from_slice(&self.colors[i]);
+        }
+        if let Some(color) = self.body {
+            if b[69] != 2 {
+                return Err("В мыши не выбран постоянный свет".into());
+            }
+            b[73..76].copy_from_slice(&color);
         }
         Ok(b)
     }
@@ -97,7 +105,7 @@ struct Receiver {
     block: File,
 }
 impl Receiver {
-    fn connect() -> Result<Self> {
+    fn collection(n: u8) -> Result<String> {
         let mut size = 0;
         let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
         let paths = unsafe {
@@ -122,21 +130,22 @@ impl Receiver {
             }
             list
         };
-        let collection = |n| -> Result<String> {
-            let prefix = format!(r"\\?\hid#vid_258a&pid_002f&mi_01&col0{n}#");
-            let mut found = paths
-                .split(|c| *c == 0)
-                .map(|p| String::from_utf16_lossy(p).to_ascii_lowercase())
-                .filter(|path| path.starts_with(&prefix));
-            let path = found.next().ok_or("Приёмник Pulsar не подключён")?;
-            if found.next().is_some() {
-                return Err("Найдено несколько одинаковых приёмников".into());
-            }
-            Ok(path)
-        };
+
+        let prefix = format!(r"\\?\hid#vid_258a&pid_002f&mi_01&col0{n}#");
+        let mut found = paths
+            .split(|c| *c == 0)
+            .map(|p| String::from_utf16_lossy(p).to_ascii_lowercase())
+            .filter(|path| path.starts_with(&prefix));
+        let path = found.next().ok_or("Приёмник Pulsar не подключён")?;
+        if found.next().is_some() {
+            return Err("Найдено несколько одинаковых приёмников".into());
+        }
+        Ok(path)
+    }
+    fn connect() -> Result<Self> {
         let link = Self {
-            short: open(&collection(5)?, 8)?,
-            block: open(&collection(3)?, 520)?,
+            short: open(&Self::collection(5)?, 8)?,
+            block: open(&Self::collection(3)?, 520)?,
         };
         let id = link.request::<8>(1)?;
         if &id[2..6] != b"2610" {
@@ -197,7 +206,7 @@ impl Receiver {
         let report = self.request::<520>(0x22)?;
         Ok(bindings::decode(&report))
     }
-    fn write(&self, bank: &Bank) -> Result<()> {
+    fn write(&self, bank: &Bank) -> Result<Settings> {
         Settings::parse(bank)?;
         self.linked()?;
         let mut frame = [0; 520];
@@ -205,13 +214,38 @@ impl Receiver {
         frame[3] = 146;
         send(&self.block, &frame)?;
         thread::sleep(Duration::from_millis(450));
+        // Recheck after the receiver has had time to sync with the mouse.
+        verify_bank(bank, &self.bank()?)?;
+        thread::sleep(Duration::from_millis(900));
         let after = self.bank()?;
         self.linked()?;
-        if after != *bank {
-            return Err("Запись не подтверждена. Прочитай настройки заново.".into());
-        }
-        Ok(())
+        verify_bank(bank, &after)
     }
+}
+fn verify_bank(expected: &Bank, actual: &Bank) -> Result<Settings> {
+    let wanted = Settings::parse(expected)?;
+    let read = Settings::parse(actual)?;
+    for i in 0..wanted.count {
+        if wanted.colors[i] != read.colors[i] {
+            return Err(format!(
+                "Цвет DPI {} не сохранился. Прочитай настройки заново.",
+                i + 1
+            ));
+        }
+        if wanted.dpi[i] != read.dpi[i] {
+            return Err(format!(
+                "Значение DPI {} не сохранилось. Прочитай настройки заново.",
+                i + 1
+            ));
+        }
+    }
+    if wanted.body != read.body {
+        return Err("Цвет корпуса не подтверждён".into());
+    }
+    if expected != actual {
+        return Err("Блок настроек изменился. Прочитай настройки заново.".into());
+    }
+    Ok(read)
 }
 fn send(file: &File, bytes: &[u8]) -> Result<()> {
     if unsafe {
@@ -269,7 +303,43 @@ impl Shared {
         *self.0.lock().unwrap()
     }
 }
+// Vendor collection 4 only. Report 7 follows physical changes even when
+// the settings bank still reports the stage selected by the last write.
+fn stage_report(packet: [u8; 8], settings: Settings) -> Option<usize> {
+    let [7, 0x11, _, stage, lo, hi, _, _] = packet else {
+        return None;
+    };
+    let index = usize::from(stage.checked_sub(1)?);
+    let code = u16::from_le_bytes([lo, hi]);
+    (index < settings.count && code == settings.dpi[index] / 100 - 1).then_some(index)
+}
+fn watch_stages(tx: std::sync::Weak<mpsc::Sender<Action>>, shared: Shared) {
+    use std::io::Read;
+    loop {
+        if shared.get().is_some()
+            && let Ok(path) = Receiver::collection(4)
+            && let Ok(mut input) = File::open(path)
+        {
+            let mut buf = [0; 8];
+            while input.read(&mut buf).ok() == Some(8) {
+                if buf[..2] == [7, 0x11]
+                    && tx
+                        .upgrade()
+                        .is_none_or(|tx| tx.send(Action::Stage(buf)).is_err())
+                {
+                    return;
+                }
+            }
+        }
+        if tx.strong_count() == 0 {
+            return;
+        }
+        thread::sleep(Duration::from_secs(2));
+    }
+}
 pub enum Action {
+    Stage([u8; 8]),
+    SyncColor(Settings),
     Bindings(
         Box<bindings::Layout>,
         Option<bindings::Keys>,
@@ -279,11 +349,12 @@ pub enum Action {
     Apply {
         original: Settings,
         desired: Settings,
+        follow: bool,
     },
 }
 pub struct Client {
     pub shared: Shared,
-    pub tx: mpsc::Sender<Action>,
+    pub tx: Arc<mpsc::Sender<Action>>,
     pub rx: mpsc::Receiver<(bool, Result<Snapshot>)>,
 }
 impl Client {
@@ -292,7 +363,14 @@ impl Client {
         let latest = shared.clone();
         let (tx, cmd) = mpsc::channel();
         let (events, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        let stage_tx = Arc::downgrade(&tx);
+        let stage_shared = shared.clone();
+        thread::spawn(move || watch_stages(stage_tx, stage_shared));
         thread::spawn(move || {
+            let mut follow = follow_dpi();
+            let mut last_bank = None;
+            let mut live_stage = None;
             let mut action = Action::Refresh;
             let mut last_error = None;
             let mut explicit = true;
@@ -300,7 +378,41 @@ impl Client {
                 if let Action::Bindings(layout, expected, reply) = &action {
                     let _ = reply.send(bindings::apply(layout, *expected));
                 }
-                let result = perform(&action);
+                let mut result = if let Action::Stage(packet) = action {
+                    if let Some(snapshot) = latest.get()
+                        && let Some(i) = stage_report(packet, snapshot.settings)
+                    {
+                        live_stage = Some(i);
+                        Ok(snapshot)
+                    } else {
+                        action = Action::Refresh;
+                        continue;
+                    }
+                } else {
+                    let result = perform_with_stage(&action, live_stage).and_then(|snapshot| {
+                        if let Action::Apply {
+                            follow: enabled, ..
+                        } = action
+                            && enabled != follow
+                        {
+                            save_follow(enabled)?;
+                            follow = enabled;
+                        }
+                        Ok(snapshot)
+                    });
+                    let bank = result.as_ref().ok().map(|s| s.settings);
+                    if bank != last_bank || matches!(action, Action::Apply { .. }) {
+                        live_stage = None;
+                    }
+                    last_bank = bank;
+                    result
+                };
+                if let (Ok(s), Some(i)) = (&mut result, live_stage)
+                    && i < s.settings.count
+                {
+                    s.settings.active = i;
+                }
+
                 let now = result.as_ref().ok().copied();
                 let error = result.as_ref().err().cloned();
                 let changed = latest.get() != now || error != last_error;
@@ -316,16 +428,24 @@ impl Client {
                     ctx.request_repaint();
                 }
                 explicit = true;
-                action = match cmd.recv_timeout(Duration::from_secs(if now.is_some() {
-                    6
+                // Let a burst of button presses settle before the single hardware write.
+                let pending = if follow && matches!(action, Action::Stage(_)) {
+                    now.map(|s| s.settings)
+                        .filter(|s| s.body.is_some_and(|c| c != s.colors[s.active]))
                 } else {
-                    3
-                })) {
+                    None
+                };
+                let wait = if pending.is_some() {
+                    Duration::from_millis(850)
+                } else {
+                    Duration::from_secs(if now.is_some() { 6 } else { 3 })
+                };
+                action = match cmd.recv_timeout(wait) {
                     Ok(a) => a,
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     Err(_) => {
                         explicit = false;
-                        Action::Refresh
+                        pending.map(Action::SyncColor).unwrap_or(Action::Refresh)
                     }
                 };
             }
@@ -333,27 +453,63 @@ impl Client {
         Self { shared, tx, rx }
     }
 }
+#[cfg(test)]
 fn perform(action: &Action) -> Result<Snapshot> {
+    perform_with_stage(action, None)
+}
+fn sync_color(bank: &Bank, expected: Settings, index: usize) -> Result<Option<Bank>> {
+    let mut live = Settings::parse(bank)?;
+    live.active = index;
+    if index >= live.count
+        || live != expected
+        || live.body.is_none()
+        || live.body == Some(live.colors[index])
+    {
+        return Ok(None);
+    }
+    // A full report also selects a stage. Send the physical selection
+    // from report 7 instead of reverting to the receiver's saved stage.
+    live.body = Some(live.colors[index]);
+    live.patch(*bank).map(Some)
+}
+fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snapshot> {
     let r = Receiver::connect()?;
     let percent = r.battery()?;
     let bank = r.bank()?;
-    let current = Settings::parse(&bank)?;
+    let mut current = Settings::parse(&bank)?;
     let buttons = r.buttons().unwrap_or_default();
-    if let Action::Apply { original, desired } = action {
+    if let Action::SyncColor(expected) = action
+        && let Some(i) = live_stage
+        && let Some(next) = sync_color(&bank, *expected, i)?
+        && r.bank()? == bank
+    {
+        current = r.write(&next)?;
+    }
+    if let Action::Apply {
+        original, desired, ..
+    } = action
+    {
+        if let Some(i) = live_stage
+            && i < current.count
+        {
+            current.active = i;
+        }
         if current != *original {
             return Err("Настройки мыши изменились. Обнови данные перед записью.".into());
         }
         let next = desired.patch(bank)?;
-        if next != bank {
+        let settings = if next != bank || current.active != desired.active {
             backup(&bank)?;
             if r.bank()? != bank {
                 return Err("Настройки изменились перед записью. Обнови данные.".into());
             }
-            r.write(&next)?;
-        }
+            r.write(&next)?
+        } else {
+            current
+        };
         return Ok(Snapshot {
             percent,
-            settings: *desired,
+            settings,
             buttons,
         });
     }
@@ -363,11 +519,25 @@ fn perform(action: &Action) -> Result<Snapshot> {
         buttons,
     })
 }
+fn save_follow(enabled: bool) -> Result<()> {
+    fs::write(folder()?.join("follow-dpi"), [u8::from(enabled)])
+        .map_err(|e| format!("Настройки записаны, не удалось сохранить синхронизацию на ПК · {e}"))
+}
+pub fn follow_dpi() -> bool {
+    folder()
+        .ok()
+        .and_then(|p| fs::read(p.join("follow-dpi")).ok())
+        .as_deref()
+        == Some(&[1])
+}
 pub fn profile(slot: usize, save: Option<Settings>) -> Result<Settings> {
     let path = folder()?.join(format!("profile-{slot}.bin"));
     if let Some(s) = save {
         let mut bytes = [0; 154];
         bytes[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 1, 23]);
+        if s.body.is_some() {
+            bytes[69] = 2;
+        }
         bytes[152] = 165;
         fs::write(&path, s.patch(bytes)?).map_err(|e| e.to_string())?;
     }
@@ -388,6 +558,63 @@ pub fn previous() -> Result<Settings> {
         .ok_or("Нет резервных копий")?;
     let data = fs::read(path).map_err(|e| e.to_string())?;
     Settings::parse(&data.try_into().map_err(|_| FORMAT)?)
+}
+#[test]
+fn verify_all_stages_including_inactive_colors() {
+    let mut bank = [0; 154];
+    bank[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 0x33]);
+    bank[152] = 165;
+    let mut s = Settings::parse(&bank).unwrap();
+    s.dpi[..3].copy_from_slice(&[1900, 4500, 5400]);
+    s.colors[..3].copy_from_slice(&[[0, 255, 0], [0, 0, 255], [255, 0, 0]]);
+    let expected = s.patch(bank).unwrap();
+    assert_eq!(verify_bank(&expected, &expected).unwrap(), s);
+    for (i, code) in [18, 44, 53].into_iter().enumerate() {
+        assert_eq!(
+            stage_report([7, 17, 3, i as u8 + 1, code, 0, 0, 0], s),
+            Some(i)
+        );
+    }
+    assert_eq!(stage_report([7, 17, 3, 4, 0, 0, 0, 0], s), None);
+    assert_eq!(stage_report([7, 17, 3, 2, 18, 0, 0, 0], s), None);
+    for i in 0..3 {
+        let mut changed = expected;
+        changed[45 + 3 * i] ^= 1;
+        assert!(
+            verify_bank(&expected, &changed)
+                .unwrap_err()
+                .contains(&format!("Цвет DPI {}", i + 1))
+        );
+        changed = expected;
+        changed[13 + 2 * i] ^= 1;
+        assert!(verify_bank(&expected, &changed).is_err());
+    }
+}
+#[test]
+fn body_follows_only_verified_stage_and_preserves_other_fields() {
+    let mut bank = [0; 154];
+    bank[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 0x33]);
+    bank[152] = 165;
+    bank[69] = 2;
+    bank[72..76].copy_from_slice(&[0x40, 0, 255, 130]);
+    bank[48..51].copy_from_slice(&[0, 0, 255]);
+    bank[101] = 74;
+    let mut expected = Settings::parse(&bank).unwrap();
+    assert_eq!(expected.body, Some([0, 255, 130]));
+    expected.active = 1;
+    let after = sync_color(&bank, expected, 1).unwrap().unwrap();
+    let mut wanted = bank;
+    wanted[11] = 0x23;
+    wanted[73..76].copy_from_slice(&[0, 0, 255]);
+    assert_eq!(after, wanted);
+    assert_eq!(
+        sync_color(&after, Settings::parse(&after).unwrap(), 1).unwrap(),
+        None
+    );
+    bank[48] = 123;
+    assert_eq!(sync_color(&bank, expected, 1).unwrap(), None);
+    bank[69] = 1;
+    assert_eq!(sync_color(&bank, expected, 1).unwrap(), None);
 }
 #[test]
 fn patch_preserves_other_bytes() {

@@ -8,6 +8,8 @@ pub(super) struct Editor {
     message: String,
     error: Option<String>,
     writing: bool,
+    follow: bool,
+    saved_follow: bool,
     selected: usize,
     cached: Option<Settings>,
     g61: Vec<mouse::G61>,
@@ -23,7 +25,10 @@ impl Editor {
         self.editor.pause()
     }
     pub fn new(ctx: Context) -> Self {
+        let follow = mouse::follow_dpi();
         Self {
+            follow,
+            saved_follow: follow,
             client: Client::start(ctx),
             original: None,
             draft: None,
@@ -58,7 +63,11 @@ impl Editor {
                         self.draft = Some(s.settings);
                         self.original = self.draft;
                         if applied {
-                            self.message = "Запись подтверждена мышью".into();
+                            self.saved_follow = self.follow;
+                            self.message = format!(
+                                "Приёмник подтвердил все значения и цвета индикатора · {} из {}",
+                                s.settings.count, s.settings.count
+                            );
                             self.writing = false;
                         }
                     }
@@ -165,7 +174,8 @@ impl Editor {
         };
         ui.add_enabled_ui(!self.writing, |ui| {
             if self.tab == 0 {
-                stages(ui, &mut edit)
+                stages(ui, &mut edit);
+                lighting(ui, &mut edit, &mut self.follow);
             } else {
                 self.profiles(ui, &mut edit)
             }
@@ -174,7 +184,11 @@ impl Editor {
             self.message.clear();
         }
         self.draft = Some(edit);
-        let changed = self.draft != self.original;
+        if self.follow && edit.body.is_some() && self.draft != self.original {
+            edit.body = Some(edit.colors[edit.active]);
+            self.draft = Some(edit);
+        }
+        let changed = self.draft != self.original || self.follow != self.saved_follow;
         let conflict = now.is_some_and(|s| Some(s.settings) != self.original);
         ui.add_space(GUTTER);
         if conflict {
@@ -200,6 +214,7 @@ impl Editor {
                         .send(Action::Apply {
                             original,
                             desired: edit,
+                            follow: self.follow,
                         })
                         .is_ok();
                     self.message = "Сохраняю копию и проверяю запись…".into();
@@ -211,6 +226,7 @@ impl Editor {
             {
                 self.original = now.map(|s| s.settings);
                 self.draft = self.original;
+                self.follow = self.saved_follow;
                 self.message.clear();
             }
             if ui
@@ -289,7 +305,9 @@ impl Editor {
                     .clicked()
                     && let Some(s) = saved
                 {
+                    let body = s.body.or(edit.body);
                     *edit = s;
+                    edit.body = body;
                     self.message =
                         "Профиль загружен. Для применения нажми «Записать в мышь».".into();
                 }
@@ -338,6 +356,28 @@ impl Editor {
         }
     }
 }
+fn lighting(ui: &mut Ui, s: &mut Settings, follow: &mut bool) {
+    ui.add_space(8.);
+    panel().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Подсветка корпуса");
+            if let Some(rgb) = &mut s.body {
+                ui.add_enabled_ui(!*follow, |ui| ui.color_edit_button_srgb(rgb));
+                if ui.checkbox(follow, "В цвет ступени DPI").changed() && *follow {
+                    *rgb = s.colors[s.active];
+                }
+            } else {
+                ui.colored_label(MUTED, "Доступна в режиме постоянного света");
+            }
+        });
+        if *follow {
+            ui.small("Для смены цвета при переключении DPI оставь приложение в трее.");
+        } else {
+            ui.small("Цвет корпуса общий. Цвета выше относятся к индикатору DPI.");
+        }
+    });
+}
 fn stages(ui: &mut Ui, s: &mut Settings) {
     panel().show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -365,14 +405,14 @@ fn stages(ui: &mut Ui, s: &mut Settings) {
                     }
                 });
             s.active = s.active.min(s.count - 1);
-            ui.colored_label(MUTED, "Выбери активную ступень и цвет индикатора");
+            ui.colored_label(MUTED, "Выделена ступень после записи");
         });
+        ui.small(
+            "Записываются все включённые ступени. Цвет рядом с DPI задаёт индикатор переключения.",
+        );
         ui.add_space(4.);
-        for i in 0..7 {
+        for i in 0..s.count {
             ui.push_id(i, |ui| {
-                if i >= s.count {
-                    ui.disable();
-                }
                 ui.horizontal(|ui| {
                     if ui
                         .add_sized(
@@ -392,7 +432,8 @@ fn stages(ui: &mut Ui, s: &mut Settings) {
                     {
                         s.active = i
                     }
-                    ui.color_edit_button_srgb(&mut s.colors[i]);
+                    ui.color_edit_button_srgb(&mut s.colors[i])
+                        .on_hover_text("Цвет индикатора DPI");
                     ui.spacing_mut().slider_width = (ui.available_width() - 105.).max(120.);
                     ui.add(
                         egui::Slider::new(&mut s.dpi[i], 100..=16000)
@@ -433,6 +474,7 @@ fn stages_render_without_editing() {
         active: 2,
         count: 7,
         colors: [[1, 2, 3]; 7],
+        body: Some([0, 255, 130]),
     };
     let mut edit = before;
     for w in [540., 1064.] {
@@ -443,6 +485,7 @@ fn stages_render_without_editing() {
             },
             |ui| {
                 stages(ui, &mut edit);
+                lighting(ui, &mut edit, &mut false);
                 assert!(ui.min_rect().width() <= w + 1.);
             },
         );

@@ -6,6 +6,7 @@ pub type Keys = [Slot; 6];
 type Report = [u8; 520];
 const ORDER: [usize; 6] = [0, 1, 2, 4, 3, 5];
 pub const LEFT: Slot = [17, 1, 0, 0];
+pub const DPI_CYCLE: Slot = [0x41, 0, 0, 0];
 pub const ACTIONS: &[(&str, Slot)] = &[
     ("Левый клик", LEFT),
     ("Правый клик", [17, 2, 0, 0]),
@@ -15,6 +16,7 @@ pub const ACTIONS: &[(&str, Slot)] = &[
     ("Тройной клик", [49, 1, 50, 3]),
     ("DPI выше", [65, 1, 0, 0]),
     ("DPI ниже", [65, 2, 0, 0]),
+    ("DPI по кругу", DPI_CYCLE),
     ("Громче", [34, 64, 0, 0]),
     ("Тише", [34, 128, 0, 0]),
     ("Вкл. / выкл. звук", [34, 16, 0, 0]),
@@ -61,6 +63,11 @@ pub(super) fn decode(report: &Report) -> Option<Keys> {
 }
 fn encode(mut report: Report, keys: Keys) -> Report {
     report[3] = 80;
+    // The 2610 receiver can return an empty 0x22 bank. Sending zero for
+    // physical slot 7 disables the underside DPI button on the Pulsar.
+    if report[8..88].iter().all(|&byte| byte == 0) {
+        report[32..36].copy_from_slice(&DPI_CYCLE);
+    }
     for (i, key) in ORDER.into_iter().zip(keys) {
         report[8 + i * 4..12 + i * 4].copy_from_slice(&key)
     }
@@ -171,6 +178,14 @@ pub(super) fn apply(layout: &Layout, expected: Option<Keys>) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn blank_receiver_keeps_underside_dpi_switch() {
+        let mut blank = [0; 520];
+        blank[..2].copy_from_slice(&[8, 34]);
+        let packet = encode(blank, Layout::default().keys);
+        assert_eq!(&packet[28..36], &[33, 0, 62, 0, 0x41, 0, 0, 0]);
+        assert_eq!(packet[36..88], blank[36..88]);
+    }
     #[test]
     fn order_and_preservation() {
         let mut raw = [0; 520];
