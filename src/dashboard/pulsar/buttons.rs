@@ -310,36 +310,106 @@ fn diagram(ui: &mut Ui, selected: &mut usize, keys: &b::Keys) -> bool {
         models::artwork(ui, "Pulsar", include_bytes!("../../../assets/mouse.png"));
     let at = |x: f32, y: f32| origin + vec2(x, y) * scale;
     let mut clicked = false;
-    // The SVG rotates the shell around its centre. Keep callouts horizontal.
-    let centre = at(240., 180.);
     let shell = ui.interact(
-        Rect::from_center_size(centre, vec2(260., 340.) * scale),
+        Rect::from_min_size(origin, vec2(480., 360.) * scale),
         ui.scope_id().with("pulsar-shell"),
         Sense::click(),
     );
-    let rotation = egui::emath::Rot2::from_angle(-30_f32.to_radians());
-    let pointer = ui
-        .input(|i| i.pointer.interact_pos())
-        .map(|pos| centre + rotation.inverse() * (pos - centre));
-    for (i, (x, y, w, h, lx, ly)) in [
-        (195., 82., 64., 125., 63., 39.),
-        (285., 82., 64., 125., 417., 41.),
-        (240., 78., 25., 63., 417., 100.),
-        (161., 147., 20., 42., 63., 174.),
-        (159., 194., 20., 43., 63., 245.),
-        (240., 133., 26., 32., 417., 158.),
+    // Button outlines in the oblique SVG's 480 × 360 viewBox, clockwise.
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    for (i, (x, y, lx, ly, outline)) in [
+        (
+            151.,
+            94.,
+            61.,
+            65.,
+            &[
+                (92., 106.),
+                (137., 41.),
+                (160., 46.),
+                (198., 70.),
+                (226., 102.),
+                (181., 141.),
+                (176., 167.),
+            ][..],
+        ),
+        (
+            242.,
+            54.,
+            417.,
+            42.,
+            &[
+                (165., 34.),
+                (222., 20.),
+                (246., 25.),
+                (294., 75.),
+                (252., 90.),
+                (216., 60.),
+            ][..],
+        ),
+        (
+            179.,
+            51.,
+            61.,
+            20.,
+            &[
+                (149., 40.),
+                (169., 33.),
+                (186., 37.),
+                (212., 61.),
+                (198., 70.),
+            ][..],
+        ),
+        (
+            158.,
+            164.,
+            61.,
+            165.,
+            &[
+                (140., 152.),
+                (149., 145.),
+                (176., 168.),
+                (169., 185.),
+                (141., 162.),
+            ][..],
+        ),
+        (
+            192.,
+            194.,
+            61.,
+            237.,
+            &[(174., 188.), (179., 170.), (210., 197.), (210., 219.)][..],
+        ),
+        (
+            221.,
+            81.,
+            417.,
+            108.,
+            &[(198., 71.), (215., 61.), (247., 88.), (227., 103.)][..],
+        ),
     ]
     .into_iter()
     .enumerate()
     {
-        let target = Rect::from_center_size(at(x, y), vec2(w, h) * scale);
-        let point = centre + rotation * (target.center() - centre);
+        let point = at(x, y);
+        let polygon: Vec<_> = outline.iter().map(|&(x, y)| at(x, y)).collect();
+        let inside = pointer.is_some_and(|pos| {
+            polygon
+                .iter()
+                .zip(polygon.iter().cycle().skip(1))
+                .all(|(&a, &b)| {
+                    let ab = b - a;
+                    let ap = pos - a;
+                    ab.x * ap.y >= ab.y * ap.x
+                })
+        });
+
         let label = Rect::from_center_size(at(lx, ly), vec2(112., 31.) * scale);
         let name = ui
             .interact(label, ui.scope_id().with(("callout", i)), Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand)
             .on_hover_text(title(keys[i]));
-        let inside = pointer.is_some_and(|pos| target.contains(pos));
+
         if inside {
             shell
                 .clone()
@@ -359,6 +429,13 @@ fn diagram(ui: &mut Ui, selected: &mut usize, keys: &b::Keys) -> bool {
         } else {
             Color32::from_rgb(139, 168, 196)
         };
+        if on || hover {
+            ui.painter().add(egui::Shape::convex_polygon(
+                polygon,
+                ink.gamma_multiply(0.16),
+                Stroke::new(1., ink),
+            ));
+        }
         let start = if lx < 240. {
             label.right_center()
         } else {
@@ -629,12 +706,18 @@ impl Editor {
 #[test]
 fn click_each_button() {
     for (expected, (x, y)) in [
-        (152., 118.),
-        (230., 73.),
-        (189., 92.),
-        (155., 191.),
-        (177., 233.),
-        (217., 139.),
+        (151., 94.),
+        (242., 54.),
+        (179., 51.),
+        (158., 164.),
+        (192., 194.),
+        (221., 81.),
+        (61., 65.),
+        (417., 42.),
+        (61., 20.),
+        (61., 165.),
+        (61., 237.),
+        (417., 108.),
     ]
     .into_iter()
     .enumerate()
@@ -665,7 +748,7 @@ fn click_each_button() {
             output.textures_delta.clear();
         }
 
-        assert_eq!(selected, expected);
+        assert_eq!(selected, expected % 6);
     }
 }
 #[test]
