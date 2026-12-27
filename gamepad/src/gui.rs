@@ -387,18 +387,15 @@ impl Gamepad {
                         .or(battery);
                     let charge = power.map_or_else(
                         || "Заряд —".into(),
-                        |(pct, charging)| {
-                            format!(
-                                "Заряд {pct}%{}",
-                                if charging {
-                                    " · Заряжается"
-                                } else {
-                                    " · Не заряжается"
-                                }
-                            )
-                        },
+                        |(pct, charging)| crate::charge_label(pct, charging),
                     );
-                    ui.label(RichText::new(charge).size(16.).strong().color(ACCENT_GREEN));
+                    let label = ui.label(RichText::new(charge).size(16.).strong().color(ACCENT_GREEN));
+                    if let Some((percent, charging)) = power {
+                        label.on_hover_text(format!(
+                            "Геймпад сообщает {percent}%. Флаг зарядки — {}. Подключение кабеля отдельно не определяется.",
+                            if charging { "1" } else { "0" }
+                        ));
+                    }
                     let hz = if self.hz > 1. {
                         format!("{:.0} Гц", self.hz)
                     } else {

@@ -881,6 +881,9 @@ fn device_card(
                     let crate::battery::Power::Level(b) = power else {
                         return "Заряжается".to_owned();
                     };
+                    if matches!(device.kind, Kind::Gamepad) {
+                        return gamepad::charge_label(b.percent, b.charging);
+                    }
                     format!(
                         "Заряд {}%{}",
                         b.percent,
@@ -890,8 +893,6 @@ fn device_card(
                             } else {
                                 " · На зарядке"
                             }
-                        } else if matches!(device.kind, Kind::Gamepad) && !b.charging {
-                            " · Не заряжается"
                         } else if b.charging {
                             " · Заряжается"
                         } else {

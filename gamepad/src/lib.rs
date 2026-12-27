@@ -14,6 +14,21 @@ mod nvidia;
 pub use bridge::{BridgePhase, SharedState};
 pub use gui::{Gamepad, Shortcut};
 
+/// A clear charging bit does not tell us whether the USB cable is present.
+pub fn charge_label(percent: u8, charging: bool) -> String {
+    match (percent, charging) {
+        (_, true) => format!("Заряд {percent}% · Заряжается"),
+        (100, false) => "100% · Полный заряд".into(),
+        (_, false) => format!("Заряд {percent}% · Не заряжается"),
+    }
+}
+
+#[test]
+fn full_charge_without_a_power_flag_does_not_imply_a_cable() {
+    assert_eq!(charge_label(100, false), "100% · Полный заряд");
+    assert_eq!(charge_label(100, true), "Заряд 100% · Заряжается");
+}
+
 use std::sync::Arc;
 // Battery and profile commands share the receiver's HID reply queue.
 pub static RECEIVER_IO: std::sync::Mutex<()> = std::sync::Mutex::new(());
