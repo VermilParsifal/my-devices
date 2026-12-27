@@ -968,6 +968,7 @@ name = "my-devices"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "image",
  "my-devices-gamepad",
  "serde",
  "serde_json",

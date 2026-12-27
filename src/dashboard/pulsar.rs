@@ -16,6 +16,12 @@ pub(super) struct Editor {
     tab: usize,
 }
 impl Editor {
+    pub fn recording(&self) -> bool {
+        self.editor.recording()
+    }
+    pub fn pause(&mut self) {
+        self.editor.pause()
+    }
     pub fn new(ctx: Context) -> Self {
         Self {
             client: Client::start(ctx),

@@ -515,10 +515,12 @@ impl eframe::App for Dashboard {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
-        if (matches!(
-            self.page,
-            Page::Displays | Page::Headset | Page::Microphone | Page::Mouse
-        ) || (self.page == Page::Gamepad && !self.gamepad.recording()))
+        if self.hidden {
+            self.mouse.pause();
+        }
+        if (matches!(self.page, Page::Displays | Page::Headset | Page::Microphone)
+            || (self.page == Page::Mouse && !self.mouse.recording())
+            || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.back_to_devices();
