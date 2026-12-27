@@ -3,7 +3,7 @@
 #include <sddl.h>
 #include <aclapi.h>
 
-// A short-lived preview surface created by the elevated UI only while "Before" is held.
+// A short-lived preview surface created by the elevated UI only while comparison is active.
 // No full frames or unfiltered data go into shared output samples or the registry.
 namespace kiyo
 {

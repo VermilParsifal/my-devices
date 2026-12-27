@@ -113,6 +113,9 @@ impl CameraPage {
                 .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
             {
                 self.texture = None;
+                if let Some(c) = &mut self.comparison {
+                    c.texture = None;
+                }
                 self.fps = None;
             }
         }
@@ -166,6 +169,7 @@ impl CameraPage {
                     self.received = None;
                     self.age_sample = None;
                     self.texture = None;
+                    self.comparison = None;
                     if self.preview && self.attempts < 3 && retry {
                         let delay = 1 << self.attempts;
                         self.attempts += 1;
@@ -185,7 +189,7 @@ impl CameraPage {
         }
         if self.preview
             && let Some(session) = &self.session
-            && let Ok((stamp, size, mut pixels)) = session.frames.try_recv()
+            && let Ok((stamp, size, pixels)) = session.frames.try_recv()
             && stamp.elapsed() < Duration::from_secs(1)
         {
             self.received = Some(stamp);
@@ -197,7 +201,7 @@ impl CameraPage {
                 self.age_sample = Some((Instant::now(), stamp.elapsed().as_millis()));
             }
             if let Some(cmp) = &mut self.comparison {
-                cmp.read(&mut pixels);
+                cmp.update(ctx);
             }
             let image = egui::ColorImage::new(size, pixels);
             match &mut self.texture {
@@ -278,35 +282,28 @@ impl CameraPage {
             });
             ui.add_space(10.);
             let width = ui.available_width();
-            let (rect, _) =
-                ui.allocate_exact_size(vec2(width, (width * 0.71).min(380.)), Sense::hover());
-            if let Some(t) = &self.texture {
-                let size = t.resolution_vec2();
-                let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                let uv = if self.mirror {
-                    Rect {
-                        min: pos2(1., 0.),
-                        max: pos2(0., 1.),
-                    }
-                } else {
-                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
-                };
-                ui.painter().image(
-                    t.id(),
-                    Rect::from_center_size(rect.center(), size * scale),
-                    uv,
-                    Color32::WHITE,
+            if let Some(compare) = &self.comparison {
+                let (bounds, _) = ui.allocate_exact_size(
+                    vec2(width, (width * 9. / 8.).min(516.) + 8.),
+                    Sense::hover(),
                 );
-            } else if self.preview {
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    "Ожидание кадра…",
-                    FontId::proportional(16.),
-                    MUTED,
+                let [before, after] = comparison_rects(bounds);
+                preview_frame(
+                    ui,
+                    before,
+                    compare.texture.as_ref(),
+                    self.mirror,
+                    Some("До"),
                 );
+                preview_frame(ui, after, self.texture.as_ref(), self.mirror, Some("После"));
             } else {
-                model(ui.painter(), rect);
+                let (rect, _) =
+                    ui.allocate_exact_size(vec2(width, (width * 0.71).min(380.)), Sense::hover());
+                if self.preview {
+                    preview_frame(ui, rect, self.texture.as_ref(), self.mirror, None);
+                } else {
+                    model(ui.painter(), rect);
+                }
             }
             ui.add_space(10.);
             ui.horizontal_wrapped(|ui| {
@@ -334,9 +331,7 @@ impl CameraPage {
             self.capture_settings(ui);
         });
         ui.add_space(GUTTER);
-        if !self.shared {
-            self.profiles(ui);
-        }
+
         self.mic.kiyo(ui);
         ui.add_space(GUTTER);
         panel().show(ui, |ui| {
@@ -425,6 +420,23 @@ impl CameraPage {
         } else {
             ui.small("Прямой просмотр занимает физическую камеру. Для совместной работы выбери Virtual Kiyo.");
             ui.strong("Режим захвата");
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(MUTED, "MJPEG");
+                for (i, (h, f)) in OUTPUT_MODES.into_iter().enumerate() {
+                    if let Some(m) = self.output_mode(i as u32)
+                        && ui
+                            .selectable_label(self.mode == Some(m), format!("{h}p{f}"))
+                            .clicked()
+                        && self.mode != Some(m)
+                    {
+                        self.mode = Some(m);
+                        if self.preview {
+                            self.open(ui.ctx(), true);
+                            return;
+                        }
+                    }
+                }
+            });
             if let Some(current) = self.mode {
                 let mut selected = current;
                 ui.columns(3, |cols| {
@@ -498,7 +510,8 @@ impl CameraPage {
         if !self.ready {
             return;
         }
-        if self.shared && !self.effect_tabs(ui) {
+        self.profiles(ui);
+        if !self.ready || (self.shared && !self.effect_tabs(ui)) {
             return;
         }
         for (title, ids) in [
@@ -573,6 +586,75 @@ fn options(modes: &[Mode], selected: Mode, axis: usize) -> Vec<Mode> {
         }
     }
     choices
+}
+
+fn comparison_rects(bounds: Rect) -> [Rect; 2] {
+    let height = ((bounds.height() - 8.) * 0.5).min(bounds.width() * 9. / 16.);
+    let size = vec2(height * 16. / 9., height);
+    let offset = vec2(0., height * 0.5 + 4.);
+    [
+        Rect::from_center_size(bounds.center() - offset, size),
+        Rect::from_center_size(bounds.center() + offset, size),
+    ]
+}
+
+fn preview_frame(
+    ui: &Ui,
+    rect: Rect,
+    texture: Option<&egui::TextureHandle>,
+    mirror: bool,
+    label: Option<&str>,
+) {
+    let painter = ui.painter();
+    if let Some(t) = texture {
+        let size = t.resolution_vec2();
+        let scale = (rect.width() / size.x).min(rect.height() / size.y);
+        let uv = if mirror {
+            Rect {
+                min: pos2(1., 0.),
+                max: pos2(0., 1.),
+            }
+        } else {
+            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.))
+        };
+        painter.image(
+            t.id(),
+            Rect::from_center_size(rect.center(), size * scale),
+            uv,
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            "Ожидание кадра…",
+            FontId::proportional(16.),
+            MUTED,
+        );
+    }
+    if let Some(label) = label {
+        let badge = Rect::from_min_size(rect.min + vec2(8., 8.), vec2(58., 24.));
+        painter.rect_filled(badge, 6., Color32::from_black_alpha(185));
+        painter.text(
+            badge.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(13.),
+            Color32::WHITE,
+        );
+    }
+}
+
+#[test]
+fn comparison_keeps_both_frames_visible() {
+    for w in [360., 500., 800.] {
+        let bounds = Rect::from_min_size(pos2(23., 74.), vec2(w, 524.));
+        let [a, b] = comparison_rects(bounds);
+        assert!(bounds.contains_rect(a) && bounds.contains_rect(b));
+        assert_eq!(a.size(), b.size());
+        assert!((a.aspect_ratio() - 16. / 9.).abs() < 0.001);
+        assert_eq!(b.top() - a.bottom(), 8.);
+    }
 }
 
 const RESET_WIDTH: f32 = 28.;
@@ -770,9 +852,9 @@ fn camera_layout_fits_and_does_not_start_capture() {
         (524., true),
     ] {
         page.shared = shared;
-        for tab in 0usize..=if shared { 6 } else { 0 } {
-            page.tab = if tab > 4 { 1 } else { tab };
-            page.filter_tab = tab.saturating_sub(4usize);
+        for tab in 0usize..=if shared { 5 } else { 0 } {
+            page.tab = if tab > 3 { 1 } else { tab };
+            page.filter_tab = tab.saturating_sub(3usize);
             let mut output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),

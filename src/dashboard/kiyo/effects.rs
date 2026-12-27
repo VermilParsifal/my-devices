@@ -33,7 +33,8 @@ unsafe extern "C" {
 
 pub(super) struct Compare {
     handle: usize,
-    ready: bool,
+    pub(super) texture: Option<egui::TextureHandle>,
+    last: Instant,
 }
 impl Drop for Compare {
     fn drop(&mut self) {
@@ -41,12 +42,22 @@ impl Drop for Compare {
     }
 }
 impl Compare {
-    pub(super) fn read(&mut self, pixels: &mut [Color32]) {
+    pub(super) fn update(&mut self, ctx: &Context) {
         const {
             assert!(size_of::<Color32>() == 4);
         }
-        self.ready = pixels.len() == 800 * 450
-            && unsafe { kiyo_compare_read(self.handle as _, pixels.as_mut_ptr().cast()) != 0 };
+        let mut pixels = vec![Color32::BLACK; 800 * 450];
+        if unsafe { kiyo_compare_read(self.handle as _, pixels.as_mut_ptr().cast()) } != 0 {
+            self.last = Instant::now();
+            let image = egui::ColorImage::new([800, 450], pixels);
+            if let Some(t) = &mut self.texture {
+                t.set_partial([0, 0], image, Default::default());
+            } else {
+                self.texture = Some(ctx.load_texture("kiyo-before", image, Default::default()));
+            }
+        } else if self.last.elapsed() > Duration::from_secs(1) {
+            self.texture = None;
+        }
     }
 }
 impl Effects {
@@ -202,27 +213,24 @@ impl Effects {
 }
 impl CameraPage {
     pub(super) fn before_button(&mut self, ui: &mut Ui) {
-        let held = self.shared
-            && self.preview
-            && ui
-                .button(if self.comparison.as_ref().is_some_and(|v| v.ready) {
-                    "До"
-                } else {
-                    "До / После"
-                })
-                .on_hover_text(
-                    "Удерживай для просмотра без эффектов. Выход в приложения не изменится.",
-                )
-                .is_pointer_button_down_on()
-            && ui.input(|i| i.focused);
-        if !held {
+        if !self.shared || !self.preview {
             self.comparison = None;
-        } else if self.comparison.is_none() {
+            return;
+        }
+        if !ui
+            .selectable_label(self.comparison.is_some(), "До / После")
+            .on_hover_text("Сравнить два живых изображения. Повторный клик вернёт одно превью.")
+            .clicked()
+        {
+            return;
+        }
+        if self.comparison.take().is_none() {
             let handle = unsafe { kiyo_compare_open() } as usize;
             if handle != 0 {
                 self.comparison = Some(Compare {
                     handle,
-                    ready: false,
+                    texture: None,
+                    last: Instant::now(),
                 });
             } else {
                 self.error = Some("Сравнение недоступно. Проверь установку Virtual Kiyo.".into());
@@ -231,7 +239,7 @@ impl CameraPage {
     }
     pub(super) fn effect_tabs(&mut self, ui: &mut Ui) -> bool {
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["Камера", "Фильтры", "Кадрирование", "Фон", "Пресеты"]
+            for (i, label) in ["Камера", "Фильтры", "Кадрирование", "Фон"]
                 .iter()
                 .enumerate()
             {
@@ -355,9 +363,7 @@ impl CameraPage {
             self.effects = old;
             self.error = Some(e);
         }
-        if self.tab == 4 {
-            self.profiles(ui);
-        }
+
         self.tab == 0
     }
 }
