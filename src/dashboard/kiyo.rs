@@ -165,7 +165,7 @@ impl CameraPage {
                     }
                     if !ok {
                         self.error = Some(
-                            "Камера не подтвердила перезапуск автофокуса. Проверь режим «Авто»."
+                            "Не удалось подтвердить резкость. Проверь «Авто» и повтори при хорошем освещении."
                                 .into(),
                         );
                     }
@@ -559,11 +559,11 @@ impl CameraPage {
                             };
                             if ui
                                 .add_enabled(
-                                    focus.can_refocus() && !self.refocusing,
+                                    self.preview && focus.can_refocus() && !self.refocusing,
                                     egui::Button::new(label),
                                 )
-                                .on_disabled_hover_text("Для повторной фокусировки включи «Авто».")
-                                .on_hover_text("Перезапустить автофокус на работающей камере")
+                                .on_disabled_hover_text("Включи предпросмотр и «Авто».")
+                                .on_hover_text("Смотри в центр кадра. На несколько секунд фокус изменится во всех приложениях.")
                                 .clicked()
                             {
                                 self.error = None;

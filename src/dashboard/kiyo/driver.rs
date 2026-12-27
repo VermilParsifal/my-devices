@@ -1,3 +1,5 @@
+#[path = "focus.rs"]
+mod focus;
 use eframe::egui::{Color32, Context};
 use std::{
     ffi::c_void,
@@ -225,47 +227,6 @@ impl Camera {
         let hr = unsafe { kiyo_control(self.0, id as i32, &mut p, 0) };
         (hr >= 0 && p.min <= p.max && p.value >= p.min && p.value <= p.max).then_some(p)
     }
-    fn refocus(&self) -> (Option<Control>, bool) {
-        // Run on the camera worker. Never use a cached lens position or interrupt
-        // the restore step when the page closes or a preset is queued.
-        let Some(mut focus) = self.read(16) else {
-            return (None, false);
-        };
-        if !focus.can_refocus() {
-            return (Some(focus), false);
-        }
-        let original = focus;
-        focus.value = focus.focus_nudge();
-        focus.flags = 2;
-        let held = unsafe { kiyo_control(self.0, 16, &mut focus, 1) } >= 0;
-        std::thread::sleep(Duration::from_millis(150));
-        let moved = held
-            && self
-                .read(16)
-                .is_some_and(|p| p.flags == 2 && p.value == focus.value);
-        // Kiyo ignores the value supplied with AUTO. Restore it in manual mode
-        // first so a static scene cannot leave the lens at the offset position.
-        focus.value = original.value;
-        let mut restored = false;
-        for _ in 0..3 {
-            let ok = unsafe { kiyo_control(self.0, 16, &mut focus, 1) } >= 0;
-            std::thread::sleep(Duration::from_millis(80));
-            if ok && self.read(16).is_some_and(|p| p.value == original.value) {
-                restored = true;
-                break;
-            }
-        }
-        focus = original;
-        for _ in 0..3 {
-            let ok = unsafe { kiyo_control(self.0, 16, &mut focus, 1) } >= 0;
-            let read = self.read(16);
-            if ok && read.is_some_and(|p| p.flags == 1) {
-                return (read, moved && restored);
-            }
-            std::thread::sleep(Duration::from_millis(80));
-        }
-        (self.read(16), false)
-    }
     fn start(&self, mode: Mode) -> Result<([usize; 2], Mode), Failure> {
         let (mut w, mut h) = (0, 0);
         let mut actual = Mode::default();
@@ -300,15 +261,6 @@ enum Command {
 }
 
 impl Control {
-    fn focus_nudge(self) -> i32 {
-        let step = self.step.max(1);
-        let offset = (40 / step).max(1) * step;
-        if self.value.saturating_sub(offset) >= self.min {
-            self.value.saturating_sub(offset)
-        } else {
-            self.value.saturating_add(offset).min(self.max)
-        }
-    }
     pub fn can_refocus(self) -> bool {
         self.flags == 1 && self.caps & 3 == 3
     }
@@ -411,6 +363,7 @@ impl Session {
                     ),
                     None => Duration::from_secs(3600),
                 };
+                let mut scan = None;
                 let mut next_frame = Instant::now() + period;
                 loop {
                     let wait = next_frame.saturating_duration_since(Instant::now());
@@ -419,10 +372,17 @@ impl Session {
                     }
                     match commands.recv_timeout(wait) {
                         Ok(Command::Refocus) => {
-                            let (read, ok) = c.refocus();
-                            notify(Event::Refocused(read, ok));
+                            if scan.is_none() {
+                                scan = size.and_then(|_| focus::Scan::new(&c));
+                                if scan.is_none() {
+                                    notify(Event::Refocused(c.read(16), false));
+                                }
+                            }
                         }
                         Ok(Command::Set(i, mut p)) => {
+                            if scan.take().is_some() {
+                                notify(Event::Refocused(c.read(16), false));
+                            }
                             let ok = unsafe { kiyo_control(c.0, i as i32, &mut p, 1) } >= 0;
                             let read = c.read(i);
                             let matches = read.is_some_and(|v| {
@@ -472,6 +432,12 @@ impl Session {
                                     let Some(frame) = c.frame(size)? else {
                                         continue;
                                     };
+                                    if let Some(ok) =
+                                        scan.as_mut().and_then(|s| s.advance(&frame, size, last))
+                                    {
+                                        scan = None;
+                                        notify(Event::Refocused(c.read(16), ok));
+                                    }
                                     if video.try_send((last, size, frame)).is_ok() {
                                         // Zero delay schedules two egui passes. Video only needs one.
                                         ctx.request_repaint_after(Duration::from_millis(1));
@@ -588,22 +554,6 @@ fn shared_preview() {
 }
 
 #[test]
-fn focus_nudge_stays_in_range() {
-    for value in 0..=255 {
-        let focus = Control {
-            value,
-            min: 0,
-            max: 255,
-            step: 1,
-            ..Default::default()
-        };
-        let offset = focus.focus_nudge();
-        assert!((0..=255).contains(&offset));
-        assert_eq!(offset.abs_diff(value), 40);
-    }
-}
-
-#[test]
 fn refocus_requires_auto_and_manual_support() {
     for caps in 0..=3 {
         for flags in [1, 2] {
@@ -628,7 +578,7 @@ fn restart_active_autofocus() {
         index: 0,
     };
     let session = Session::bound(Context::default(), Some(m), None, true);
-    let wait = Duration::from_secs(7);
+    let wait = Duration::from_secs(12);
     session.frames.recv_timeout(wait).expect("no preview");
     let initial = session
         .events
