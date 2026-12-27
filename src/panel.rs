@@ -53,6 +53,13 @@ impl Strip {
     fn scaled(&self, x: i32, width: i32) -> i32 {
         (x * width + self.width / 2) / self.width
     }
+    fn mouse_hit(&self, x: i32, width: i32) -> bool {
+        self.mouse.is_some_and(|left| {
+            (self.scaled(left + i32::from(left > 0), width)
+                ..self.scaled(left + BATTERY_WIDTH, width))
+                .contains(&x)
+        })
+    }
     fn zone(&self, x: i32, width: i32) -> Option<WheelTarget> {
         let px = |n| self.scaled(n, width);
         let start = |n| px(n + i32::from(n > 0));
@@ -296,7 +303,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 let mut rect = zeroed();
                 GetClientRect(hwnd, &mut rect);
                 let x = lp as i16 as i32;
-                if let Some(target) = Strip::current().zone(x, rect.right) {
+                let strip = Strip::current();
+                if strip.mouse_hit(x, rect.right) {
+                    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                    if !owner.is_null() {
+                        PostMessageW(owner, crate::tray::MOUSE_SYNC, 0, 0);
+                    }
+                } else if let Some(target) = strip.zone(x, rect.right) {
                     let message = match target {
                         WheelTarget::Microphone => crate::tray::MIC_TOGGLE,
                         WheelTarget::Volume => crate::tray::SOUND_TOGGLE,
@@ -578,6 +591,18 @@ fn taskbar_hit_test() {
     assert!(expanded.left < rect.left);
     assert_eq!(expanded.right, rect.right);
     assert_eq!(points.map(|point| panel.wheel_target(point)), hit);
+    unsafe {
+        SetWindowLongPtrW(panel.hwnd, GWLP_USERDATA, panel.hwnd as isize);
+        let strip = Strip::current();
+        let x = strip.scaled(strip.mouse.unwrap() + 30, expanded.right - expanded.left);
+        SendMessageW(panel.hwnd, WM_LBUTTONUP, 0, x as isize);
+        let mut msg = zeroed();
+        let command = crate::tray::MOUSE_SYNC;
+        assert_ne!(
+            PeekMessageW(&mut msg, panel.hwnd, command, command, PM_REMOVE),
+            0
+        );
+    }
     panel.update_mouse(None);
     panel.refresh(null_mut());
     assert_eq!(bounds(panel.hwnd).unwrap().left, rect.left);
@@ -636,6 +661,9 @@ fn compact_zones() {
         let bigger = Strip::new(pad, headset, true);
         assert_eq!(bigger.width, width + 75);
         assert_eq!(bigger.zone(bigger.mouse.unwrap() + 30, bigger.width), None);
+        assert!(bigger.mouse_hit((bigger.mouse.unwrap() + 30) * 2, bigger.width * 2));
+        assert!(!bigger.mouse_hit(bigger.mouse.unwrap() + 75, bigger.width));
+        assert!(!s.mouse_hit(30, s.width));
         assert_eq!(
             bigger.zone(bigger.width - 22, bigger.width),
             Some(Microphone)

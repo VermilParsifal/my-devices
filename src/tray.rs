@@ -17,6 +17,7 @@ use crate::panel::WheelTarget;
 pub(crate) const MIC_TOGGLE: u32 = WM_APP + 4;
 pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
 pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
+pub(crate) const MOUSE_SYNC: u32 = WM_APP + 7;
 use crate::headset::audio::Change;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
@@ -47,6 +48,7 @@ const MENU_GAMEPAD: usize = 3;
 const PAD_BASE: usize = 10;
 
 pub enum Event {
+    MouseSync(crate::mouse::Snapshot, usize),
     Gamepad,
     Shortcut(Shortcut),
     Battery(Option<crate::battery::Battery>),
@@ -390,6 +392,14 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        MOUSE_SYNC => {
+            if let Some(snapshot) = with_state(|s| s.mouse.get()).flatten()
+                && snapshot.settings.body.is_some()
+                && let Some(index) = mouse_stage(window, snapshot)
+            {
+                with_state(|state| state.notify(Event::MouseSync(snapshot, index)));
+            }
+        }
         MIC_TOGGLE | SOUND_TOGGLE | LIGHT_TOGGLE => {
             with_state(|state| match message {
                 LIGHT_TOGGLE => {
@@ -520,6 +530,40 @@ unsafe extern "system" fn window_proc(
     0
 }
 
+fn mouse_stage(window: HWND, snapshot: crate::mouse::Snapshot) -> Option<usize> {
+    let s = snapshot.settings;
+    if snapshot.confirmed {
+        return Some(s.active);
+    }
+    unsafe {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return None;
+        }
+        AppendMenuW(menu, MF_GRAYED, 0, w!("Установить DPI и цвет корпуса"));
+        for i in 0..s.count {
+            let [r, g, b] = s.colors[i];
+            let label = format!("{}  ·  {} DPI    #{r:02X}{g:02X}{b:02X}", i + 1, s.dpi[i]);
+            let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
+            AppendMenuW(menu, MF_STRING, i + 1, wide.as_ptr());
+        }
+        let mut point: POINT = zeroed();
+        GetCursorPos(&mut point);
+        SetForegroundWindow(window);
+        let id = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            window,
+            null(),
+        );
+        DestroyMenu(menu);
+        PostMessageW(window, WM_NULL, 0, 0);
+        (id as usize).checked_sub(1).filter(|i| *i < s.count)
+    }
+}
 fn popup(window: HWND) {
     unsafe {
         let menu = CreatePopupMenu();

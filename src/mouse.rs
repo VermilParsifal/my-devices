@@ -292,6 +292,7 @@ fn live_sleeping_mouse() {
 use std::sync::{Arc, Mutex, mpsc};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
+    pub confirmed: bool,
     pub percent: u8,
     pub settings: Settings,
     pub buttons: Option<[[u8; 4]; 6]>,
@@ -338,6 +339,7 @@ fn watch_stages(tx: std::sync::Weak<mpsc::Sender<Action>>) {
 }
 pub enum Action {
     Stage([u8; 8]),
+    Select(Settings, usize),
     SyncColor(Settings),
     Bindings(
         Box<bindings::Layout>,
@@ -378,9 +380,13 @@ impl Client {
                     let _ = reply.send(bindings::apply(layout, *expected));
                 }
                 let mut result = if let Action::Stage(packet) = action {
-                    if let Some(snapshot) = latest.get()
+                    let snapshot = latest
+                        .get()
+                        .or_else(|| perform_with_stage(&Action::Refresh, None).ok());
+                    if let Some(snapshot) = snapshot
                         && let Some(i) = stage_report(packet, snapshot.settings)
                     {
+                        last_bank.get_or_insert(snapshot.settings);
                         live_stage = Some(i);
                         Ok(snapshot)
                     } else {
@@ -400,7 +406,9 @@ impl Client {
                         Ok(snapshot)
                     });
                     let bank = result.as_ref().ok().map(|s| s.settings);
-                    if bank != last_bank || matches!(action, Action::Apply { .. }) {
+                    if result.as_ref().is_ok_and(|s| s.confirmed) {
+                        live_stage = bank.map(|s| s.active);
+                    } else if bank != last_bank {
                         live_stage = None;
                     }
                     last_bank = bank;
@@ -410,6 +418,7 @@ impl Client {
                     && i < s.settings.count
                 {
                     s.settings.active = i;
+                    s.confirmed = true;
                 }
 
                 let now = result.as_ref().ok().copied();
@@ -456,24 +465,20 @@ fn perform(action: &Action) -> Result<Snapshot> {
 }
 #[derive(Default)]
 struct ColorSync {
-    connected: bool,
     pending: Option<Settings>,
 }
 
 impl ColorSync {
-    // A missing mouse must not consume the startup check. Only schedule a
-    // write on connection or a physical change, never on every battery poll.
+    // Bank 0x21 can lag behind the physical button even after reconnecting.
     fn observe(&mut self, action: &Action, follow: bool, current: Option<Settings>) {
         let Some(s) = current else {
             self.pending = None;
-            self.connected = matches!(action, Action::SyncColor(_));
             return;
         };
-        let check = !self.connected || matches!(action, Action::Stage(_)) || self.pending.is_some();
-        self.connected = true;
+        let check = matches!(action, Action::Stage(_)) || self.pending == Some(s);
         self.pending = (check
             && follow
-            && !matches!(action, Action::Apply { .. } | Action::SyncColor(_))
+            && matches!(action, Action::Stage(_) | Action::Refresh)
             && s.body.is_some_and(|c| c != s.colors[s.active]))
         .then_some(s);
     }
@@ -499,11 +504,32 @@ fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snap
     let bank = r.bank()?;
     let mut current = Settings::parse(&bank)?;
     let buttons = r.buttons().unwrap_or_default();
-    if let Action::SyncColor(expected) = action
-        && let Some(next) = sync_color(&bank, *expected, live_stage.unwrap_or(current.active))?
-        && r.bank()? == bank
-    {
+    let mut confirmed = false;
+    if let Action::SyncColor(expected) = action {
+        let i = live_stage.ok_or("Нажми нижнюю кнопку DPI")?;
+        if let Some(next) = sync_color(&bank, *expected, i)? {
+            if r.bank()? != bank {
+                return Err("Параметры DPI изменились".into());
+            }
+            current = r.write(&next)?;
+            confirmed = true;
+        } else {
+            if (Settings {
+                active: i,
+                ..current
+            }) != *expected
+            {
+                return Err("Параметры DPI изменились".into());
+            }
+        }
+    }
+    if let Action::Select(expected, index) = *action {
+        let next = select_stage(bank, expected, live_stage, index)?;
+        if r.bank()? != bank {
+            return Err("Параметры DPI изменились".into());
+        }
         current = r.write(&next)?;
+        confirmed = true;
     }
     if let Action::Apply {
         original, desired, ..
@@ -518,7 +544,8 @@ fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snap
             return Err("Настройки мыши изменились. Обнови данные перед записью.".into());
         }
         let next = desired.patch(bank)?;
-        let settings = if next != bank || current.active != desired.active {
+        let write = next != bank || current.active != desired.active;
+        let settings = if write {
             backup(&bank)?;
             if r.bank()? != bank {
                 return Err("Настройки изменились перед записью. Обнови данные.".into());
@@ -528,16 +555,28 @@ fn perform_with_stage(action: &Action, live_stage: Option<usize>) -> Result<Snap
             current
         };
         return Ok(Snapshot {
+            confirmed: write || live_stage.is_some(),
             percent,
             settings,
             buttons,
         });
     }
     Ok(Snapshot {
+        confirmed,
         percent,
         settings: current,
         buttons,
     })
+}
+fn select_stage(bank: Bank, expected: Settings, live: Option<usize>, index: usize) -> Result<Bank> {
+    let mut s = Settings::parse(&bank)?;
+    s.active = live.unwrap_or(s.active);
+    if s != expected || index >= s.count || s.body.is_none() {
+        return Err("Параметры DPI изменились".into());
+    }
+    s.active = index;
+    s.body = Some(s.colors[index]);
+    s.patch(bank)
 }
 fn save_follow(enabled: bool) -> Result<()> {
     fs::write(folder()?.join("follow-dpi"), [u8::from(enabled)])
@@ -611,7 +650,7 @@ fn verify_all_stages_including_inactive_colors() {
     }
 }
 #[test]
-fn startup_rechecks_stage_before_changing_only_shell_rgb() {
+fn startup_waits_for_first_physical_stage_before_changing_shell_rgb() {
     let mut bank = [0; 154];
     bank[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 3, 0x13]);
     bank[152] = 165;
@@ -624,6 +663,12 @@ fn startup_rechecks_stage_before_changing_only_shell_rgb() {
     assert!(state.pending.is_none());
     state.observe(&Action::Refresh, true, None);
     state.observe(&Action::Refresh, true, Some(initial));
+    assert!(state.pending.is_none());
+    state.observe(
+        &Action::Stage([7, 17, 3, 1, 0, 0, 0, 0]),
+        true,
+        Some(initial),
+    );
     let target = state.pending.take().unwrap();
     state.observe(&Action::Refresh, true, Some(initial));
     assert!(state.pending.is_none());
@@ -659,6 +704,10 @@ fn body_follows_only_verified_stage_and_preserves_other_fields() {
     wanted[11] = 0x23;
     wanted[73..76].copy_from_slice(&[0, 0, 255]);
     assert_eq!(after, wanted);
+    let saved = Settings::parse(&bank).unwrap();
+    assert_eq!(select_stage(bank, saved, None, 1).unwrap(), wanted);
+    assert!(select_stage(bank, saved, None, 3).is_err());
+    assert!(select_stage(bank, saved, Some(1), 0).is_err());
     assert_eq!(
         sync_color(&after, Settings::parse(&after).unwrap(), 1).unwrap(),
         None

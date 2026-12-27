@@ -129,8 +129,22 @@ impl Editor {
             let c = s.settings;
             ui.columns(3, |cols| {
                 for (col, (name, value)) in cols.iter_mut().zip([
-                    ("Сенсор", format!("{} DPI", c.dpi[c.active])),
-                    ("Ступень", format!("{} из {}", c.active + 1, c.count)),
+                    (
+                        if s.confirmed {
+                            "Сенсор"
+                        } else {
+                            "Сохранено"
+                        },
+                        format!("{} DPI", c.dpi[c.active]),
+                    ),
+                    (
+                        if s.confirmed {
+                            "Ступень"
+                        } else {
+                            "В памяти"
+                        },
+                        format!("{} из {}", c.active + 1, c.count),
+                    ),
                     ("Опрос", format!("{} Гц", RATES[c.rate])),
                 ]) {
                     panel().show(col, |ui| {
@@ -140,6 +154,11 @@ impl Editor {
                     });
                 }
             });
+            if !s.confirmed {
+                ui.small(
+                    "Для уточнения ступени нажми нижнюю кнопку DPI или выбери DPI на панели задач.",
+                );
+            }
         } else if self.error.is_none() {
             ui.spinner();
         }
@@ -372,7 +391,7 @@ fn lighting(ui: &mut Ui, s: &mut Settings, follow: &mut bool) {
             }
         });
         if *follow {
-            ui.small("Цвет сверяется при запуске, подключении мыши и переключении DPI.");
+            ui.small("Цвет обновляется при переключении DPI. Для ручной синхронизации нажми значок мыши на панели задач.");
         } else {
             ui.small("Цвет корпуса общий. Цвета выше относятся к индикатору DPI.");
         }
