@@ -278,20 +278,16 @@ fn send(file: &File, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-pub fn folder() -> Result<PathBuf> {
-    let p = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("Нет папки приложения")?)
-        .join("my-devices")
-        .join("Pulsar");
-    fs::create_dir_all(&p).map_err(|e| e.to_string())?;
-    Ok(p)
-}
+mod storage;
+pub use storage::folder;
+use storage::{backups, preferences};
 fn backup(bank: &Bank) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
     let mut f =
-        File::create_new(folder()?.join(format!("2610-{now}.bin"))).map_err(|e| e.to_string())?;
+        File::create_new(backups()?.join(format!("2610-{now}.bin"))).map_err(|e| e.to_string())?;
     f.write_all(bank)
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())
@@ -404,6 +400,7 @@ pub enum Action {
         original: Settings,
         desired: Settings,
         follow: bool,
+        layout: Option<Box<(bindings::Layout, Option<bindings::Keys>)>>,
     },
 }
 // G61 v1.0.6 decodes report 05/90 by type, not by the USB path.
@@ -751,7 +748,10 @@ fn perform_with_stage(
         confirmed = true;
     }
     if let Action::Apply {
-        original, desired, ..
+        original,
+        desired,
+        layout,
+        ..
     } = action
     {
         if let Some(i) = live_stage
@@ -761,6 +761,12 @@ fn perform_with_stage(
         }
         if current != *original {
             return Err("Настройки мыши изменились. Обнови данные перед записью.".into());
+        }
+        if let Some(pair) = layout {
+            pair.0.reports()?;
+            if buttons != pair.1 {
+                return Err("Назначения изменились. Обнови данные.".into());
+            }
         }
         let next = desired.patch(bank)?;
         let write = next != bank || current.active != desired.active;
@@ -772,6 +778,15 @@ fn perform_with_stage(
             r.write(&next)?
         } else {
             current
+        };
+        let buttons = if let Some(pair) = layout {
+            bindings::apply_to(r, &pair.0, pair.1)
+                .map_err(|e| format!("DPI применён. Проверь кнопки · {e}"))?;
+            bindings::Layout::local(0, Some(&pair.0))
+                .map_err(|e| format!("Профиль отправлен, ошибка локального сохранения · {e}"))?;
+            r.buttons().ok().flatten()
+        } else {
+            buttons
         };
         return Ok(Snapshot {
             confirmed: write || live_stage.is_some(),
@@ -798,7 +813,7 @@ fn select_stage(bank: Bank, expected: Settings, live: Option<usize>, index: usiz
     s.patch(bank)
 }
 pub fn default_stage() -> Option<usize> {
-    match fs::read(folder().ok()?.join("default-stage"))
+    match fs::read(preferences().ok()?.join("default-stage"))
         .ok()?
         .as_slice()
     {
@@ -808,38 +823,115 @@ pub fn default_stage() -> Option<usize> {
 }
 pub fn save_default_stage(index: Option<usize>) -> Result<()> {
     fs::write(
-        folder()?.join("default-stage"),
+        preferences()?.join("default-stage"),
         [index.map_or(0, |i| (i + 1) as u8)],
     )
     .map_err(|e| format!("Не удалось сохранить ступень по умолчанию · {e}"))
 }
 fn save_follow(enabled: bool) -> Result<()> {
-    fs::write(folder()?.join("follow-dpi"), [u8::from(enabled)])
+    fs::write(preferences()?.join("follow-dpi"), [u8::from(enabled)])
         .map_err(|e| format!("Настройки записаны, не удалось сохранить синхронизацию на ПК · {e}"))
 }
 pub fn follow_dpi() -> bool {
-    folder()
+    preferences()
         .ok()
         .and_then(|p| fs::read(p.join("follow-dpi")).ok())
         .as_deref()
         == Some(&[1])
 }
-pub fn profile(slot: usize, save: Option<Settings>) -> Result<Settings> {
-    let path = folder()?.join(format!("profile-{slot}.bin"));
-    if let Some(s) = save {
+#[derive(Clone)]
+pub struct Profile {
+    pub settings: Settings,
+    pub layout: Option<bindings::Layout>,
+    pub follow: bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredProfile {
+    bank: Vec<u8>,
+    layout: bindings::Layout,
+    follow: bool,
+}
+impl StoredProfile {
+    fn encode(s: Settings, layout: bindings::Layout, follow: bool) -> Result<Self> {
+        layout.reports()?;
         let mut bytes = [0; 154];
         bytes[..12].copy_from_slice(&[8, 33, 0, 0, 0, 0, 0, 0, 100, 17, 1, 23]);
         if s.body.is_some() {
             bytes[69] = 2;
         }
         bytes[152] = 165;
-        fs::write(&path, s.patch(bytes)?).map_err(|e| e.to_string())?;
+        Ok(Self {
+            bank: s.patch(bytes)?.to_vec(),
+            layout,
+            follow,
+        })
     }
-    let data = fs::read(path).map_err(|_| "Нет сохранённого профиля")?;
-    Settings::parse(&data.try_into().map_err(|_| FORMAT)?)
+    fn decode(self) -> Result<Profile> {
+        self.layout.reports()?;
+        Ok(Profile {
+            settings: Settings::parse(&self.bank.try_into().map_err(|_| FORMAT)?)?,
+            layout: Some(self.layout),
+            follow: self.follow,
+        })
+    }
+}
+pub fn profile(slot: usize, save: Option<(Settings, bindings::Layout, bool)>) -> Result<Profile> {
+    if !(1..=4).contains(&slot) {
+        return Err(FORMAT.into());
+    }
+    let path = folder()?.join(format!("profile-{slot}.json"));
+    if let Some((s, l, follow)) = save {
+        let stored = StoredProfile::encode(s, l, follow)?;
+        let tmp = path.with_extension("tmp");
+        fs::write(
+            &tmp,
+            serde_json::to_vec_pretty(&stored).map_err(|e| e.to_string())?,
+        )
+        .and_then(|_| fs::rename(tmp, &path))
+        .map_err(|e| e.to_string())?;
+        return stored.decode();
+    }
+    if path.try_exists().map_err(|e| e.to_string())? {
+        return serde_json::from_slice::<StoredProfile>(
+            &fs::read(path).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?
+        .decode();
+    }
+    let data = fs::read(path.with_extension("bin")).map_err(|_| "Нет сохранённого профиля")?;
+    Ok(Profile {
+        settings: Settings::parse(&data.try_into().map_err(|_| FORMAT)?)?,
+        layout: None,
+        follow: follow_dpi(),
+    })
+}
+#[test]
+fn combined_profile_roundtrip() {
+    let s = Settings {
+        count: 3,
+        active: 2,
+        dpi: [1900, 4500, 5400, 5600, 4000, 8000, 16000],
+        rate: 2,
+        colors: [[0, 180, 90]; 7],
+        body: Some([0, 180, 90]),
+        brightness: Some(75),
+    };
+    let mut layout = bindings::Layout::default();
+    layout.keys[5] = [112, bindings::macro_id(5), 1, 2];
+    layout.sequences[5].push(bindings::Step::default());
+    let data = StoredProfile::encode(s, layout.clone(), true).unwrap();
+    let p = serde_json::from_slice::<StoredProfile>(&serde_json::to_vec(&data).unwrap())
+        .unwrap()
+        .decode()
+        .unwrap();
+    assert_eq!(p.settings, s);
+    assert_eq!(p.layout, Some(layout.clone()));
+    assert!(p.follow);
+    layout.keys[0] = layout.keys[1];
+    assert!(StoredProfile::encode(s, layout, true).is_err());
 }
 pub fn previous() -> Result<Settings> {
-    let path = fs::read_dir(folder()?)
+    let path = fs::read_dir(backups()?)
         .map_err(|e| e.to_string())?
         .flatten()
         .map(|f| f.path())

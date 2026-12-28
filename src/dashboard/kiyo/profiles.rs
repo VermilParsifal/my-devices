@@ -190,12 +190,17 @@ impl Library {
         if let Some(path) = &self.test_path {
             return Ok(path.clone());
         }
-        Ok(preference_path()
-            .ok_or_else(|| std::io::Error::other("Нет LOCALAPPDATA"))?
-            .with_file_name("kiyo-profiles.json"))
+        Ok(cover::directory()?.join("profiles.json"))
     }
     fn read(&mut self) -> std::io::Result<()> {
         let path = self.path()?;
+        if path.ends_with("Kiyo/profiles.json") && !path.try_exists()? {
+            let legacy = path.parent().unwrap().with_file_name("kiyo-profiles.json");
+            if legacy.try_exists()? {
+                std::fs::create_dir_all(path.parent().unwrap())?;
+                std::fs::rename(legacy, &path)?;
+            }
+        }
         if path.try_exists()? {
             self.list = serde_json::from_slice(&std::fs::read(path)?)?;
         }
@@ -208,7 +213,61 @@ impl Library {
         let tmp = path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&list)?)?;
         std::fs::rename(tmp, path)?;
-        self.list = list;
+        let previous = std::mem::replace(&mut self.list, list);
+        if let Ok(Some(current)) = cover::Cover::read(false) {
+            for p in previous {
+                self.release(&p.cover, &current);
+            }
+        }
+        Ok(())
+    }
+    fn unused(&self, old: &cover::Cover, current: &cover::Cover) -> bool {
+        self.loaded
+            && old.id != [0; 16]
+            && old.id != current.id
+            && !self.list.iter().any(|p| p.cover.id == old.id)
+    }
+    fn release(&self, old: &cover::Cover, current: &cover::Cover) {
+        #[cfg(test)]
+        if self.test_path.is_some() {
+            return;
+        }
+        if self.unused(old, current) {
+            let _ = old.remove();
+        }
+    }
+    pub(super) fn replace_cover(
+        &mut self,
+        current: &mut cover::Cover,
+        next: cover::Cover,
+    ) -> Result<(), String> {
+        if !self.loaded {
+            let _ = next.remove();
+            return Err("Не удалось прочитать профили".into());
+        }
+        if let Err(e) = next.persist() {
+            let _ = next.remove();
+            return Err(e);
+        }
+        if let Some(i) = self.selected.filter(|&i| {
+            self.list
+                .get(i)
+                .is_some_and(|p| p.output.is_some() && p.cover.id == current.id)
+        }) {
+            let mut list = self.list.clone();
+            list[i].cover = next.clone();
+            if let Err(e) = self.write(list) {
+                if current.persist().is_ok() {
+                    let _ = next.remove();
+                } else {
+                    *current = next;
+                }
+                return Err(format!("Не удалось обновить заставку профиля · {e}"));
+            }
+        } else {
+            self.release(current, &next);
+        }
+        *current = next;
         Ok(())
     }
 }
@@ -254,6 +313,7 @@ impl CameraPage {
                 return;
             }
             self.effects = p.effects.clone();
+            self.library.release(&self.cover, &p.cover);
             self.cover = p.cover.clone();
         } else {
             let changed = self.mode.is_none_or(|m| !m.same(p.mode));
@@ -421,6 +481,20 @@ impl CameraPage {
         {
             ui.colored_label(SUN, format!("Не удалось прочитать профили · {e}"));
             return;
+        }
+        if !self.library.initialized {
+            for cover in self
+                .library
+                .list
+                .iter()
+                .map(|p| &p.cover)
+                .chain([&self.cover])
+            {
+                if let Err(e) = cover.migrate() {
+                    self.error = Some(format!("Не удалось перенести заставку · {e}"));
+                    break;
+                }
+            }
         }
         let standard = Profile::standard(self);
         let is_default = standard.as_ref().is_some_and(|p| p.matches(self));
@@ -774,6 +848,17 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
     let profile = Profile::capture(&page, "Вечер".into()).unwrap();
     let mut saved: Profile =
         serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
+    let mut library = Library {
+        loaded: true,
+        list: vec![saved.clone(), saved.clone()],
+        ..Default::default()
+    };
+    let blank = cover::Cover::default();
+    library.list.pop();
+    assert!(!library.unused(&saved.cover, &blank));
+    library.list.clear();
+    assert!(!library.unused(&saved.cover, &saved.cover));
+    assert!(library.unused(&saved.cover, &blank));
     assert!(saved.mode.same(hd));
     assert_eq!(saved.output, Some(13));
     page.controls[7].as_mut().unwrap().value = 4400;

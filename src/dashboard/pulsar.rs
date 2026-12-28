@@ -14,7 +14,9 @@ pub(super) struct Editor {
     saved_follow: bool,
     default_stage: Option<usize>,
     selected: usize,
-    cached: Option<Settings>,
+    cached: Option<mouse::Profile>,
+    combined: bool,
+    confirm_slot: Option<usize>,
     g61: Vec<mouse::G61>,
     g61_id: Option<[u8; 4]>,
     editor: buttons::Editor,
@@ -25,6 +27,7 @@ impl Editor {
         self.editor.recording()
     }
     pub fn pause(&mut self) {
+        self.confirm_slot = None;
         self.editor.pause()
     }
     pub fn new(ctx: Context) -> Self {
@@ -42,6 +45,8 @@ impl Editor {
             writing: false,
             selected: 1,
             cached: None,
+            combined: false,
+            confirm_slot: None,
             g61: vec![],
             g61_id: None,
             editor: Default::default(),
@@ -77,10 +82,18 @@ impl Editor {
                         self.original = self.draft;
                         if applied {
                             self.saved_follow = self.follow;
-                            self.message = format!(
-                                "Приёмник подтвердил все значения и цвета индикатора · {} из {}",
-                                s.settings.count, s.settings.count
-                            );
+                            self.message = if self.combined {
+                                if s.buttons.is_some() {
+                                    "DPI, свет и кнопки подтверждены. Проверь макросы.".into()
+                                } else {
+                                    "DPI и свет подтверждены. Кнопки отправлены без подтверждения, проверь их вручную.".into()
+                                }
+                            } else {
+                                format!(
+                                    "Приёмник подтвердил все значения и цвета индикатора · {} из {}",
+                                    s.settings.count, s.settings.count
+                                )
+                            };
                             self.writing = false;
                         }
                     }
@@ -144,7 +157,8 @@ impl Editor {
     }
     fn model(&mut self, ui: &mut Ui, now: Option<mouse::Snapshot>) {
         panel().show(ui, |ui| {
-            if self.editor.model(ui, now.and_then(|s| s.buttons)) && self.tab != 2 {
+            if self.editor.model(ui, now.and_then(|s| s.buttons)) && self.tab != 2 && !self.writing
+            {
                 self.tab = 2;
                 self.read_g61();
             }
@@ -196,7 +210,8 @@ impl Editor {
             for (index, name) in ["Чувствительность", "Профили", "Кнопки"].iter().enumerate()
             {
                 let active = self.tab == index;
-                if device_tab(ui, name, active) {
+                if device_tab(ui, name, active) && !self.writing && !self.editor.busy() {
+                    self.confirm_slot = None;
                     self.tab = index;
                     self.message.clear();
                     if index != 0 {
@@ -249,8 +264,26 @@ impl Editor {
             edit.body = Some(edit.colors[edit.active]);
             self.draft = Some(edit);
         }
-        let changed = self.draft != self.original || self.follow != self.saved_follow;
+        let combined = self.tab == 1;
+        let changed = if combined {
+            self.cached.as_ref().is_some_and(|p| p.layout.is_some())
+        } else {
+            self.draft != self.original || self.follow != self.saved_follow
+        };
         let conflict = now.is_some_and(|s| Some(s.settings) != self.original);
+        if conflict || now.is_none() || !combined {
+            self.confirm_slot = None;
+        }
+        let confirm = self.confirm_slot == Some(self.selected);
+        if confirm {
+            ui.colored_label(
+                SUN,
+                format!(
+                    "Заменить DPI, свет, кнопки и макросы профилем {}? Полный откат недоступен.",
+                    self.selected
+                ),
+            );
+        }
         ui.add_space(GUTTER);
         if conflict {
             ui.colored_label(
@@ -261,25 +294,64 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    changed && !self.writing && !conflict && now.is_some(),
-                    egui::Button::new(RichText::new("Записать в мышь").color(BACKGROUND).strong())
-                        .fill(SUN)
-                        .min_size(vec2(150., 32.)),
+                    changed && !self.writing && !self.editor.busy() && !conflict && now.is_some(),
+                    egui::Button::new(
+                        RichText::new(if confirm {
+                            "Да, записать"
+                        } else if combined {
+                            "Записать выбранный профиль"
+                        } else {
+                            "Записать в мышь"
+                        })
+                        .color(BACKGROUND)
+                        .strong(),
+                    )
+                    .fill(SUN)
+                    .min_size(vec2(150., 32.)),
                 )
                 .clicked()
             {
                 if let Some(original) = self.original {
+                    if combined && !confirm {
+                        self.confirm_slot = Some(self.selected);
+                        return;
+                    }
+                    self.confirm_slot = None;
+                    self.combined = combined;
+                    let layout = if combined {
+                        let Some(profile) = &self.cached else { return };
+                        let Some(layout) = profile.layout.clone() else {
+                            return;
+                        };
+                        edit = profile.settings;
+                        self.follow = profile.follow;
+                        if self.follow && edit.body.is_some() {
+                            edit.body = Some(edit.colors[edit.active]);
+                        }
+                        self.editor.load_layout(layout.clone());
+                        self.draft = Some(edit);
+                        Some(Box::new((layout, now.and_then(|s| s.buttons))))
+                    } else {
+                        None
+                    };
                     self.writing = self
                         .client
                         .tx
                         .send(Action::Apply {
                             original,
                             desired: edit,
+                            layout,
                             follow: self.follow,
                         })
                         .is_ok();
                     self.message = "Сохраняю копию и проверяю запись…".into();
                 }
+            }
+            if confirm {
+                if ui.button("Отмена").clicked() {
+                    self.confirm_slot = None;
+                }
+                return;
             }
             if ui
                 .add_enabled(!self.writing && now.is_some(), egui::Button::new("Из мыши"))
@@ -308,7 +380,11 @@ impl Editor {
         });
         ui.colored_label(
             MUTED,
-            "Перед записью сохраняется копия. Назначения кнопок и макросы не затрагиваются.",
+            if combined {
+                "Запись заменит настройки мыши, шесть кнопок и макросы данными выбранного слота. Сначала сохрани изменения в профиль."
+            } else {
+                "Перед записью сохраняется копия. Назначения кнопок и макросы не затрагиваются."
+            },
         );
         if !self.message.is_empty() {
             ui.colored_label(SUN, &self.message);
@@ -318,16 +394,15 @@ impl Editor {
         panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading("Профили на компьютере");
-            ui.label(
-                "Сохраняются семь ступеней DPI, их цвета, выбранная ступень и частота опроса.",
-            );
+            ui.label("DPI, частота, цвет и яркость корпуса, синхронизация, кнопки и макросы.");
             ui.add_space(12.);
             ui.horizontal_wrapped(|ui| {
-                for n in 1..=6 {
+                for n in 1..=4 {
                     if ui
                         .selectable_label(self.selected == n, format!("Профиль {n}"))
                         .clicked()
                     {
+                        self.confirm_slot = None;
                         self.selected = n;
                         self.cached = mouse::profile(n, None).ok();
                         self.message.clear();
@@ -335,8 +410,15 @@ impl Editor {
                 }
             });
             ui.add_space(10.);
-            let saved = self.cached;
-            if let Some(s) = saved.as_ref() {
+            let saved = self.cached.as_ref();
+            if let Some(profile) = saved {
+                let s = profile.settings;
+                if profile.layout.is_none() {
+                    ui.colored_label(
+                        SUN,
+                        "Старый профиль · загрузи, проверь кнопки и пересохрани",
+                    );
+                }
                 ui.colored_label(
                     READY,
                     format!("{} DPI   ·   {} Гц", s.dpi[s.active], RATES[s.rate]),
@@ -344,16 +426,21 @@ impl Editor {
             } else {
                 ui.colored_label(MUTED, "Свободный слот");
             }
+            let occupied = saved.is_some();
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .button(if saved.is_some() {
+                    .button(if occupied {
                         "Заменить профиль"
                     } else {
                         "Сохранить профиль"
                     })
                     .clicked()
                 {
-                    self.message = match mouse::profile(self.selected, Some(*edit)) {
+                    self.confirm_slot = None;
+                    self.message = match mouse::profile(
+                        self.selected,
+                        Some((*edit, self.editor.draft.clone(), self.follow)),
+                    ) {
                         Ok(s) => {
                             self.cached = Some(s);
                             "Профиль сохранён на ПК".into()
@@ -362,22 +449,31 @@ impl Editor {
                     };
                 }
                 if ui
-                    .add_enabled(saved.is_some(), egui::Button::new("Загрузить в редактор"))
+                    .add_enabled(occupied, egui::Button::new("Загрузить в редактор"))
                     .clicked()
-                    && let Some(s) = saved
+                    && let Some(profile) = self.cached.clone()
                 {
+                    let s = profile.settings;
+                    self.follow = profile.follow;
+                    if let Some(l) = profile.layout {
+                        self.editor.load_layout(l);
+                    }
                     let body = s.body.or(edit.body);
                     let brightness = s.brightness.or(edit.brightness);
                     *edit = s;
                     edit.body = body;
                     edit.brightness = brightness;
-                    self.message =
-                        "Профиль загружен. Для применения нажми «Записать в мышь».".into();
+                    self.message = "Настройки и назначения загружены в редактор.".into();
                 }
                 if ui.button("Папка профилей").clicked()
-                    && let Ok(p) = mouse::folder()
+                    && let Err(e) = mouse::folder().and_then(|p| {
+                        std::process::Command::new("explorer.exe")
+                            .arg(p)
+                            .spawn()
+                            .map_err(|e| e.to_string())
+                    })
                 {
-                    let _ = std::process::Command::new("explorer.exe").arg(p).spawn();
+                    self.message = e;
                 }
             });
         });

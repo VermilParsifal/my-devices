@@ -5,6 +5,16 @@ unsafe extern "C" {
     fn kiyo_sync_port(expected: *const u16) -> i32;
 }
 
+pub(in crate::dashboard) fn current_path() -> Option<String> {
+    let mut buf = [0u16; 1024];
+    if unsafe { kiyo_port(buf.as_mut_ptr(), buf.len() as u32) } != 0 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(
+        &buf[..buf.iter().position(|&b| b == 0)?],
+    ))
+}
+
 #[derive(Debug)]
 pub(super) enum Update {
     Changing,

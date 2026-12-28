@@ -7,7 +7,7 @@ pub(super) struct Editor {
     recording: Option<record::Recorder>,
     cursor: usize,
 
-    draft: b::Layout,
+    pub(super) draft: b::Layout,
     selected: usize,
     profile: usize,
     message: String,
@@ -502,6 +502,16 @@ fn preview(ui: &mut Ui, selected: &mut usize, keys: &b::Keys) -> bool {
     clicked
 }
 impl Editor {
+    pub(super) fn busy(&self) -> bool {
+        self.pending.is_some() || self.recording.is_some()
+    }
+    pub(super) fn load_layout(&mut self, layout: b::Layout) {
+        self.draft = layout;
+        self.confirm = false;
+        self.cursor = 0;
+        self.message.clear();
+        self.initialized = true;
+    }
     pub(super) fn recording(&self) -> bool {
         self.recording.is_some()
     }
@@ -512,10 +522,11 @@ impl Editor {
     }
     pub(super) fn model(&mut self, ui: &mut Ui, raw: Option<b::Keys>) -> bool {
         if !self.initialized {
-            if let Some(keys) = raw {
-                self.draft.keys = keys
-            } else if let Ok(last) = b::Layout::local(0, None) {
+            if let Ok(last) = b::Layout::local(0, None) {
                 self.draft = last;
+            }
+            if let Some(keys) = raw {
+                self.draft.keys = keys;
             }
             self.initialized = true;
         }
@@ -565,7 +576,7 @@ impl Editor {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.strong("Локальный набор");
-                    for i in 1..=6 {
+                    for i in 1..=4 {
                         ui.selectable_value(&mut self.profile, i, i.to_string());
                     }
                     if ui.button("Сохранить на ПК").clicked() {

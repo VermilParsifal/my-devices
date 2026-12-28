@@ -19,6 +19,7 @@ mod headphones;
 mod kiyo;
 mod models;
 mod pulsar;
+mod transfer;
 use crate::microphone;
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 32);
@@ -45,6 +46,7 @@ enum Page {
 
 pub struct Dashboard {
     camera: kiyo::CameraPage,
+    transfer: transfer::Transfer,
     mouse: pulsar::Editor,
     mic: microphone::Client,
     meter_at: Instant,
@@ -96,6 +98,7 @@ impl Dashboard {
             meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
+            transfer: Default::default(),
             camera: kiyo::CameraPage::watching(context),
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
@@ -154,6 +157,7 @@ impl Dashboard {
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.refresh_button(ui);
+                self.transfer.buttons(ui);
                 if !self.loaded {
                     ui.label(RichText::new("Определяем устройства…").color(MUTED));
                 }

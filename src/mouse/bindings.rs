@@ -109,7 +109,7 @@ pub fn macro_id(i: usize) -> u8 {
     (6 - i) as u8
 }
 impl Layout {
-    fn reports(&self) -> Result<Vec<Report>> {
+    pub(super) fn reports(&self) -> Result<Vec<Report>> {
         if !self.keys.contains(&LEFT) {
             return Err("Оставь левый клик хотя бы на одной кнопке".into());
         }
@@ -127,7 +127,12 @@ impl Layout {
         Ok(frames)
     }
     pub fn local(index: usize, save: Option<&Self>) -> Result<Self> {
-        let path = folder()?.join(format!("buttons-{index}.json"));
+        let path = (if index == 0 {
+            preferences()?
+        } else {
+            storage::bindings_dir()?
+        })
+        .join(format!("buttons-{index}.json"));
         if let Some(layout) = save {
             let bytes = serde_json::to_vec_pretty(layout).map_err(|e| e.to_string())?;
             fs::write(&path, bytes).map_err(|e| e.to_string())?;
@@ -138,8 +143,11 @@ impl Layout {
 }
 
 pub(super) fn apply(layout: &Layout, expected: Option<Keys>) -> Result<String> {
-    let frames = layout.reports()?;
     let r = Receiver::connect()?;
+    apply_to(&r, layout, expected)
+}
+pub(super) fn apply_to(r: &Receiver, layout: &Layout, expected: Option<Keys>) -> Result<String> {
+    let frames = layout.reports()?;
     let before = r.bank()?;
     let raw = r.request::<520>(0x22)?;
     if decode(&raw) != expected || raw != r.request::<520>(0x22)? {
@@ -152,7 +160,7 @@ pub(super) fn apply(layout: &Layout, expected: Option<Keys>) -> Result<String> {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    File::create_new(folder()?.join(format!("buttons-{stamp}.bin")))
+    File::create_new(backups()?.join(format!("buttons-{stamp}.bin")))
         .and_then(|mut f| f.write_all(&raw))
         .map_err(|e| e.to_string())?;
     r.linked()?;

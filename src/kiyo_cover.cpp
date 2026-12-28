@@ -142,7 +142,7 @@ extern "C" HRESULT kiyo_cover(Cover *c, size_t n, int write)
 
 // Only the interactive application decodes the file chosen by the user.
 // The Frame Server gets a fixed-size NV12 image under a generated GUID.
-static HRESULT prepare(const wchar_t *path, Cover *cover)
+static HRESULT prepare(const wchar_t *path, Cover *cover, int *png)
 {
     ComPtr<IWICImagingFactory> wic;
     TRY(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)));
@@ -153,6 +153,7 @@ static HRESULT prepare(const wchar_t *path, Cover *cover)
     TRY(decoder->GetContainerFormat(&format));
     if (format != GUID_ContainerFormatPng && format != GUID_ContainerFormatJpeg)
         return E_INVALIDARG;
+    *png = format == GUID_ContainerFormatPng;
     ComPtr<IWICBitmapFrameDecode> frame;
     TRY(decoder->GetFrame(0, &frame));
     UINT w = 0, h = 0;
@@ -214,12 +215,11 @@ static HRESULT prepare(const wchar_t *path, Cover *cover)
     }
     return S_OK;
 }
-extern "C" HRESULT kiyo_pick_cover(Cover *c, size_t size)
+extern "C" HRESULT kiyo_pick_cover(Cover *c, size_t size, WCHAR *path, int *png)
 try
 {
     if (size != sizeof(*c))
         return E_INVALIDARG;
-    WCHAR path[4096]{};
     OPENFILENAMEW dialog{};
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = GetActiveWindow();
@@ -239,7 +239,7 @@ try
                 CoUninitialize();
         }
     } balance{SUCCEEDED(init)};
-    return prepare(path, c);
+    return prepare(path, c, png);
 }
 catch (...)
 {

@@ -4,6 +4,7 @@ mod cube;
 mod driver;
 mod effects;
 mod port;
+pub(super) use port::current_path;
 mod profiles;
 use driver::{Control, Event, LABELS, Mode, Session};
 
