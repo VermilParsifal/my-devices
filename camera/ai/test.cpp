@@ -12,9 +12,9 @@ int main()
         auto start = GetTickCount64();
         for (int i = 0; i < 10; ++i)
             m.predict(image.data(), 1920, 1080, true, true, out);
-        printf("ORT CPU, segmentation + face: %.1f ms; empty: person=%d face=%.2f\n",
-               (GetTickCount64() - start) / 10., out.person, out.face.width);
-        if (out.person || out.face.width)
+        printf("ORT CPU, segmentation + face: %.1f ms; empty: face=%.2f\n",
+               (GetTickCount64() - start) / 10., out.face.width);
+        if (out.face.width)
             return 1;
         kiyo::AiProcessor ai;
         ai.c.mode = 3;
@@ -32,9 +32,44 @@ int main()
         ai.c.away = 2;
         if (ai.absent(1) || ai.absent(2000) || !ai.absent(2001))
             return 4;
-        ai.pred.person = true;
-        if (ai.absent(2002))
+        ai.pred.face = {.5f, .5f, .12f, .2f};
+        ai.pred.faceTick = 2002;
+        if (!ai.absent(2002) || !ai.absent(2100))
             return 5;
+        ai.pred.faceTick = 2202;
+        if (ai.absent(2202))
+            return 10;
+        ai.pred.face = {};
+        ai.pred.faceTick = 2402;
+        if (ai.absent(2402) || !ai.absent(4202))
+            return 11;
+        ai.pred.shoulders = true;
+        ai.pred.faceTick = 4402;
+        if (!ai.absent(4402))
+            return 13;
+        ai.lastSeen = 4402;
+        ai.pred.faceTick = 5000;
+        if (ai.absent(5000) || ai.absent(6500) || !ai.absent(7000))
+            return 14;
+        kiyo::Shoulders body;
+        out.face = {.5f, .6f, .12f, .25f};
+        out.mask.fill(1);
+        body.remember(image.data(), 1920, 1080, out);
+        if (!kiyo::supportedFace(out) || !body.matches(image.data(), 1920, 1080, out))
+            return 15;
+        out.mask.fill(0);
+        if (kiyo::supportedFace(out) || body.matches(image.data(), 1920, 1080, out))
+            return 16;
+        for (int y = 10; y < 25; y++)
+            for (int x = 40; x < 50; x++)
+                out.mask[y * kiyo::mw + x] = 1;
+        for (int y = 75; y < 130; y++)
+            for (int x = 90; x < 140; x++)
+                out.mask[y * kiyo::mw + x] = 1;
+        kiyo::SilhouetteFilter matte;
+        matte.filter(out);
+        if (out.mask[15 * kiyo::mw + 45] != 0 || out.mask[80 * kiyo::mw + 100] != 1)
+            return 12;
         ai.c.light = 100;
         kiyo::FaceBox face{.7f, .5f, .1f, .2f};
         ai.illuminate(image.data(), 1920, 1080, face);

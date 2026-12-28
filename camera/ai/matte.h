@@ -1,0 +1,140 @@
+#pragma once
+#include "inference.h"
+
+namespace kiyo
+{
+// Compare a small grid over the shoulders with the last confirmed person.
+// Never learn a new reference while the face is missing, or reopen from this alone.
+struct Shoulders
+{
+    struct Sample
+    {
+        int x, y, luma, u, v;
+    };
+    std::vector<Sample> reference;
+    void remember(const BYTE *p, int w, int h, const Prediction &r)
+    {
+        reference.clear();
+        auto f = r.face;
+        for (int j = 0; j < 8; ++j)
+            for (int i = -8; i <= 8; ++i)
+            {
+                int x = int((f.x + f.width * i * .125f) * mw);
+                int y = int((f.y + f.height * (.47f + .08f * j)) * mh);
+                if (x < 0 || x >= mw || y < 0 || y >= mh || r.mask[y * mw + x] < .65f)
+                    continue;
+                int sx = x * w / mw, sy = y * h / mh;
+                auto uv = p + w * h + sy / 2 * w + (sx & ~1);
+                reference.push_back({x, y, p[sy * w + sx], uv[0], uv[1]});
+            }
+    }
+    bool matches(const BYTE *p, int w, int h, const Prediction &r) const
+    {
+        if (reference.size() < 12)
+            return false;
+        for (int dx : {0, -6, 6, -12, 12})
+        {
+            size_t hits = 0;
+            for (auto s : reference)
+            {
+                int x = s.x + dx;
+                if (x < 0 || x >= mw || r.mask[s.y * mw + x] < .55f)
+                    continue;
+                int sx = x * w / mw, sy = s.y * h / mh;
+                auto uv = p + w * h + sy / 2 * w + (sx & ~1);
+                if (abs(p[sy * w + sx] - s.luma) < 36 && abs(uv[0] - s.u) + abs(uv[1] - s.v) < 24)
+                    ++hits;
+            }
+            if (hits * 100 >= reference.size() * 55)
+                return true;
+        }
+        return false;
+    }
+};
+inline bool supportedFace(const Prediction &r)
+{
+    auto f = r.face;
+    if (f.width * f.height < .0025f)
+        return false;
+    int support = 0;
+    for (int i = -3; i <= 3; ++i)
+        for (int j = -3; j <= 3; ++j)
+        {
+            int x = int((f.x + i * f.width * .13f) * mw), y = int((f.y + j * f.height * .13f) * mh);
+            if (x >= 0 && y >= 0 && x < mw && y < mh && r.mask[y * mw + x] > .45f)
+                ++support;
+        }
+    return support >= 27;
+}
+// Keep the main connected silhouette and a narrow soft margin around it.
+// A small, detached poster must not survive as an independent sharp island.
+struct SilhouetteFilter
+{
+    std::vector<unsigned> labels, queue;
+    void filter(Prediction &p)
+    {
+        labels.assign(area, 0);
+        unsigned best = 0, size = 0;
+        const int anchor = p.face.width ? std::clamp(int(p.face.y * mh), 0, mh - 1) * mw +
+                                              std::clamp(int(p.face.x * mw), 0, mw - 1)
+                                        : -1;
+        bool anchored = false;
+        for (int start = 0; start < area; ++start)
+        {
+            if (labels[start] || p.mask[start] < .40f)
+                continue;
+            unsigned label = start + 1;
+            queue.clear();
+            auto add = [&](int i) {
+                if (!labels[i] && p.mask[i] >= .40f)
+                {
+                    labels[i] = label;
+                    queue.push_back(i);
+                }
+            };
+            add(start);
+            for (size_t j = 0; j < queue.size(); ++j)
+            {
+                int i = queue[j];
+                if (i % mw)
+                    add(i - 1);
+                if (i % mw != mw - 1)
+                    add(i + 1);
+                if (i >= mw)
+                    add(i - mw);
+                if (i + mw < area)
+                    add(i + mw);
+            }
+            bool containsFace = anchor >= 0 && labels[anchor] == label && queue.size() >= area / 100;
+            if (containsFace || (!anchored && queue.size() > size))
+            {
+                anchored = containsFace;
+                best = label;
+                size = unsigned(queue.size());
+            }
+        }
+        if (size < area / 100)
+        {
+            p.mask.fill(0);
+            return;
+        }
+        // Extend only into the original feathered edge, without expanding opacity.
+        for (int i = 0; i < area; i++)
+        {
+            if (labels[i] == best || p.mask[i] <= .16f)
+                continue;
+            bool nearMain = false;
+            int x = i % mw, y = i / mw;
+            for (int j = std::max(y - 3, 0); j <= std::min(y + 3, mh - 1) && !nearMain; j++)
+                for (int k = std::max(x - 3, 0); k <= std::min(x + 3, mw - 1); k++)
+                    if (labels[j * mw + k] == best)
+                    {
+                        nearMain = true;
+                        break;
+                    }
+            if (!nearMain)
+                p.mask[i] = 0;
+        }
+    }
+};
+} // namespace kiyo

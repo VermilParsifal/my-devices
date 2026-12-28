@@ -2,6 +2,7 @@
 #include "../camera/effects.h"
 #include "../camera/cover.h"
 #include "../camera/ai/config.h"
+#include "../camera/ai/status.h"
 #include <wincodec.h>
 #include <commdlg.h>
 #include <sddl.h>
@@ -138,13 +139,14 @@ extern "C" HRESULT kiyo_ai(AiConfig *c, size_t n, int op)
     if (op == 2) return S_OK;
     return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"AiV1", REG_BINARY, c, DWORD(n)));
 }
-extern "C" int kiyo_ai_status()
+extern "C" int kiyo_ai_status(kiyo::AiStats *s, size_t n)
 {
-    auto event = OpenEventW(SYNCHRONIZE, FALSE, LR"(Global\MyDevicesKiyoAI-0E03)");
-    if (!event) return 0;
-    auto status = WaitForSingleObject(event,0);
-    CloseHandle(event);
-    return status == WAIT_OBJECT_0 ? 1 : -1;
+    if (!s || n != sizeof(*s)) return -1;
+    if (!kiyo::readStats(*s)) return GetLastError()==ERROR_FILE_NOT_FOUND ? 0 : -1;
+    if (s->flags & kiyo::Failed) return -2;
+    if (!s->tick) return 2;
+    s->tick = GetTickCount64() - s->tick;
+    return (s->flags & kiyo::Running) && s->tick < 800 ? 1 : 3;
 }
 extern "C" HRESULT kiyo_cover(Cover *c, size_t n, int write)
 {

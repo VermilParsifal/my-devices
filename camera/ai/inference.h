@@ -20,7 +20,8 @@ struct Prediction
 {
     std::array<float, area> mask{};
     FaceBox face;
-    bool person = false;
+    bool shoulders = false;
+    DWORD jobs = 0, micros = 0, maskPixels = 0, removedPixels = 0;
     ULONGLONG tick = 0, faceTick = 0;
 };
 
@@ -152,8 +153,6 @@ class Models
                 run(segment, mw, mh, "pixel_values", names, 1, v);
                 auto alpha = data(v[0], area);
                 std::copy_n(alpha, area, out.mask.begin());
-                out.person =
-                    std::count_if(alpha, alpha + area, [](float a) { return a > .65f; }) > area / 60;
                 api->ReleaseValue(v[0]);
                 v[0] = nullptr;
             }

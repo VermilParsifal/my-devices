@@ -1,6 +1,8 @@
 #pragma once
 #include "config.h"
-#include "inference.h"
+#include "matte.h"
+#include "status.h"
+#include <chrono>
 #include <condition_variable>
 #include <thread>
 #include <mutex>
@@ -28,6 +30,10 @@ class Vision
             Models models;
             models.init();
             Prediction result;
+            SilhouetteFilter matte;
+            Shoulders body;
+            unsigned confirmations = 0;
+            ULONGLONG lastSubject = 0;
             for (;;)
             {
                 std::unique_lock lock(mutex);
@@ -37,7 +43,41 @@ class Vision
                 auto now = submitted;
                 lock.unlock();
                 bool find = face && now - result.faceTick >= 145;
+                auto start = std::chrono::steady_clock::now();
                 models.predict(frame.data(), w, h, mask, find, result);
+                if (mask)
+                {
+                    auto count = [&] {
+                        return DWORD(std::count_if(result.mask.begin(), result.mask.end(),
+                                                   [](float a) { return a > .5f; }));
+                    };
+                    auto original = count();
+                    if (find && !supportedFace(result))
+                        result.face = {};
+                    matte.filter(result);
+                    if (find)
+                    {
+                        confirmations = result.face.width ? std::min(2u, confirmations + 1) : 0;
+                        if (confirmations == 2)
+                            body.remember(frame.data(), w, h, result);
+                        result.shoulders =
+                            !result.face.width && body.matches(frame.data(), w, h, result);
+                        if (result.face.width || result.shoulders)
+                            lastSubject = now;
+                    }
+                    // A disconnected illustration can itself be the largest mask in an empty room.
+                    if (!lastSubject || now - lastSubject > 1500)
+                    {
+                        result.mask.fill(0);
+                        body.reference.clear();
+                    }
+                    result.maskPixels = count();
+                    result.removedPixels = original - result.maskPixels;
+                }
+                result.micros = DWORD(std::chrono::duration_cast<std::chrono::microseconds>(
+                                          std::chrono::steady_clock::now() - start)
+                                          .count());
+                ++result.jobs;
                 if (find)
                     result.faceTick = now;
                 result.tick = now;
@@ -92,12 +132,16 @@ class Vision
 struct AiProcessor
 {
     AiConfig c;
+    StatsWriter stats;
     std::unique_ptr<Vision> worker;
     Prediction pred;
     Still background, cover;
     std::vector<BYTE> alpha, reduced, scratch, crop;
     std::vector<int> xs;
     ULONGLONG lastSeen = 0, lastTime = 0, lastMask = 0;
+    ULONGLONG lastDetection = 0, trackedAt = 0;
+    unsigned hits = 0;
+    FaceBox tracked;
     float centerX = .5f, centerY = .5f, scale = 1;
     HANDLE health = nullptr;
     ~AiProcessor()
@@ -128,7 +172,7 @@ struct AiProcessor
     }
     void configure(AiConfig next, int w, int h)
     {
-        bool mask = next.mode || next.away, face = next.zoom || next.light;
+        bool mask = next.mode != 0 || next.away, face = mask || next.zoom || next.light;
         if (worker && (!next.active() || !worker->matches(w, h, mask, face)))
         {
             worker.reset();
@@ -138,12 +182,14 @@ struct AiProcessor
                 health = nullptr;
             }
             pred = {};
+            tracked = {};
+            trackedAt = lastDetection = hits = 0;
             lastTime = lastMask = lastSeen = 0;
             centerX = centerY = .5f;
             scale = 1;
         }
         if (next.away != c.away)
-            lastSeen = 0;
+            lastSeen = lastDetection = hits = 0;
         if (!next.zoom)
         {
             centerX = centerY = .5f;
@@ -304,16 +350,58 @@ struct AiProcessor
     }
     bool absent(ULONGLONG now)
     {
-        if (!lastSeen || pred.person)
+        if (!lastSeen)
             lastSeen = now;
+        if (pred.faceTick && pred.faceTick != lastDetection)
+        {
+            lastDetection = pred.faceTick;
+            if (pred.face.width * pred.face.height >= .0025f)
+            {
+                hits = std::min(2u, hits + 1);
+                if (hits >= 2)
+                {
+                    lastSeen = now;
+                    tracked = pred.face;
+                    trackedAt = now;
+                }
+            }
+            else
+            {
+                hits = 0;
+                if (trackedAt && pred.shoulders && c.away && now - lastSeen < c.away * 1000ULL)
+                    lastSeen = now;
+            }
+        }
+        if (now - trackedAt > 500)
+            tracked = {};
         return c.away && now - lastSeen >= c.away * 1000ULL;
     }
     void process(BYTE *p, int w, int h, ULONGLONG now, bool previewOnly)
     {
         if (!worker)
             return;
-        bool valid = worker->update(p, now, pred) && pred.tick && now - pred.tick < 800;
+        bool ok = worker->update(p, now, pred);
+        bool valid = ok && pred.tick && now - pred.tick < 800;
         status(valid);
+        bool away = valid && absent(now) && !previewOnly;
+        DWORD flags = ok ? 0 : Failed;
+        if (ok && pred.jobs)
+        {
+            if (c.mode || c.away)
+                flags |= MaskLoaded;
+            if (pred.shoulders && !away)
+                flags |= BodyHeld;
+            if (pred.faceTick)
+                flags |= FaceLoaded;
+            if (tracked.width)
+                flags |= FaceFound;
+            if (away)
+                flags |= AutoCover;
+            if (valid)
+                flags |= Running;
+        }
+        stats.publish({pred.tick, flags, pred.jobs, pred.micros, DWORD(scale * 100 + .5f),
+                       pred.maskPixels, pred.removedPixels});
         if (!valid)
         {
             if (c.mode || (c.away && !previewOnly))
@@ -323,7 +411,7 @@ struct AiProcessor
             }
             return;
         }
-        if (absent(now) && !previewOnly)
+        if (away)
         {
             memcpy(p, cover.pixels.data(), cover.pixels.size());
             return;
@@ -332,10 +420,10 @@ struct AiProcessor
         lastTime = now;
         if (c.mode)
             composite(p, w, h);
-        if (c.light && pred.face.width)
-            illuminate(p, w, h, pred.face);
+        if (c.light && tracked.width)
+            illuminate(p, w, h, tracked);
         if (c.zoom)
-            frameFace(p, w, h, pred.face, dt);
+            frameFace(p, w, h, tracked, dt);
     }
 };
 } // namespace kiyo

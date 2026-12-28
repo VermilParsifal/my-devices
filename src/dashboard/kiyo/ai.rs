@@ -36,9 +36,20 @@ struct Wire {
     name: [u16; 260],
 }
 const _: () = assert!(size_of::<Wire>() == 568);
+#[repr(C)]
+#[derive(Default)]
+struct Stats {
+    age: u64,
+    flags: u32,
+    jobs: u32,
+    micros: u32,
+    zoom: u32,
+    mask_pixels: u32,
+    removed_pixels: u32,
+}
 unsafe extern "C" {
     fn kiyo_ai(data: *mut Wire, size: usize, op: i32) -> i32;
-    fn kiyo_ai_status() -> i32;
+    fn kiyo_ai_status(stats: *mut Stats, size: usize) -> i32;
 }
 impl Ai {
     fn wire(&self) -> Wire {
@@ -116,14 +127,50 @@ impl Ai {
         let old = self.clone();
         panel().show(ui, |ui| {
             ui.set_width(ui.available_width());
+            let mut stats = Stats::default();
+            let state = unsafe { kiyo_ai_status(&mut stats, size_of::<Stats>()) };
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(500));
             ui.horizontal_wrapped(|ui| {
                 ui.heading("Фон за человеком");
-                match unsafe { kiyo_ai_status() } {
+                match state {
                     1 => ui.colored_label(Color32::from_rgb(137, 215, 179), "CPU · активно"),
-                    -1 => ui.colored_label(SUN, "Ожидание модели"),
-                    _ => ui.weak("CPU"),
+                    2 => ui.weak("Загрузка моделей"),
+                    3 => ui.colored_label(SUN, "Нет свежих данных"),
+                    -2 => ui.colored_label(SUN, "Ошибка модели"),
+                    0 => ui.weak("ИИ не запущен"),
+                    _ => ui.weak("Статус недоступен"),
                 };
             });
+            if state == 1 {
+                ui.collapsing("Диагностика ИИ", |ui| {
+                    let active = |bit: u32| {
+                        if stats.flags & bit != 0 {
+                            "да"
+                        } else {
+                            "нет"
+                        }
+                    };
+                    ui.label(format!(
+                        "Сегментация · {}    Детектор лица · {}",
+                        active(1),
+                        active(2)
+                    ));
+                    let subject = match stats.flags {
+                        f if f & 8 != 0 => "Автозаставка",
+                        f if f & 64 != 0 => "Силуэт удерживается по плечам",
+                        f if f & 4 != 0 => "Лицо в кадре",
+                        _ => "Поиск лица",
+                    };
+                    ui.label(format!("{subject} · масштаб {}%", stats.zoom));
+                    ui.weak(format!(
+                        "Обновлений · {}    Последний расчёт · {:.1} мс    Давность · {} мс",
+                        stats.jobs,
+                        stats.micros as f32 / 1000.,
+                        stats.age
+                    ));
+                });
+            }
             ui.horizontal_wrapped(|ui| {
                 ui.selectable_value(&mut self.mode, 0, "Исходный");
                 ui.selectable_value(&mut self.mode, 1, "Размытие");
