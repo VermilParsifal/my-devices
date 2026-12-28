@@ -12,7 +12,7 @@ try {
     if($LASTEXITCODE){throw "Focus engine build failed"}
     foreach($task in @(
         'camera\source.cpp /MD /LD target\kiyo-focus.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib /Fe:target\kiyo-source.dll /link /IMPLIB:target\kiyo-source.lib /def:camera\source.def',
-        'camera\manage.cpp /Fe:target\manage-camera.exe',
+        'camera\manage.cpp src\kiyo_port.cpp cfgmgr32.lib /MT /Fe:target\manage-camera.exe',
         'camera\check.cpp /Fe:target\clients.exe',
         'camera\effects_test.cpp /Fe:target\effects_test.exe',
         'camera\local.cpp /Fe:target\local-camera.exe'

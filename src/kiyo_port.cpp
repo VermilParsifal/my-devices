@@ -131,7 +131,7 @@ static HRESULT switchCategory(const std::wstring &link)
     CM_Reenumerate_DevNode(parent, CM_REENUMERATE_NORMAL);
     return S_OK;
 }
-static HRESULT syncPort(const wchar_t *expected)
+static HRESULT syncPort(const wchar_t *expected, bool *transitioned = nullptr)
 {
     std::wstring path;
     bool hidden = false;
@@ -157,6 +157,8 @@ static HRESULT syncPort(const wchar_t *expected)
             return hr;
         if (hr == S_OK)
         {
+            if (transitioned)
+                *transitioned = true;
             const auto prefix = path.substr(0, path.find(L"#{") + 2);
             for (int i = 0; i < 24; ++i)
             {
@@ -180,6 +182,23 @@ static HRESULT syncPort(const wchar_t *expected)
     a.Reset();
     TRY(rebind(actual, false));
     return hidden ? S_OK : (keepVisible ? 2 : S_FALSE);
+}
+// The installer owns COM/MF startup. Use the same port checks, backup and
+// non-forced category transition as the running application.
+HRESULT setupKiyoPort(const wchar_t *expected, bool apply)
+{
+    std::wstring path;
+    bool sensor = false;
+    HRESULT hr = connected(path, sensor);
+    if (hr != S_OK || _wcsicmp(expected, path.c_str()))
+        return FAILED(hr) ? hr : E_PENDING;
+    if (!apply)
+        return sensor ? S_OK : S_FALSE;
+    bool transitioned = false;
+    hr = syncPort(expected, &transitioned);
+    // Once PnP has accepted the change we must retain the installed source,
+    // including on a delayed MF enumeration. The dashboard will retry.
+    return transitioned && FAILED(hr) ? 3 : hr;
 }
 extern "C" HRESULT kiyo_sync_port(const wchar_t *expected)
 {
