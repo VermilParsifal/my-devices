@@ -16,7 +16,7 @@ use windows_sys::core::w;
 
 use crate::microphone::{Action, Client};
 use crate::monitors::{Command, WHEEL_STEP};
-use crate::panel::WheelTarget;
+use crate::panel::{Icons, Item, WheelTarget};
 unsafe extern "C" {
     fn kiyo_watch(start: i32);
 }
@@ -28,7 +28,7 @@ pub(crate) const PAD_SETTINGS: u32 = WM_APP + 8;
 use crate::headset::audio::Change;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
-const SET_ENABLED: u32 = WM_APP + 2;
+const SET_ICONS: u32 = WM_APP + 2;
 const SHOW_WINDOW: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
 const DEVICE_TIMER: usize = 2;
@@ -77,7 +77,7 @@ impl Tray {
         mic: Client,
         mouse: crate::mouse::Shared,
         monitor_tx: Sender<Command>,
-        enabled: bool,
+        icons: Icons,
         shared: std::sync::Arc<gamepad::SharedState>,
     ) -> (Option<Self>, Receiver<Event>) {
         let (event_tx, event_rx) = mpsc::channel();
@@ -86,7 +86,7 @@ impl Tray {
             .name("notification-icon".into())
             .spawn(move || {
                 let window =
-                    create_window(context, event_tx, monitor_tx, enabled, shared, mic, mouse);
+                    create_window(context, event_tx, monitor_tx, icons, shared, mic, mouse);
                 let _ = window_tx.send(window as usize);
                 if window.is_null() {
                     return;
@@ -115,8 +115,8 @@ impl Tray {
         (tray, event_rx)
     }
 
-    pub fn set_enabled(&self, enabled: bool) {
-        unsafe { PostMessageW(self.window as HWND, SET_ENABLED, usize::from(enabled), 0) };
+    pub fn set_icons(&self, icons: Icons) {
+        unsafe { PostMessageW(self.window as HWND, SET_ICONS, icons.bits(), 0) };
     }
 }
 
@@ -148,8 +148,8 @@ struct State {
     event_tx: Sender<Event>,
     monitor_tx: Sender<Command>,
     taskbar_created: u32,
-    enabled: bool,
     added: bool,
+    next_install: std::time::Instant,
     hook: HHOOK,
     rect: Option<RECT>,
     shared: Option<std::sync::Arc<gamepad::SharedState>>,
@@ -172,7 +172,7 @@ fn create_window(
     context: Context,
     event_tx: Sender<Event>,
     monitor_tx: Sender<Command>,
-    enabled: bool,
+    icons: Icons,
     shared: std::sync::Arc<gamepad::SharedState>,
     mic: Client,
     mouse: crate::mouse::Shared,
@@ -205,6 +205,8 @@ fn create_window(
                 }
             }
         });
+        let mut panel = crate::panel::Panel::default();
+        panel.icons = icons;
         STATE.with(|cell| {
             *cell.borrow_mut() = Some(State {
                 mouse,
@@ -216,14 +218,14 @@ fn create_window(
                 event_tx,
                 monitor_tx,
                 taskbar_created,
-                enabled,
                 added: false,
+                next_install: std::time::Instant::now(),
                 hook: null_mut(),
                 rect: None,
                 watch: crate::battery::Watch::start(shared.clone()),
                 headset: Some(crate::headset::Watch::new()),
                 shared: Some(shared),
-                panel: Default::default(),
+                panel,
                 remainder: 0,
                 target: None,
                 volume_tx,
@@ -289,10 +291,28 @@ impl State {
     }
 
     fn install(&mut self, window: HWND) {
-        if !self.enabled || self.added {
-            self.report();
-            return;
+        let icons = self.panel.icons;
+        if icons.has(Item::Tray) && !self.added {
+            self.next_install = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            self.add_icon(window);
         }
+        if self.added || icons.any_panel() {
+            if self.hook.is_null() {
+                unsafe {
+                    self.hook = SetWindowsHookExW(
+                        WH_MOUSE_LL,
+                        Some(mouse_proc),
+                        GetModuleHandleW(null()),
+                        0,
+                    );
+                }
+            }
+            self.refresh_rect(window);
+        }
+        self.report();
+    }
+
+    fn add_icon(&mut self, window: HWND) {
         let mut data = icon_data(window);
         unsafe {
             let instance = GetModuleHandleW(null());
@@ -310,11 +330,8 @@ impl State {
             if self.added {
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
-                self.hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), instance, 0);
-                self.refresh_rect(window);
             }
         }
-        self.report();
     }
 
     fn remove(&mut self, window: HWND) {
@@ -331,10 +348,15 @@ impl State {
         self.hook = null_mut();
         self.rect = None;
         self.remainder = 0;
+        self.target = None;
     }
 
     fn refresh_rect(&mut self, window: HWND) {
         self.panel.refresh(window);
+        if !self.added {
+            self.rect = None;
+            return;
+        }
         let identifier = NOTIFYICONIDENTIFIER {
             cbSize: size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: window,
@@ -439,12 +461,15 @@ unsafe extern "system" fn window_proc(
             WM_CONTEXTMENU | WM_RBUTTONUP => popup(window),
             _ => {}
         },
-        SET_ENABLED => {
+        SET_ICONS => {
             with_state(|state| {
-                state.enabled = wparam != 0;
-                if !state.enabled {
+                let icons = Icons::from_bits(wparam);
+                if (state.added && !icons.has(Item::Tray)) || icons.bits() == 0 {
                     state.remove(window);
                 }
+                state.panel.icons = icons;
+                state.remainder = 0;
+                state.target = None;
                 state.install(window);
             });
         }
@@ -480,7 +505,7 @@ unsafe extern "system" fn window_proc(
                     .as_mut()
                     .and_then(crate::headset::Watch::sample);
                 let changed = state.panel.update_headset(level);
-                if state.added
+                if state.panel.icons.has(Item::Headset)
                     && level.is_some()
                     && (changed || state.audio_poll.elapsed() >= std::time::Duration::from_secs(2))
                 {
@@ -490,7 +515,12 @@ unsafe extern "system" fn window_proc(
                 if changed {
                     state.notify(Event::Headset(level));
                 }
-                if state.added {
+                if !state.added
+                    && state.panel.icons.has(Item::Tray)
+                    && std::time::Instant::now() >= state.next_install
+                {
+                    state.install(window);
+                } else if state.added || state.panel.icons.any_panel() {
                     if let Some(pad) = &state.shared {
                         state.panel.set_phase(pad.status.lock().unwrap().phase);
                     }
@@ -516,7 +546,7 @@ unsafe extern "system" fn window_proc(
         }
         WM_DISPLAYCHANGE => {
             with_state(|state| {
-                let _ = state.monitor_tx.send(Command::Refresh);
+                let _ = state.monitor_tx.send(Command::DisplayChanged);
             });
         }
         WM_WTSSESSION_CHANGE | WM_POWERBROADCAST
@@ -664,8 +694,8 @@ mod tests {
             event_tx,
             monitor_tx,
             taskbar_created: 0,
-            enabled: true,
             added: true,
+            next_install: std::time::Instant::now(),
             hook: null_mut(),
             rect: Some(RECT {
                 left: 20,

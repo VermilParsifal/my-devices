@@ -18,6 +18,64 @@ const CONTROL_WIDTH: i32 = 44;
 const PREVIEW_TIME: Duration = Duration::from_millis(800);
 const PREVIEW_TIMER: usize = 1;
 
+#[derive(Clone, Copy)]
+#[repr(u8)]
+pub enum Item {
+    // Bit positions are persisted in the user's tray-enabled file.
+    Gamepad = 0,
+    Mouse = 1,
+    Headset = 2,
+    Brightness = 3,
+    Mic = 4,
+    Camera = 5,
+    Tray = 6,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Icons(u8);
+
+impl Default for Icons {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl Icons {
+    const ALL: Self = Self(0x7f);
+    pub fn decode(value: &str) -> Self {
+        match value.trim() {
+            "0" => Self(0),
+            "1" => Self::ALL,
+            s => s
+                .strip_prefix("icons=")
+                .and_then(|s| s.parse::<u8>().ok())
+                .map(|bits| Self::from_bits(bits as usize))
+                .unwrap_or_default(),
+        }
+    }
+    pub fn encode(self) -> String {
+        format!("icons={}\n", self.0)
+    }
+    pub fn from_bits(bits: usize) -> Self {
+        Self(bits as u8 & Self::ALL.0)
+    }
+    pub fn bits(self) -> usize {
+        self.0.into()
+    }
+    pub fn has(self, item: Item) -> bool {
+        self.0 & (1 << item as u8) != 0
+    }
+    pub fn toggle(&mut self, item: Item) {
+        self.0 ^= 1 << item as u8;
+    }
+    pub fn panel_count(self) -> u32 {
+        (self.0 & !(1 << Item::Tray as u8)).count_ones()
+    }
+    pub fn any_panel(self) -> bool {
+        self.panel_count() > 0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelTarget {
     Volume,
@@ -34,13 +92,28 @@ struct Strip {
     mouse: Option<i32>,
     mouse_active: bool,
     headset: Option<i32>,
-    sun: i32,
-    mic: i32,
+    sun: Option<i32>,
+    mic: Option<i32>,
     camera: Option<i32>,
     width: i32,
 }
 impl Strip {
+    #[cfg(test)]
     fn new(pad: PadState, headset: bool, mouse: Link<Power>) -> Self {
+        Self::layout(pad, headset, mouse, 0, Icons::default())
+    }
+    fn layout(pad: PadState, headset: bool, mouse: Link<Power>, camera: i32, icons: Icons) -> Self {
+        let pad = if icons.has(Item::Gamepad) {
+            pad
+        } else {
+            PadState::Absent
+        };
+        let mouse = if icons.has(Item::Mouse) {
+            mouse
+        } else {
+            Link::Absent
+        };
+        let headset = headset && icons.has(Item::Headset);
         let mouse_left = Self::pad_width(pad);
         let start = mouse_left
             + match mouse {
@@ -48,17 +121,23 @@ impl Strip {
                 Link::Receiver => CONTROL_WIDTH,
                 Link::Active(_) => BATTERY_WIDTH,
             };
-        let sun = start + i32::from(headset) * BATTERY_WIDTH;
-        let mic = sun + CONTROL_WIDTH;
+        let mut width = start + i32::from(headset) * BATTERY_WIDTH;
+        let mut control = |visible: bool| {
+            visible.then(|| {
+                let left = width;
+                width += CONTROL_WIDTH;
+                left
+            })
+        };
         Self {
             pad,
             mouse: (mouse != Link::Absent).then_some(mouse_left),
             mouse_active: matches!(mouse, Link::Active(_)),
             headset: headset.then_some(start),
-            sun,
-            mic,
-            camera: None,
-            width: mic + CONTROL_WIDTH,
+            sun: control(icons.has(Item::Brightness)),
+            mic: control(icons.has(Item::Mic)),
+            camera: control(camera != 0 && icons.has(Item::Camera)),
+            width,
         }
     }
     fn pad_width(pad: PadState) -> i32 {
@@ -72,22 +151,22 @@ impl Strip {
         matches!(self.pad, PadState::Connected(_))
             && (0..self.scaled(Self::pad_width(self.pad), width)).contains(&x)
     }
-    fn with_camera(mut self, status: i32) -> Self {
-        if status != 0 {
-            self.camera = Some(self.width);
-            self.width += CONTROL_WIDTH;
-        }
-        self
-    }
     fn camera_hit(&self, x: i32, width: i32) -> bool {
-        self.camera
-            .is_some_and(|left| (self.scaled(left + 1, width)..width).contains(&x))
+        self.camera.is_some_and(|left| {
+            (self.scaled(left + i32::from(left > 0), width)..width).contains(&x)
+        })
     }
     fn current() -> Self {
-        Self::new(PAD.get(), HEADSET.get().is_some(), MOUSE.get()).with_camera(CAMERA.get())
+        Self::layout(
+            PAD.get(),
+            HEADSET.get().is_some(),
+            MOUSE.get(),
+            CAMERA.get(),
+            ICONS.get(),
+        )
     }
     fn scaled(&self, x: i32, width: i32) -> i32 {
-        (x * width + self.width / 2) / self.width
+        (x * width + self.width / 2) / self.width.max(1)
     }
     fn mouse_hit(&self, x: i32, width: i32) -> bool {
         self.mouse_active
@@ -99,15 +178,14 @@ impl Strip {
     }
     fn zone(&self, x: i32, width: i32) -> Option<WheelTarget> {
         let px = |n| self.scaled(n, width);
-        let start = |n| px(n + i32::from(n > 0));
-        if self
-            .headset
-            .is_some_and(|h| (start(h)..px(self.sun)).contains(&x))
-        {
+        let hit = |left: Option<i32>, size| {
+            left.is_some_and(|n| (px(n + i32::from(n > 0))..px(n + size)).contains(&x))
+        };
+        if hit(self.headset, BATTERY_WIDTH) {
             Some(WheelTarget::Volume)
-        } else if (start(self.sun)..px(self.mic)).contains(&x) {
+        } else if hit(self.sun, CONTROL_WIDTH) {
             Some(WheelTarget::Brightness)
-        } else if (start(self.mic)..px(self.mic + CONTROL_WIDTH)).contains(&x) {
+        } else if hit(self.mic, CONTROL_WIDTH) {
             Some(WheelTarget::Microphone)
         } else {
             None
@@ -116,6 +194,7 @@ impl Strip {
 }
 
 thread_local! {
+    static ICONS: Cell<Icons> = const { Cell::new(Icons::ALL) };
     static SUN_LEVEL:Cell<u32>=const{Cell::new(50)};
     static CAMERA:Cell<i32>=const{Cell::new(0)};
     static MOUSE:Cell<Link<Power>>=const{Cell::new(Link::Absent)};
@@ -130,6 +209,7 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Panel {
+    pub icons: Icons,
     mouse: Link<Power>,
     hwnd: HWND,
     sample: PadState,
@@ -211,6 +291,7 @@ impl Panel {
         MIC_PREVIEW.set(None);
         HEADSET.set(None);
         *self = Self {
+            icons: self.icons,
             mouse: self.mouse,
             sample: self.sample,
             headset: self.headset,
@@ -230,16 +311,30 @@ impl Panel {
                 self.remove();
                 return;
             };
-            let camera = kiyo_camera_status();
-            if CAMERA.replace(camera) != camera && !self.hwnd.is_null() {
-                InvalidateRect(self.hwnd, null(), 0);
-            }
+            let camera = if self.icons.has(Item::Camera) {
+                kiyo_camera_status()
+            } else {
+                0
+            };
+            let camera_changed = CAMERA.replace(camera) != camera;
             let dpi = GetDpiForWindow(bar) as i32;
-            let width = Strip::new(self.sample, self.headset.is_some(), self.mouse)
-                .with_camera(camera)
-                .width
-                * dpi
-                / 96;
+            let strip = Strip::layout(
+                self.sample,
+                self.headset.is_some(),
+                self.mouse,
+                camera,
+                self.icons,
+            );
+            let width = strip.width * dpi / 96;
+            if width == 0 {
+                if !self.hwnd.is_null() {
+                    self.remove();
+                }
+                return;
+            }
+            if ICONS.replace(self.icons) != self.icons || camera_changed {
+                self.update(self.sample);
+            }
             let height = (32 * dpi / 96).min(area.bottom - area.top);
             let x = edge.left - area.left - width - 4 * dpi / 96;
             let y = (area.bottom - area.top - height) / 2;
@@ -286,7 +381,7 @@ impl Panel {
                 self.update(self.sample);
             }
             let placement = (x, y, width, height);
-            if self.placement != Some(placement)
+            if (self.placement != Some(placement) || IsWindowVisible(self.hwnd) == 0)
                 && SetWindowPos(
                     self.hwnd,
                     HWND_TOP,
@@ -328,20 +423,35 @@ impl Panel {
             PAD.set(sample);
             MOUSE.set(self.mouse);
             HEADSET.set(self.headset);
-            let title = format!(
-                "8BitDo {} · Pulsar {} · HATOR {} · Яркость · Fifine Q6T",
-                match sample {
-                    PadState::Receiver => "Приёмник · нет связи".to_owned(),
-                    _ => label(sample.battery()),
-                },
-                match self.mouse {
+            let strip = Strip::current();
+            let mut parts = Vec::new();
+            match strip.pad {
+                PadState::Absent => (),
+                PadState::Receiver => parts.push("8BitDo · На док-станции".into()),
+                PadState::Connected(b) => parts.push(format!("8BitDo {}", label(b))),
+            }
+            if strip.mouse.is_some() {
+                let status = match self.mouse {
                     Link::Active(Power::ChargingWithoutLevel) => "Заряжается".into(),
                     Link::Active(Power::Level(b)) => label(Some(b)),
-                    Link::Receiver => "Виден приёмник".into(),
+                    Link::Receiver => "В режиме сна".into(),
                     Link::Absent => label(None),
-                },
-                label(self.headset)
-            );
+                };
+                parts.push(format!("Pulsar {status}"));
+            }
+            if strip.headset.is_some() {
+                parts.push(format!("HATOR {}", label(self.headset)));
+            }
+            if strip.sun.is_some() {
+                parts.push("Яркость".into());
+            }
+            if strip.mic.is_some() {
+                parts.push("Fifine Q6T".into());
+            }
+            if strip.camera.is_some() {
+                parts.push("Virtual Kiyo".into());
+            }
+            let title = parts.join(" · ");
             let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
             SetWindowTextW(self.hwnd, wide.as_ptr());
             InvalidateRect(self.hwnd, null(), 0);
@@ -746,7 +856,8 @@ fn paint(hwnd: HWND) {
             .mouse
             .into_iter()
             .chain(strip.headset)
-            .chain([strip.sun, strip.mic])
+            .chain(strip.sun)
+            .chain(strip.mic)
             .chain(strip.camera)
             .filter(|x| *x > 0)
         {
@@ -761,24 +872,26 @@ fn paint(hwnd: HWND) {
                 brush,
             );
         }
-        if let Some((v, _)) = brightness {
-            draw(
-                strip.sun + 1,
-                strip.mic,
-                14,
-                w!("Segoe UI Semibold"),
-                ICON,
-                &format!("{v}%"),
-            );
-        } else {
-            draw_icon(
-                dc,
-                PanelIcon::Sun,
-                px(strip.sun),
-                px(strip.mic) - px(strip.sun),
-                r.bottom,
-                px(20),
-            );
+        if let Some(left) = strip.sun {
+            if let Some((v, _)) = brightness {
+                draw(
+                    left + 1,
+                    left + CONTROL_WIDTH,
+                    14,
+                    w!("Segoe UI Semibold"),
+                    ICON,
+                    &format!("{v}%"),
+                );
+            } else {
+                draw_icon(
+                    dc,
+                    PanelIcon::Sun,
+                    px(left),
+                    px(left + CONTROL_WIDTH) - px(left),
+                    r.bottom,
+                    px(20),
+                );
+            }
         }
         if let Some(left) = strip.camera {
             let kind = if CAMERA.get() == 2 {
@@ -788,29 +901,31 @@ fn paint(hwnd: HWND) {
             };
             draw_icon(dc, kind, px(left), r.right - px(left), r.bottom, px(20));
         }
-        let color = match MIC.get() {
-            Some((false, _)) => ICON,
-            Some((true, _)) => MUTED_RED,
-            None => 0x88796c,
-        };
-        if let (Some((_, v)), Some(_)) = (MIC.get(), MIC_PREVIEW.get()) {
-            draw(
-                strip.mic + 1,
-                strip.mic + CONTROL_WIDTH,
-                14,
-                w!("Segoe UI Semibold"),
-                ICON,
-                &format!("{v}%"),
-            );
-        } else {
-            draw(
-                strip.mic + 1,
-                strip.mic + CONTROL_WIDTH,
-                17,
-                w!("Segoe MDL2 Assets"),
-                color,
-                "\u{e720}",
-            );
+        if let Some(left) = strip.mic {
+            let color = match MIC.get() {
+                Some((false, _)) => ICON,
+                Some((true, _)) => MUTED_RED,
+                None => 0x88796c,
+            };
+            if let (Some((_, v)), Some(_)) = (MIC.get(), MIC_PREVIEW.get()) {
+                draw(
+                    left + 1,
+                    left + CONTROL_WIDTH,
+                    14,
+                    w!("Segoe UI Semibold"),
+                    ICON,
+                    &format!("{v}%"),
+                );
+            } else {
+                draw(
+                    left + 1,
+                    left + CONTROL_WIDTH,
+                    17,
+                    w!("Segoe MDL2 Assets"),
+                    color,
+                    "\u{e720}",
+                );
+            }
         }
         RestoreDC(dc, saved);
         EndPaint(hwnd, &ps);
@@ -963,6 +1078,27 @@ fn taskbar_hit_test() {
             }
         }
     }
+    // The notification-area icon is independent of the taskbar strip.
+    panel.icons = Icons::decode("0");
+    panel.refresh(null_mut());
+    assert!(panel.hwnd.is_null());
+    for (item, target) in [
+        (Item::Brightness, WheelTarget::Brightness),
+        (Item::Mic, WheelTarget::Microphone),
+        (Item::Headset, WheelTarget::Volume),
+    ] {
+        panel.icons.toggle(item);
+        panel.refresh(null_mut());
+        unsafe { UpdateWindow(panel.hwnd) };
+        let r = bounds(panel.hwnd).unwrap();
+        assert_eq!(r.right, rect.right);
+        let point = POINT {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        assert_eq!(panel.wheel_target(point), Some(target));
+        panel.icons.toggle(item);
+    }
     panel.remove();
     assert_eq!(
         hit,
@@ -1024,7 +1160,7 @@ fn mouse_sleep_wake_and_removal() {
                 let strip = Strip::new(pad, headset, state);
                 assert_eq!(strip.width, base.width + extra);
                 assert_eq!(strip.headset, base.headset.map(|x| x + extra));
-                assert_eq!(strip.sun, base.sun + extra);
+                assert_eq!(strip.sun, base.sun.map(|x| x + extra));
                 if let Some(x) = strip.mouse {
                     for scale in [1, 2] {
                         let center = (x + 22) * scale;
@@ -1037,6 +1173,61 @@ fn mouse_sleep_wake_and_removal() {
         }
     }
 }
+#[test]
+fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
+    assert_eq!(Icons::decode("0\n").bits(), 0);
+    assert_eq!(Icons::decode("1\n"), Icons::default());
+    for bits in 0..=127 {
+        let icons = Icons::from_bits(bits);
+        assert_eq!(Icons::decode(&icons.encode()), icons);
+        let strip = Strip::layout(
+            test_pad(),
+            true,
+            Link::Active(Power::ChargingWithoutLevel),
+            1,
+            icons,
+        );
+        for scale in [1., 1.25, 1.5, 2.] {
+            let width = (strip.width as f32 * scale) as i32;
+            let mut offset = 0;
+            for (item, size, zone) in [
+                (Item::Gamepad, BATTERY_WIDTH, None),
+                (Item::Mouse, BATTERY_WIDTH, None),
+                (Item::Headset, BATTERY_WIDTH, Some(WheelTarget::Volume)),
+                (
+                    Item::Brightness,
+                    CONTROL_WIDTH,
+                    Some(WheelTarget::Brightness),
+                ),
+                (Item::Mic, CONTROL_WIDTH, Some(WheelTarget::Microphone)),
+                (Item::Camera, CONTROL_WIDTH, None),
+            ] {
+                if !icons.has(item) {
+                    continue;
+                }
+                if offset > 0 {
+                    let divider = strip.scaled(offset, width);
+                    assert_eq!(strip.zone(divider, width), None);
+                    assert!(!strip.mouse_hit(divider, width) && !strip.camera_hit(divider, width));
+                }
+                let x = strip.scaled(offset + size / 2, width);
+                assert_eq!(strip.zone(x, width), zone);
+                assert_eq!(strip.pad_hit(x, width), matches!(item, Item::Gamepad));
+                assert_eq!(strip.mouse_hit(x, width), matches!(item, Item::Mouse));
+                assert_eq!(strip.camera_hit(x, width), matches!(item, Item::Camera));
+                offset += size;
+            }
+            assert_eq!(offset, strip.width);
+        }
+        let idle = Strip::layout(PadState::Absent, false, Link::Absent, 0, icons);
+        assert_eq!(
+            idle.width,
+            CONTROL_WIDTH
+                * (i32::from(icons.has(Item::Brightness)) + i32::from(icons.has(Item::Mic)))
+        );
+    }
+}
+
 #[test]
 fn compact_zones() {
     use WheelTarget::*;
@@ -1126,7 +1317,7 @@ fn independent_level_timeouts() {
 
 #[test]
 fn camera_is_click_only_and_does_not_steal_mic_wheel() {
-    let strip = Strip::new(PadState::Absent, false, Link::Absent).with_camera(2);
+    let strip = Strip::layout(PadState::Absent, false, Link::Absent, 2, Icons::default());
     for width in [strip.width, strip.width * 2] {
         assert!(strip.camera_hit(width - 1, width));
         assert_eq!(strip.zone(width - 1, width), None);

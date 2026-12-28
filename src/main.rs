@@ -10,6 +10,7 @@ mod microphone;
 mod monitors;
 mod mouse;
 mod panel;
+mod recovery;
 mod tray;
 
 use eframe::egui::{IconData, ViewportBuilder};
@@ -17,7 +18,11 @@ use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastE
 use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::core::w;
 
-fn main() -> eframe::Result {
+fn main() -> std::process::ExitCode {
+    recovery::run(dashboard)
+}
+
+fn dashboard() -> eframe::Result {
     let instance = unsafe { CreateMutexW(std::ptr::null(), 0, w!("Local\\my-devices-dashboard")) };
     if !instance.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         tray::show_running_instance();

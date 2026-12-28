@@ -23,7 +23,7 @@ pub enum Kind {
     Disk,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub enum Presence {
     #[default]
     Unknown,

@@ -12,6 +12,7 @@ use crate::devices::{DEVICES, Device, Kind, Presence};
 use crate::monitors::{
     self, Command, DISPLAY_LABELS, DISPLAY_NAMES, Placement, Snapshot, WHEEL_STEP,
 };
+use crate::panel::{Icons, Item};
 use crate::tray::{Event, Tray};
 mod fifine;
 mod headphones;
@@ -62,7 +63,7 @@ pub struct Dashboard {
     dragging: [bool; 4],
     tray: Option<Tray>,
     events: Receiver<Event>,
-    tray_requested: bool,
+    icons: Icons,
     tray_visible: bool,
     tray_wheel: bool,
     hidden: bool,
@@ -74,9 +75,10 @@ impl Dashboard {
     pub fn new(context: &Context) -> Self {
         configure_theme(context);
         let (monitor_tx, updates) = monitors::start(context.clone());
-        let tray_requested = preference_path()
+        let icons = preference_path()
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .is_none_or(|value| value.trim() != "0");
+            .map(|value| Icons::decode(&value))
+            .unwrap_or_default();
         let gamepad = gamepad::Gamepad::new();
         let mic = microphone::Client::start(context.clone());
         let mouse = pulsar::Editor::new(context.clone());
@@ -85,7 +87,7 @@ impl Dashboard {
             mic.clone(),
             mouse.client.shared.clone(),
             monitor_tx.clone(),
-            tray_requested,
+            icons,
             gamepad.shared.clone(),
         );
         let mut app = Self {
@@ -108,7 +110,7 @@ impl Dashboard {
             dragging: [false; 4],
             tray,
             events,
-            tray_requested,
+            icons,
             tray_visible: false,
             tray_wheel: false,
             hidden: false,
@@ -318,46 +320,22 @@ impl Dashboard {
 
     fn tray_row(&mut self, ui: &mut Ui) {
         panel().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
-                sun(ui.painter(), rect.center(), 5.0, SUN);
-                ui.vertical(|ui| {
-                    ui.label(
-                        RichText::new("Панель задач · Устройства и яркость")
-                            .strong()
-                            .color(TEXT),
-                    );
-                    let note = match (self.tray_requested, self.tray_visible, self.tray_wheel) {
-                        (false, _, _) => "Плашка и значок выключены",
-                        (true, true, true) => {
-                            "Клик по наушникам или микрофону переключает звук, по солнцу — 0% или 100%. Колесо регулирует уровень."
-                        }
-                        (true, true, false) => "Значок активен. Колесо недоступно в этой сессии",
-                        (true, false, _) => "Значок пока недоступен",
-                    };
-                    ui.label(RichText::new(note).size(12.0).color(MUTED));
-                });
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .add_enabled(
-                            self.tray.is_some(),
-                            egui::Checkbox::new(&mut self.tray_requested, "Показывать"),
-                        )
-                        .on_hover_text(
-                            "Секции геймпада, мыши и гарнитуры скрываются, когда нет свежих данных о заряде.",
-                        )
-                        .changed()
-                    {
-                        if let Some(tray) = &self.tray {
-                            tray.set_enabled(self.tray_requested);
-                        }
-                        self.preference_error = save_preference(self.tray_requested).is_err();
-                    }
-                });
-            });
+            let before = self.icons;
+            ui.add_enabled_ui(self.tray.is_some(), |ui| icon_menu(ui, &mut self.icons));
+            if before != self.icons
+                && let Some(tray) = &self.tray
+            {
+                tray.set_icons(self.icons);
+                self.preference_error = save_preference(self.icons).is_err();
+            }
+            if self.icons.has(Item::Tray) && !self.tray_visible {
+                ui.colored_label(SUN, "Значок в трее пока недоступен");
+            } else if self.icons.bits() != 0 && !self.tray_wheel {
+                ui.colored_label(SUN, "Колесо недоступно в этой сессии");
+            }
             if self.preference_error {
                 ui.label(
-                    RichText::new("Не удалось сохранить настройку значка")
+                    RichText::new("Не удалось сохранить выбор значков")
                         .size(12.0)
                         .color(SUN),
                 );
@@ -501,7 +479,7 @@ impl eframe::App for Dashboard {
         }
         if !was_hidden
             && !self.quitting
-            && self.tray_requested
+            && self.icons.has(Item::Tray)
             && self.tray_visible
             && context.input(|input| input.viewport().close_requested())
         {
@@ -1178,15 +1156,184 @@ fn preference_path() -> Option<PathBuf> {
     )
 }
 
-fn save_preference(enabled: bool) -> std::io::Result<()> {
+fn save_preference(icons: Icons) -> std::io::Result<()> {
     let path =
         preference_path().ok_or_else(|| std::io::Error::other("LOCALAPPDATA not available"))?;
     std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(path, if enabled { "1\n" } else { "0\n" })
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, icons.encode())?;
+    std::fs::rename(tmp, path)
+}
+
+fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
+    let id = ui.make_persistent_id("taskbar-icons");
+    let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
+    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(id, open));
+    }
+    let accent = if response.hovered() || open {
+        SUN
+    } else {
+        MUTED
+    };
+    let p = ui.painter();
+    sun(p, r.left_center() + vec2(14., 0.), 5., SUN);
+    p.text(
+        r.min + vec2(36., 0.),
+        Align2::LEFT_TOP,
+        "Панель задач · Устройства и яркость",
+        FontId::proportional(14.),
+        TEXT,
+    );
+    let count = icons.panel_count();
+    let note = if count == 0 {
+        "Все значки на плашке скрыты".into()
+    } else {
+        format!("Выбрано значков на плашке · {count} из 6")
+    };
+    p.text(
+        r.min + vec2(36., 21.),
+        Align2::LEFT_TOP,
+        note,
+        FontId::proportional(12.),
+        MUTED,
+    );
+    let arrow = r.right_center() - vec2(12., 0.);
+    p.text(
+        arrow - vec2(16., 0.),
+        Align2::RIGHT_CENTER,
+        if open {
+            "Свернуть"
+        } else {
+            "Настроить"
+        },
+        FontId::proportional(13.),
+        accent,
+    );
+    let dy = if open { -2.5 } else { 2.5 };
+    for x in [-5., 5.] {
+        p.line_segment(
+            [arrow + vec2(x, -dy), arrow + vec2(0., dy)],
+            Stroke::new(1.5, accent),
+        );
+    }
+    if !open {
+        return;
+    }
+    ui.separator();
+    let items = [
+        (
+            Item::Gamepad,
+            "Геймпад",
+            "Заряд и настройки 8BitDo. На доке остаётся значок без процентов.",
+        ),
+        (
+            Item::Mouse,
+            "Мышь",
+            "Заряд Pulsar. Клик применяет выбранную ступень DPI.",
+        ),
+        (
+            Item::Headset,
+            "Наушники",
+            "Заряд HATOR. Колесо меняет громкость, клик переключает звук.",
+        ),
+        (
+            Item::Brightness,
+            "Яркость",
+            "Колесо меняет яркость мониторов, клик переключает 0% и 100%.",
+        ),
+        (
+            Item::Mic,
+            "Микрофон",
+            "Колесо меняет уровень Fifine, клик переключает звук.",
+        ),
+        (
+            Item::Camera,
+            "Камера",
+            "Появляется, когда приложение использует Virtual Kiyo. Клик переключает заставку.",
+        ),
+    ];
+    let columns = if ui.available_width() >= 780. { 6 } else { 3 };
+    for row in items.chunks(columns) {
+        ui.columns(columns, |cols| {
+            for (col, &(item, label, tip)) in cols.iter_mut().zip(row) {
+                let mut checked = icons.has(item);
+                if col
+                    .checkbox(&mut checked, label)
+                    .on_hover_text(tip)
+                    .changed()
+                {
+                    icons.toggle(item);
+                }
+            }
+        });
+    }
+    ui.separator();
+    let mut tray = icons.has(Item::Tray);
+    if ui.checkbox(&mut tray, "Значок приложения в трее").changed() {
+        icons.toggle(Item::Tray);
+    }
+    ui.label(
+        RichText::new(if tray {
+            "При закрытии окна приложение свернётся в трей."
+        } else {
+            "Без значка в трее закрытие окна завершит приложение."
+        })
+        .size(12.)
+        .color(MUTED),
+    );
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn icon_menu_expands_and_changes_one_icon_at_a_time() {
+        for width in [440., 1040.] {
+            let ctx = Context::default();
+            configure_theme(&ctx);
+            let mut icons = Icons::default();
+            let mut height = 0.;
+            let mut click = |pos: Pos2| {
+                for pressed in [None, Some(true), Some(false)] {
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 280.))),
+                        ..Default::default()
+                    };
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    if let Some(pressed) = pressed {
+                        input.events.push(egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                    }
+                    let mut output = ctx.run_ui(input, |ui| {
+                        icon_menu(ui, &mut icons);
+                        assert!(ui.min_rect().width() <= width + 1.);
+                        height = ui.min_rect().height();
+                    });
+                    output.textures_delta.clear();
+                }
+                (height, icons)
+            };
+            let head = pos2(width - 16., 20.);
+            let (expanded, initial) = click(head);
+            assert!(expanded > 90.);
+            assert_eq!(initial, Icons::default());
+            let (_, selected) = click(pos2(9., 60.));
+            let mut expected = Icons::default();
+            expected.toggle(Item::Gamepad);
+            assert_eq!(selected, expected);
+            let (collapsed, selected) = click(head);
+            assert!(collapsed < 50.);
+            assert_eq!(selected, expected);
+        }
+    }
+
     #[test]
     fn interactive_device_cards_open_settings() {
         for (index, expected) in [(1, true), (2, true), (3, true), (4, true), (0, false)] {

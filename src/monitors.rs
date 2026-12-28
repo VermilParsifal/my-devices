@@ -53,6 +53,7 @@ pub struct Placement {
 pub enum Command {
     Devices,
     Refresh,
+    DisplayChanged,
     Set { slot: usize, percent: u32 },
     Step(i32, Option<Sender<u32>>),
     Toggle(Sender<u32>),
@@ -75,12 +76,49 @@ pub fn panel_level() -> u32 {
     PANEL_LEVEL.load(Ordering::Relaxed)
 }
 
+// DDC can become ready several seconds after Windows publishes a new desktop.
+// Retry reads only. Never replay slider, toggle or wheel commands after a reset.
+const RETRY_SECS: [u64; 3] = [2, 5, 10];
+
+fn incomplete(screens: &[Screen; DISPLAY_COUNT]) -> bool {
+    screens[..3]
+        .iter()
+        .any(|s| s.connected && s.physical.is_none())
+        || !screens.iter().any(|s| s.connected)
+}
+
+#[test]
+fn ddc_retries_during_reset_but_not_for_a_tv_without_brightness() {
+    let mut screens: [Screen; DISPLAY_COUNT] = Default::default();
+    assert!(incomplete(&screens));
+    screens[3].connected = true;
+    assert!(!incomplete(&screens));
+    screens[0].connected = true;
+    assert!(incomplete(&screens));
+}
+
 fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapshot>) {
     let mut displays = [(); DISPLAY_COUNT].map(|()| Screen::default());
     let mut layout = Vec::new();
     let mut presence = Vec::new();
     let mut last_scan = Instant::now();
-    while let Ok(first) = commands.recv() {
+    let mut retry_at: Option<Instant> = None;
+    let mut retry = 0;
+    loop {
+        let first = if let Some(at) = retry_at {
+            match commands.recv_timeout(at.saturating_duration_since(Instant::now())) {
+                Ok(command) => command,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    retry += 1;
+                    Command::Refresh
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        } else if let Ok(command) = commands.recv() {
+            command
+        } else {
+            break;
+        };
         let mut batch = vec![first];
         let deadline = Instant::now() + Duration::from_millis(45);
         while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
@@ -90,13 +128,18 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
             }
         }
 
-        let refresh = batch
-            .iter()
-            .any(|command| matches!(command, Command::Refresh));
+        let changed = batch.iter().any(|c| matches!(c, Command::DisplayChanged));
+        let refresh = changed
+            || batch
+                .iter()
+                .any(|command| matches!(command, Command::Refresh));
         let wheel_on_old_snapshot = last_scan.elapsed() >= Duration::from_secs(20)
             && batch
                 .iter()
                 .any(|command| matches!(command, Command::Step(..) | Command::Toggle(_)));
+        if changed || retry_at.is_none() {
+            retry = 0;
+        }
         if refresh || wheel_on_old_snapshot {
             (displays, layout) = discover();
             presence = devices::scan();
@@ -124,13 +167,19 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
                     let primary = layout.iter().find(|p| p.primary).and_then(|p| p.slot);
                     toggle_brightness(&mut desired, primary);
                 }
-                Command::Refresh | Command::Devices => {}
+                Command::Refresh | Command::DisplayChanged | Command::Devices => {}
             }
         }
         for (display, value) in displays.iter_mut().zip(desired) {
             if let Some(percent) = value {
                 display.set(percent);
             }
+        }
+        if refresh || wheel_on_old_snapshot {
+            retry_at = RETRY_SECS
+                .get(retry)
+                .filter(|_| changed || incomplete(&displays))
+                .map(|&s| Instant::now() + Duration::from_secs(s));
         }
         let update = Snapshot {
             displays: displays.each_ref().map(Screen::snapshot),
@@ -346,4 +395,24 @@ fn feedback_uses_primary_then_first_available_monitor() {
     assert_eq!(s.panel_brightness(), Some(35));
     s.displays[0].brightness = None;
     assert_eq!(s.panel_brightness(), None);
+}
+
+#[test]
+#[ignore = "reads the current desktop, DDC brightness and device presence without writing"]
+fn live_discovery() {
+    let (screens, layout) = discover();
+    for p in &layout {
+        println!(
+            "{} {:?} primary={} {:?}",
+            p.source,
+            p.bounds,
+            p.primary,
+            p.slot
+                .map(|i| (DISPLAY_NAMES[i], screens[i].percent(), screens[i].error))
+        );
+    }
+    for (device, presence) in devices::DEVICES.iter().zip(devices::scan()) {
+        println!("{} {presence:?}", device.name);
+    }
+    assert!(!incomplete(&screens));
 }
