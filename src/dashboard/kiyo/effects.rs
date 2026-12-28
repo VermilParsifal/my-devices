@@ -239,7 +239,7 @@ impl CameraPage {
     }
     pub(super) fn effect_tabs(&mut self, ui: &mut Ui) -> bool {
         ui.horizontal_wrapped(|ui| {
-            for (i, label) in ["Камера", "Фильтры", "Кадрирование", "Фон"]
+            for (i, label) in ["Камера", "Фильтры", "Кадрирование", "Фон", "ИИ"]
                 .iter()
                 .enumerate()
             {
@@ -252,6 +252,7 @@ impl CameraPage {
         fx.toggle(ui, BYPASS, "Отключить обработку во всех приложениях");
         ui.add_space(6.);
         match self.tab {
+            4 => self.ai.show(ui, &mut self.library, &mut self.error),
             1 => {
                 ui.horizontal_wrapped(|ui| {
                     for (i, name) in ["Свет и цвет", "RGB и LUT", "Детали"].iter().enumerate()

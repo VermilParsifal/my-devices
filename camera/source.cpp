@@ -2,6 +2,7 @@
 #include "effects.h"
 #include "compare.h"
 #include "cover.h"
+#include "ai/process.h"
 #include <ks.h>
 #include <ksmedia.h>
 #include "autofocus.h"
@@ -225,6 +226,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
         for (auto &slot : slots)
             slot.Reset();
         processor = {};
+        ai.reset();
         nextCheck = 0;
         // The reader can call back during teardown.
         lock.unlock();
@@ -312,6 +314,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
     DWORD effects = 0;
     kiyo::AutoFocus autofocus;
     kiyo::Processor processor;
+    std::unique_ptr<kiyo::AiProcessor> ai;
     kiyo::Still still;
     kiyo::Publisher compare, preview;
     bool masked = false;
@@ -455,6 +458,13 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                     if (!kiyo::load(setting))
                         setting = {};
                     processor.configure(setting);
+                    kiyo::AiConfig config;
+                    if (!setting[kiyo::Bypass] && SUCCEEDED(kiyo::readAi(config)) && config.active())
+                    {
+                        if (!ai) ai = std::make_unique<kiyo::AiProcessor>();
+                        ai->configure(config, width, height);
+                    }
+                    else ai.reset();
                     compare.refresh();
                     nextCheck = lastFrame + 100;
                 }
@@ -465,7 +475,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                     still = {};
                 }
                 const bool focus = autofocus.due(lastFrame);
-                if (focus || masked || effects || processor.c.active() || !compare.key.empty())
+                if (focus || masked || effects || ai || processor.c.active() || !compare.key.empty())
                 {
                     BYTE *pixels = nullptr;
                     DWORD size = 0;
@@ -481,6 +491,7 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                             autofocus.frame(pixels, width, height, lastFrame);
                         compare.send(pixels, width, height);
                         processor.process(pixels, width, height, effects);
+                        if (ai) ai->process(pixels, width, height, lastFrame, masked);
                         if (masked)
                             preview.send(pixels, width, height);
                     }

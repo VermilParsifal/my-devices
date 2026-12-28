@@ -46,7 +46,7 @@ if (Test-Path -LiteralPath $camera) {
 $output = [ordered]@{}
 if (Test-Path -LiteralPath $key) {
     $reg = Get-Item -LiteralPath $key
-    foreach ($name in 'Output','EffectsV1','Cover','CoverActive') {
+    foreach ($name in 'Output','EffectsV1','Cover','CoverActive','AiV1') {
         $value = $reg.GetValue($name)
         if ($null -eq $value) { continue }
         if ($value -is [byte[]]) { $value = [Convert]::ToBase64String($value) }
@@ -59,10 +59,17 @@ if ($output.Cover) {
     $wire = [Convert]::FromBase64String($output.Cover)
     $used[([guid]::new([byte[]]$wire[0..15])).ToString('B')] = $true
 }
+if ($output.AiV1) {
+    $ai = [Convert]::FromBase64String($output.AiV1)
+    $used[([guid]::new([byte[]]$ai[32..47])).ToString('B')] = $true
+}
 if ($items['settings/Kiyo/profiles.json']) {
     foreach ($profile in (Get-Content -Raw -Encoding UTF8 -LiteralPath $items['settings/Kiyo/profiles.json'] | ConvertFrom-Json)) {
         if ($profile.cover.id.Count -eq 16) {
             $used[([guid]::new([byte[]]$profile.cover.id)).ToString('B')] = $true
+        }
+        if ($profile.ai.background.id.Count -eq 16) {
+            $used[([guid]::new([byte[]]$profile.ai.background.id)).ToString('B')] = $true
         }
     }
 }

@@ -37,6 +37,13 @@ unsafe extern "C" {
 }
 
 impl Cover {
+    pub(super) fn available(&self) -> bool {
+        self.id != [0; 16]
+            && self
+                .runtime()
+                .and_then(fs::metadata)
+                .is_ok_and(|m| m.len() == 3110400)
+    }
     fn key(&self) -> String {
         // The wire contains the native little-endian Windows GUID.
         let guid = windows::core::GUID::from_values(

@@ -1,4 +1,5 @@
 use super::*;
+mod ai;
 mod cover;
 mod cube;
 mod driver;
@@ -23,6 +24,7 @@ pub(super) struct CameraPage {
     tab: usize,
     filter_tab: usize,
     effects: effects::Effects,
+    ai: ai::Ai,
     cover: cover::Cover,
     comparison: Option<effects::Compare>,
     received: Option<Instant>,
@@ -239,6 +241,10 @@ impl CameraPage {
             self.output = Some(unsafe { driver::kiyo_output() });
             self.shared = true;
             self.effects = effects::Effects::load();
+            match ai::Ai::read() {
+                Ok(v) => self.ai = v,
+                Err(e) => self.error = Some(e),
+            }
             match cover::Cover::read(false) {
                 Ok(Some(c)) => self.cover = c,
                 Err(e) => self.error = Some(e),

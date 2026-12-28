@@ -1,6 +1,7 @@
 #include "../camera/common.h"
 #include "../camera/effects.h"
 #include "../camera/cover.h"
+#include "../camera/ai/config.h"
 #include <wincodec.h>
 #include <commdlg.h>
 #include <sddl.h>
@@ -128,6 +129,22 @@ extern "C" HRESULT kiyo_toggle_cover()
     DWORD v = !covered();
     return HRESULT_FROM_WIN32(
         RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"CoverActive", REG_DWORD, &v, sizeof(v)));
+}
+extern "C" HRESULT kiyo_ai(AiConfig *c, size_t n, int op)
+{
+    if (!c || n != sizeof(AiConfig)) return E_INVALIDARG;
+    if (!op) return readAi(*c);
+    if (!c->valid()) return E_INVALIDARG;
+    if (op == 2) return S_OK;
+    return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"AiV1", REG_BINARY, c, DWORD(n)));
+}
+extern "C" int kiyo_ai_status()
+{
+    auto event = OpenEventW(SYNCHRONIZE, FALSE, LR"(Global\MyDevicesKiyoAI-0E03)");
+    if (!event) return 0;
+    auto status = WaitForSingleObject(event,0);
+    CloseHandle(event);
+    return status == WAIT_OBJECT_0 ? 1 : -1;
 }
 extern "C" HRESULT kiyo_cover(Cover *c, size_t n, int write)
 {

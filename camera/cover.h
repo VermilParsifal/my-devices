@@ -56,7 +56,10 @@ struct Still
             available = false;
             return;
         }
-        auto next = selectedCover().id;
+        load(w, h, selectedCover().id);
+    }
+    void load(int w, int h, GUID next)
+    {
         const size_t size = w * h * 3 / 2;
         if (next == current && pixels.size() == size)
             return;

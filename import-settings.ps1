@@ -74,6 +74,16 @@ function Read-DeviceSettings([string]$Archive) {
                 if ($guid -ne [guid]::Empty -and !$files.ContainsKey("covers/{$guid}.nv12")) {throw 'Missing cover'}
             }
             'EffectsV1' { $v=[Convert]::FromBase64String($p.Value); if ($v.Length -ne 15000 -or [BitConverter]::ToUInt32($v,0) -ne 1) {throw 'Invalid effects'} }
+            'AiV1' {
+                $v=[Convert]::FromBase64String($p.Value)
+                if ($v.Length -ne 568 -or $v[566] -or $v[567] -or [BitConverter]::ToUInt32($v,0) -ne 1) {throw 'Invalid AI settings'}
+                $limits=1,3,100,16777215,100,100,100,60
+                foreach ($i in 1..7) {
+                    if ([BitConverter]::ToUInt32($v,4*$i) -gt $limits[$i]) {throw 'Invalid AI parameter'}
+                }
+                $guid=[guid]::new([byte[]]$v[32..47])
+                if (($guid -ne [guid]::Empty -or $v[4] -eq 2) -and !$files.ContainsKey("covers/{$guid}.nv12")) {throw 'Missing AI background'}
+            }
             default { throw 'Unexpected camera setting' }
         }
         $values[$p.Name]=$v
@@ -120,7 +130,7 @@ function Install-DeviceSettings($Bundle,[string]$Root,[string]$Camera,[string]$K
                 $undo[$dest]=$old
             } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
         }
-        foreach ($name in 'EffectsV1','Output','Cover','CoverActive') {
+        foreach ($name in 'EffectsV1','Output','Cover','AiV1','CoverActive') {
             if (!$Bundle.Values.ContainsKey($name)) {continue}
             $prior[$name]=$reg.GetValue($name)
             $reg.SetValue($name,$Bundle.Values[$name])

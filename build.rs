@@ -14,6 +14,7 @@ fn main() {
     println!("cargo:rerun-if-changed=camera/binding.h");
     println!("cargo:rerun-if-changed=src/kiyo_cover.cpp");
     println!("cargo:rerun-if-changed=camera/cover.h");
+    println!("cargo:rerun-if-changed=camera/ai/config.h");
     cc::Build::new()
         .cpp(true)
         .file("src/kiyo.cpp")

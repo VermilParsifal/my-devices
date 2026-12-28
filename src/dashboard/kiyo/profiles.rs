@@ -11,6 +11,8 @@ struct Profile {
     #[serde(default)]
     effects: effects::Effects,
     #[serde(default)]
+    ai: ai::Ai,
+    #[serde(default)]
     cover: cover::Cover,
     values: [Option<Setting>; 19],
     mirror: bool,
@@ -27,6 +29,11 @@ impl Profile {
         Some(Self {
             name,
             device: page.device.clone()?,
+            ai: if page.shared {
+                page.ai.clone()
+            } else {
+                Default::default()
+            },
             mode: if page.shared {
                 page.output_mode(page.output?)?
             } else {
@@ -74,6 +81,7 @@ impl Profile {
             mode,
             output,
             effects: Default::default(),
+            ai: Default::default(),
             cover: Default::default(),
             mirror: false,
             values: page.controls.map(|ctrl| {
@@ -98,6 +106,7 @@ impl Profile {
             && (if page.shared {
                 self.output == page.output
                     && self.effects == page.effects
+                    && self.ai == page.ai
                     && self.cover == page.cover
             } else {
                 page.mode.is_some_and(|m| m.same(self.mode))
@@ -126,6 +135,7 @@ impl Profile {
         }
         if page.shared {
             self.effects.persist(true)?;
+            self.ai.persist(true)?;
         }
         let mut changes = vec![];
         // Zoom before horizontal and vertical crop.
@@ -217,6 +227,7 @@ impl Library {
         if let Ok(Some(current)) = cover::Cover::read(false) {
             for p in previous {
                 self.release(&p.cover, &current);
+                self.release(&p.ai.background, &current);
             }
         }
         Ok(())
@@ -225,14 +236,20 @@ impl Library {
         self.loaded
             && old.id != [0; 16]
             && old.id != current.id
-            && !self.list.iter().any(|p| p.cover.id == old.id)
+            && !self
+                .list
+                .iter()
+                .any(|p| p.cover.id == old.id || p.ai.background.id == old.id)
     }
-    fn release(&self, old: &cover::Cover, current: &cover::Cover) {
+    pub(super) fn release(&self, old: &cover::Cover, current: &cover::Cover) {
         #[cfg(test)]
         if self.test_path.is_some() {
             return;
         }
-        if self.unused(old, current) {
+        if self.unused(old, current)
+            && ai::Ai::read().is_ok_and(|a| a.background.id != old.id)
+            && matches!(cover::Cover::read(false), Ok(Some(c)) if c.id != old.id)
+        {
             let _ = old.remove();
         }
     }
@@ -305,7 +322,14 @@ impl CameraPage {
                 self.error = Some(e);
                 return;
             }
+            if let Err(e) = p.ai.persist(false) {
+                let _ = self.cover.persist();
+                let _ = self.effects.persist(false);
+                self.error = Some(e);
+                return;
+            }
             if !self.set_output(ctx, output) {
+                let _ = self.ai.persist(false);
                 let _ = self.cover.persist();
                 if let Err(e) = self.effects.persist(false) {
                     self.error = Some(e);
@@ -313,6 +337,8 @@ impl CameraPage {
                 return;
             }
             self.effects = p.effects.clone();
+            self.library.release(&self.ai.background, &p.ai.background);
+            self.ai = p.ai.clone();
             self.library.release(&self.cover, &p.cover);
             self.cover = p.cover.clone();
         } else {
@@ -487,8 +513,8 @@ impl CameraPage {
                 .library
                 .list
                 .iter()
-                .map(|p| &p.cover)
-                .chain([&self.cover])
+                .flat_map(|p| [&p.cover, &p.ai.background])
+                .chain([&self.cover, &self.ai.background])
             {
                 if let Err(e) = cover.migrate() {
                     self.error = Some(format!("Не удалось перенести заставку · {e}"));
@@ -841,11 +867,20 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
         ..Default::default()
     });
     page.effects = effects::Effects::sample();
+    page.ai.mode = 3;
+    page.ai.background = cover::Cover {
+        id: [34; 16],
+        name: "Фон.jpg".into(),
+    };
     page.cover = cover::Cover {
         id: [28; 16],
         name: "Заставка.png".into(),
     };
     let profile = Profile::capture(&page, "Вечер".into()).unwrap();
+    let mut legacy = serde_json::to_value(&profile).unwrap();
+    legacy.as_object_mut().unwrap().remove("ai");
+    let legacy: Profile = serde_json::from_value(legacy).unwrap();
+    assert!(legacy.ai == ai::Ai::default());
     let mut saved: Profile =
         serde_json::from_slice(&serde_json::to_vec(&profile).unwrap()).unwrap();
     let mut library = Library {
@@ -855,6 +890,10 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
     };
     let blank = cover::Cover::default();
     library.list.pop();
+    assert!(!library.unused(&saved.ai.background, &blank));
+    page.ai.mode = 0;
+    assert!(!saved.matches(&page));
+    page.ai = saved.ai.clone();
     assert!(!library.unused(&saved.cover, &blank));
     library.list.clear();
     assert!(!library.unused(&saved.cover, &saved.cover));
