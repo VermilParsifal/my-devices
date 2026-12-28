@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2021"
 description = "Lightweight 1000 Hz 8BitDo Ultimate 2 Wireless D-Input -> ViGEm Xbox 360 bridge with extra button actions"
 
+[features]
+bundled-drivers = []
+
 [dependencies]
 windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Ole", "Win32_System_Variant", "Win32_UI_Accessibility"] }
 vigem-rust = "0.2"

@@ -46,11 +46,12 @@ $priority = $process.PriorityClass
 Push-Location $PSScriptRoot
 try {
     $process.PriorityClass = 'BelowNormal'
+    & (Join-Path $PSScriptRoot 'gamepad\prepare-drivers.ps1') -Offline:$Offline
     if (Test-Path -LiteralPath $current) {
         $archive = Join-Path $debugDir ("my-devices-build-{0}.exe" -f (Get-Date -Format yyyyMMddHHmmssfff))
         Rename-Item -LiteralPath $current -NewName ([IO.Path]::GetFileName($archive))
     }
-    $options = @('build', '--locked', '-j', '1', '--target-dir', $target)
+    $options = @('build', '--locked', '--features', 'gamepad/bundled-drivers', '-j', '1', '--target-dir', $target)
     if ($Offline) { $options += '--offline' }
     & cargo @options
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $current -PathType Leaf)) {

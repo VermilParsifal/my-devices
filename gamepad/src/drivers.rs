@@ -288,7 +288,13 @@ pub fn set_hidhide_cloak(enable: bool) -> Result<(), String> {
     run_elevated_powershell(&script, false)
 }
 
-/// Installs missing ViGEmBus and/or HidHide drivers via winget in a visible elevated PowerShell window.
+#[cfg(feature = "bundled-drivers")]
+mod bundled;
+#[cfg(feature = "bundled-drivers")]
+pub use bundled::install_missing_drivers;
+
+// Plain cargo builds without the optional offline payload retain the online installer.
+#[cfg(not(feature = "bundled-drivers"))]
 pub fn install_missing_drivers(need_vigem: bool, need_hidhide: bool) -> Result<(), String> {
     if !need_vigem && !need_hidhide {
         return Ok(());

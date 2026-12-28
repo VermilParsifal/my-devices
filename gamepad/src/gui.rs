@@ -83,6 +83,7 @@ pub struct Gamepad {
     dirty: bool,
     recording: Option<ExtraBtn>,
     toast: Option<(String, Instant)>,
+    installer: Option<mpsc::Receiver<Result<(), String>>>,
     driver_status: DriverStatus,
     driver_rx: Option<mpsc::Receiver<DriverStatus>>,
     driver_recheck_at: Option<Instant>,
@@ -126,6 +127,7 @@ impl Gamepad {
             dirty: false,
             recording: None,
             toast: None,
+            installer: None,
             driver_status: DriverStatus::default(),
             driver_rx: None,
             driver_recheck_at: None,
@@ -164,6 +166,24 @@ impl Gamepad {
     }
 
     fn poll_driver_probe(&mut self) {
+        if let Some(rx) = &self.installer {
+            let result = match rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("Установка прервана".into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(result) = result {
+                self.installer = None;
+                self.set_toast(match result {
+                    Ok(()) if cfg!(feature = "bundled-drivers") => {
+                        "Установка завершена. Перезагрузи ПК и настрой HidHide.".to_string()
+                    }
+                    Ok(()) => "Запущена установка через winget".to_string(),
+                    Err(e) => e,
+                });
+                self.start_driver_probe();
+            }
+        }
         if let Some(rx) = &self.driver_rx {
             if let Ok(st) = rx.try_recv() {
                 self.driver_status = st;
@@ -634,20 +654,26 @@ impl Gamepad {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 if !ds.vigembus_installed || !ds.hidhide_installed {
-                    let install_btn =
-                        egui::Button::new(RichText::new("Установить драйверы (winget)").strong())
-                            .fill(ACCENT_GREEN);
-                    if ui.add(install_btn).clicked() {
-                        match drivers::install_missing_drivers(
-                            !ds.vigembus_installed,
-                            !ds.hidhide_installed,
-                        ) {
-                            Ok(()) => {
-                                toast_msg = Some("Запущена установка через winget".to_string());
-                                recheck = true;
-                            }
-                            Err(e) => toast_msg = Some(e),
-                        }
+                    let label = if cfg!(feature = "bundled-drivers") {
+                        "Установить из приложения"
+                    } else {
+                        "Установить через winget"
+                    };
+                    if self.installer.is_some() {
+                        ui.spinner();
+                        ui.label("Установка драйверов…");
+                    } else if ui
+                        .add(egui::Button::new(RichText::new(label).strong()).fill(ACCENT_GREEN))
+                        .clicked()
+                    {
+                        let (tx, rx) = mpsc::channel();
+                        self.installer = Some(rx);
+                        let ctx = ui.ctx().clone();
+                        let missing = (!ds.vigembus_installed, !ds.hidhide_installed);
+                        std::thread::spawn(move || {
+                            let _ = tx.send(drivers::install_missing_drivers(missing.0, missing.1));
+                            ctx.request_repaint();
+                        });
                     }
                 }
 
