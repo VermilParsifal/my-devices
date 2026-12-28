@@ -16,6 +16,8 @@ int main()
                (GetTickCount64() - start) / 10., out.face.width);
         if (out.face.width)
             return 1;
+        if (m.hasPalm(image.data(), 1920, 1080))
+            return 17;
         kiyo::AiProcessor ai;
         ai.c.mode = 3;
         ai.c.rgb = 0x00ff00;
@@ -51,9 +53,25 @@ int main()
         ai.pred.faceTick = 5000;
         if (ai.absent(5000) || ai.absent(6500) || !ai.absent(7000))
             return 14;
+        ai.pred.shoulders = false;
+        ai.pred.palm = true;
+        ai.pred.faceTick = 7100;
+        if (!ai.absent(7100))
+            return 18;
+        ai.lastSeen = 7100;
+        ai.pred.faceTick = 8000;
+        if (ai.absent(8000) || ai.absent(9500))
+            return 19;
+        ai.pred.palm = false;
+        ai.pred.partial = true;
+        ai.pred.faceTick = 9600;
+        if (ai.absent(9600) || ai.absent(11000) || !ai.absent(11600))
+            return 20;
         kiyo::Shoulders body;
         out.face = {.5f, .6f, .12f, .25f};
         out.mask.fill(1);
+        if (!kiyo::croppedTorso(out))
+            return 21;
         body.remember(image.data(), 1920, 1080, out);
         if (!kiyo::supportedFace(out) || !body.matches(image.data(), 1920, 1080, out))
             return 15;
@@ -68,6 +86,18 @@ int main()
                 out.mask[y * kiyo::mw + x] = 1;
         kiyo::SilhouetteFilter matte;
         matte.filter(out);
+        if (kiyo::croppedTorso(out))
+            return 22;
+        for (int y = 14; y < 132; ++y)
+            std::fill_n(out.mask.begin() + y * kiyo::mw + 100, 100, 1.f);
+        if (!kiyo::croppedTorso(out))
+            return 23;
+        std::fill_n(out.mask.begin(), kiyo::mw * 55, 0.f);
+        if (kiyo::croppedTorso(out) || !kiyo::croppedTorso(out, true))
+            return 24;
+        std::fill_n(out.mask.begin(), kiyo::mw * 67, 0.f);
+        if (kiyo::croppedTorso(out, true))
+            return 25;
         if (out.mask[15 * kiyo::mw + 45] != 0 || out.mask[80 * kiyo::mw + 100] != 1)
             return 12;
         ai.c.light = 100;

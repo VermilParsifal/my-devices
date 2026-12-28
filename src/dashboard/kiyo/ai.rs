@@ -158,10 +158,15 @@ impl Ai {
                     ));
                     let subject = match stats.flags {
                         f if f & 8 != 0 => "Автозаставка",
+                        f if f & 256 != 0 => "Видна ладонь",
+                        f if f & 512 != 0 => "Видно туловище",
                         f if f & 64 != 0 => "Силуэт удерживается по плечам",
                         f if f & 4 != 0 => "Лицо в кадре",
                         _ => "Поиск лица",
                     };
+                    if stats.flags & 128 != 0 {
+                        ui.weak("Модель поиска ладони загружена");
+                    }
                     ui.label(format!("{subject} · масштаб {}%", stats.zoom));
                     ui.weak(format!(
                         "Обновлений · {}    Последний расчёт · {:.1} мс    Давность · {} мс",
@@ -232,6 +237,7 @@ impl Ai {
                 self.away = if enabled { 5 } else { 0 };
             }
             if enabled {
+                ui.weak("Ладонь или туловище могут удержать видео. Для возврата с заставки покажи лицо.");
                 ui.horizontal(|ui| {
                     ui.label("Пауза");
                     ui.add(egui::Slider::new(&mut self.away, 1..=60).suffix(" с"));

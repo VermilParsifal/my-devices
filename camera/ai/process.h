@@ -20,7 +20,7 @@ class Vision
     bool stop = false, busy = false, failed = false;
     ULONGLONG submitted = 0;
     const int w, h;
-    const bool mask, face;
+    const bool mask, face, awayEnabled;
     std::thread worker;
     void run()
     {
@@ -34,6 +34,7 @@ class Vision
             Shoulders body;
             unsigned confirmations = 0;
             ULONGLONG lastSubject = 0;
+            ULONGLONG lastPalmCheck = 0;
             for (;;)
             {
                 std::unique_lock lock(mutex);
@@ -62,7 +63,17 @@ class Vision
                             body.remember(frame.data(), w, h, result);
                         result.shoulders =
                             !result.face.width && body.matches(frame.data(), w, h, result);
-                        if (result.face.width || result.shoulders)
+                        bool lost = awayEnabled && !result.face.width && !result.shoulders;
+                        result.partial = lost && croppedTorso(result, result.partial);
+                        if (!lost || result.partial)
+                            result.palm = false;
+                        else if (now - lastPalmCheck >= 300)
+                        {
+                            result.palm = models.hasPalm(frame.data(), w, h);
+                            result.palmLoaded = true;
+                            lastPalmCheck = now;
+                        }
+                        if (result.face.width || result.shoulders || result.partial || result.palm)
                             lastSubject = now;
                     }
                     // A disconnected illustration can itself be the largest mask in an empty room.
@@ -94,8 +105,8 @@ class Vision
     }
 
   public:
-    Vision(int x, int y, bool m, bool f)
-        : frame(x * y * 3 / 2), w(x), h(y), mask(m), face(f), worker(&Vision::run, this)
+    Vision(int x, int y, bool m, bool f, bool a)
+        : frame(x * y * 3 / 2), w(x), h(y), mask(m), face(f), awayEnabled(a), worker(&Vision::run, this)
     {
     }
     ~Vision()
@@ -107,9 +118,9 @@ class Vision
         ready.notify_one();
         worker.join();
     }
-    bool matches(int x, int y, bool m, bool f) const
+    bool matches(int x, int y, bool m, bool f, bool a) const
     {
-        return w == x && h == y && mask == m && face == f;
+        return w == x && h == y && mask == m && face == f && awayEnabled == a;
     }
     bool update(const BYTE *p, ULONGLONG now, Prediction &out)
     {
@@ -173,7 +184,7 @@ struct AiProcessor
     void configure(AiConfig next, int w, int h)
     {
         bool mask = next.mode != 0 || next.away, face = mask || next.zoom || next.light;
-        if (worker && (!next.active() || !worker->matches(w, h, mask, face)))
+        if (worker && (!next.active() || !worker->matches(w, h, mask, face, next.away != 0)))
         {
             worker.reset();
             if (health)
@@ -205,7 +216,7 @@ struct AiProcessor
             cover = {};
         c = next;
         if (c.active() && !worker)
-            worker = std::make_unique<Vision>(w, h, mask, face);
+            worker = std::make_unique<Vision>(w, h, mask, face, next.away != 0);
     }
     void updateMask()
     {
@@ -368,7 +379,8 @@ struct AiProcessor
             else
             {
                 hits = 0;
-                if (trackedAt && pred.shoulders && c.away && now - lastSeen < c.away * 1000ULL)
+                if (((trackedAt && pred.shoulders) || pred.partial || pred.palm) && c.away &&
+                    now - lastSeen < c.away * 1000ULL)
                     lastSeen = now;
             }
         }
@@ -391,6 +403,12 @@ struct AiProcessor
                 flags |= MaskLoaded;
             if (pred.shoulders && !away)
                 flags |= BodyHeld;
+            if (pred.palmLoaded)
+                flags |= PalmLoaded;
+            if (pred.palm)
+                flags |= PalmFound;
+            if (pred.partial)
+                flags |= TorsoFound;
             if (pred.faceTick)
                 flags |= FaceLoaded;
             if (tracked.width)

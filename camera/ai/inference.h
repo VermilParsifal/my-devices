@@ -21,6 +21,7 @@ struct Prediction
     std::array<float, area> mask{};
     FaceBox face;
     bool shoulders = false;
+    bool partial = false, palm = false, palmLoaded = false;
     DWORD jobs = 0, micros = 0, maskPixels = 0, removedPixels = 0;
     ULONGLONG tick = 0, faceTick = 0;
 };
@@ -33,6 +34,8 @@ class Models
     OrtSessionOptions *opt = nullptr;
     OrtMemoryInfo *memory = nullptr;
     OrtSession *segment = nullptr, *detect = nullptr;
+    OrtSession *hands = nullptr;
+    std::vector<float> padded;
     std::vector<float> rgb;
     void check(OrtStatus *e)
     {
@@ -62,9 +65,15 @@ class Models
         check(api->CreateSessionFromArray(env, model.data(), size, opt, &session));
     }
     void run(OrtSession *s, int w, int h, const char *input, const char **names, size_t count,
-             OrtValue **outputs)
+             OrtValue **outputs, bool channelsLast = false)
     {
         int64_t shape[] = {1, 3, h, w};
+        if (channelsLast)
+        {
+            shape[1] = h;
+            shape[2] = w;
+            shape[3] = 3;
+        }
         OrtValue *tensor = nullptr;
         check(api->CreateTensorWithDataAsOrtValue(memory, rgb.data(), rgb.size() * sizeof(float), shape,
                                                   4, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &tensor));
@@ -127,6 +136,8 @@ class Models
     }
     ~Models()
     {
+        if (hands)
+            api->ReleaseSession(hands);
         if (detect)
             api->ReleaseSession(detect);
         if (segment)
@@ -139,6 +150,34 @@ class Models
             api->ReleaseEnv(env);
         if (dll)
             FreeLibrary(dll);
+    }
+    // Palm detector uses a square NHWC tensor. All Kiyo outputs are 16:9.
+    bool hasPalm(const BYTE *p, int w, int h)
+    {
+        load(hands, 204);
+        constexpr int side = 192, rows = 108, plane = side * rows;
+        prepare(p, w, h, side, rows, false);
+        padded.assign(side * side * 3, 0);
+        for (int i = 0; i < plane; i++)
+            for (int c = 0; c < 3; c++)
+                padded[((side - rows) / 2 * side + i) * 3 + c] = rgb[c * plane + i];
+        rgb.swap(padded);
+        const char *name = "Identity_1";
+        OrtValue *scores = nullptr;
+        try
+        {
+            run(hands, side, side, "input_1", &name, 1, &scores, true);
+            auto values = data(scores, 2016);
+            bool found = *std::max_element(values, values + 2016) > 1.f; // sigmoid > 0.73
+            api->ReleaseValue(scores);
+            return found;
+        }
+        catch (...)
+        {
+            if (scores)
+                api->ReleaseValue(scores);
+            throw;
+        }
     }
     void predict(const BYTE *p, int w, int h, bool mask, bool face, Prediction &out)
     {

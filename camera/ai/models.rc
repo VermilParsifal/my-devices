@@ -1,2 +1,3 @@
 201 RCDATA "camera\\ai\\person.onnx"
 202 RCDATA "camera\\ai\\face.onnx"
+204 RCDATA "camera\\ai\\palm.onnx"

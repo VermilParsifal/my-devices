@@ -13,7 +13,10 @@ enum AiFlags : DWORD
     AutoCover = 8,
     Failed = 16,
     Running = 32,
-    BodyHeld = 64
+    BodyHeld = 64,
+    PalmLoaded = 128,
+    PalmFound = 256,
+    TorsoFound = 512
 };
 struct AiStats
 {

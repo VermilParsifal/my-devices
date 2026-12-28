@@ -51,6 +51,27 @@ struct Shoulders
         return false;
     }
 };
+// Count broad rows rather than requiring continuous coverage at the frame edges.
+// A brief full-height detection can survive gaps in the next few masks.
+inline bool croppedTorso(const Prediction &r, bool continuing = false)
+{
+    int rows = 0, upper = 0, lower = 0, pixels = 0;
+    for (int y = 0; y < mh; ++y)
+    {
+        int width = 0;
+        for (int x = 0; x < mw; x++)
+            width += r.mask[y * mw + x] > .5f;
+        pixels += width;
+        if (width < mw / 12)
+            continue;
+        ++rows;
+        upper += y < mh / 3;
+        lower += y >= 2 * mh / 3;
+    }
+    if (lower < 8 || pixels < area / 5)
+        return false;
+    return (upper >= 8 && rows >= mh / 2) || (continuing && rows >= mh / 3);
+}
 inline bool supportedFace(const Prediction &r)
 {
     auto f = r.face;
