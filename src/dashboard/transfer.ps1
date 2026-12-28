@@ -30,6 +30,13 @@ try {
             }
         }
         $warning="Заменить текущие настройки и назначения кнопок из архива? Используй только собственный архив. Перед заменой сохраним резервную копию. После импорта перезапусти my-devices."
+        if ($bundle.MicIconSkipped) {
+            if (!$bundle.Files.Count -and !$bundle.Values.Count) {
+                Write-Output "В архиве только настройка скрытия системного значка микрофона. Изменений нет."
+                exit 0
+            }
+            $warning += "`n`nВ архиве включено скрытие системного значка микрофона. На этом ПК его настройка останется без изменений."
+        }
         if ([Windows.Forms.MessageBox]::Show($warning,'my-devices','YesNo','Warning','Button2') -ne 'Yes'){exit 0}
         $backup=Export-DeviceSettings -Destination (Join-Path $root 'backups') -AllowEmpty
         Install-DeviceSettings $bundle $root $camera 'SOFTWARE\my-devices\Virtual Kiyo'

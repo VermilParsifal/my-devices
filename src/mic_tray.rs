@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
@@ -100,13 +100,12 @@ struct Shared {
 enum Cmd {
     SetVisible(bool),
     TaskbarRecreated,
-    Shutdown,
+    Shutdown(Sender<()>),
 }
 
 pub struct MicTray {
     shared: Arc<Mutex<Shared>>,
     tx: Sender<Cmd>,
-    worker: Option<JoinHandle<()>>,
 }
 
 impl MicTray {
@@ -127,11 +126,10 @@ impl MicTray {
             let _ = tx.send(Cmd::SetVisible(false));
         }
         let shared_bg = shared.clone();
-        let worker = thread::Builder::new()
+        let _ = thread::Builder::new()
             .name("mic-tray-icon".into())
-            .spawn(move || run_worker(rx, shared_bg, ctx))
-            .ok();
-        Self { shared, tx, worker }
+            .spawn(move || run_worker(rx, shared_bg, ctx));
+        Self { shared, tx }
     }
 
     pub fn is_visible(&self) -> bool {
@@ -167,10 +165,17 @@ impl MicTray {
 
 impl Drop for MicTray {
     fn drop(&mut self) {
-        let _ = self.tx.send(Cmd::Shutdown);
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        // Skip queued work during teardown without changing the saved preference.
+        self.shared.lock().unwrap_or_else(|e| e.into_inner()).visible = true;
+        request_shutdown(&self.tx, Duration::from_millis(400));
+    }
+}
+
+fn request_shutdown(tx: &Sender<Cmd>, budget: Duration) {
+    // A blocked network or Explorer call must not hold up the UI indefinitely.
+    let (done, ack) = mpsc::channel();
+    if tx.send(Cmd::Shutdown(done)).is_ok() {
+        let _ = ack.recv_timeout(budget);
     }
 }
 
@@ -194,9 +199,9 @@ fn run_worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: Context) {
                 // Only apply the latest desired state if the user toggled rapidly.
                 if !shared.lock().unwrap().visible {
                     set_status(MicTrayStatus::Applying);
+                    touched = true; // Also clean up after a partially completed request.
                     match ensure_hidden() {
                         Ok((mic_icons, hidden_icons)) => {
-                            touched = true;
                             if !shared.lock().unwrap().visible {
                                 set_status(MicTrayStatus::Hidden {
                                     mic_icons,
@@ -212,10 +217,12 @@ fn run_worker(rx: Receiver<Cmd>, shared: Arc<Mutex<Shared>>, ctx: Context) {
                     }
                 }
             }
-            Cmd::Shutdown => {
+            Cmd::Shutdown(done) => {
                 if touched {
-                    unload_helper();
+                    // No replacement is being loaded. The unload reply is enough.
+                    let _ = send_pipe(&pipe_name(), "unload", 300);
                 }
+                let _ = done.send(());
                 break;
             }
         }
@@ -744,6 +751,21 @@ fn sha256_hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_has_a_deadline_even_if_worker_is_stuck() {
+        let (tx, rx) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            request_shutdown(&tx, Duration::from_millis(15));
+            finished.send(()).unwrap();
+        });
+        let Cmd::Shutdown(_hold_ack) = rx.recv_timeout(Duration::from_secs(2)).unwrap() else {
+            panic!("expected shutdown");
+        };
+        result.recv_timeout(Duration::from_secs(1)).unwrap();
+        worker.join().unwrap();
+    }
 
     #[test]
     fn preference_roundtrip_and_default() {

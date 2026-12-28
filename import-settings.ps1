@@ -11,7 +11,7 @@ function Read-DeviceSettings([string]$Archive) {
             $name = $entry.FullName
             $total += $entry.Length
             if ($entry.Length -gt 64MB -or $total -gt 256MB -or $data.ContainsKey($name)) { throw 'Invalid size or duplicate' }
-            if ($name -notmatch "^(manifest\.json|covers/$id\.nv12|settings/(tray-enabled|fifine\.json|kiyo-profiles\.json|Kiyo/(profiles\.json|covers/$id\.(png|jpg|nv12))|gamepad/(config|lighting)\.json|Pulsar/((profiles/)?profile-[1-6]\.(bin|json)|(bindings/)?buttons-[1-6]\.json|(settings/)?buttons-0\.json|(settings/)?(default-stage|follow-dpi))))\z") { throw 'Unexpected archive entry' }
+            if ($name -notmatch "^(manifest\.json|covers/$id\.nv12|settings/(tray-enabled|mic-tray-icon|fifine\.json|kiyo-profiles\.json|Kiyo/(profiles\.json|covers/$id\.(png|jpg|nv12))|gamepad/(config|lighting)\.json|Pulsar/((profiles/)?profile-[1-6]\.(bin|json)|(bindings/)?buttons-[1-6]\.json|(settings/)?buttons-0\.json|(settings/)?(default-stage|follow-dpi))))\z") { throw 'Unexpected archive entry' }
             $stream = $entry.Open()
             try {
                 $bytes = [byte[]]::new($entry.Length)
@@ -31,12 +31,24 @@ function Read-DeviceSettings([string]$Archive) {
     $data.Remove('manifest.json')
     if ($manifest.schema -ne 1 -or (!$data.Count -and !$manifest.virtualKiyo.psobject.Properties.Name) -or @($manifest.sha256.psobject.Properties).Count -ne $data.Count) { throw 'Invalid manifest' }
     $files = @{}
+    $micIconSkipped = $false
     $sha = [Security.Cryptography.SHA256]::Create()
     try {
         foreach ($name in $data.Keys) {
             $bytes = $data[$name]
             $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')
             if ($hash -ne $manifest.sha256.$name) { throw "Checksum mismatch $name" }
+            if ($name -eq 'settings/mic-tray-icon') {
+                if ($bytes.Length -gt 32) { throw 'Invalid microphone icon preference' }
+                $pref = $utf.GetString($bytes).Trim()
+                if ($pref -cin 'hide','hidden','0','false') {
+                    # An archive must not disable a Windows privacy indicator.
+                    $micIconSkipped = $true
+                    continue
+                }
+                if ($pref -cnotin 'show','1','true') { throw 'Invalid microphone icon preference' }
+                $bytes = $utf.GetBytes('show')
+            }
             if ($name -match '\.json$') {
                 $json = $utf.GetString($bytes) | ConvertFrom-Json
                 if ($name -match 'gamepad/config' -and ($json.bindings.psobject.Properties.Value.type -contains 'command')) { throw 'Remove external program bindings before import' }
@@ -66,7 +78,7 @@ function Read-DeviceSettings([string]$Archive) {
         }
         $values[$p.Name]=$v
     }
-    return @{Files=$files;Values=$values}
+    return @{Files=$files;Values=$values;MicIconSkipped=$micIconSkipped}
 }
 
 function Install-DeviceSettings($Bundle,[string]$Root,[string]$Camera,[string]$Key) {
