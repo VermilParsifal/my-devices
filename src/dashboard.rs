@@ -49,6 +49,7 @@ pub struct Dashboard {
     transfer: transfer::Transfer,
     mouse: pulsar::Editor,
     mic: microphone::Client,
+    mic_tray: crate::mic_tray::MicTray,
     meter_at: Instant,
     headset: Option<crate::battery::Battery>,
     headphones: headphones::SettingsPage,
@@ -83,6 +84,7 @@ impl Dashboard {
             .unwrap_or_default();
         let gamepad = gamepad::Gamepad::new();
         let mic = microphone::Client::start(context.clone());
+        let mic_tray = crate::mic_tray::MicTray::start(context.clone());
         let mouse = pulsar::Editor::new(context.clone());
         let (tray, events) = Tray::start(
             context.clone(),
@@ -95,6 +97,7 @@ impl Dashboard {
         let mut app = Self {
             mouse,
             mic,
+            mic_tray,
             meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
@@ -459,6 +462,7 @@ impl eframe::App for Dashboard {
                 Event::Battery(sample) => self.battery = sample,
                 Event::Headset(sample) => self.headset = sample,
                 Event::Show => self.show(context),
+                Event::TaskbarCreated => self.mic_tray.taskbar_recreated(),
                 Event::Exit => {
                     self.quitting = true;
                     context.send_viewport_cmd(ViewportCommand::Close);
@@ -602,7 +606,12 @@ impl eframe::App for Dashboard {
                                 }
                                 Page::Microphone => {
                                     if !self.hidden
-                                        && fifine::show(ui, &self.mic, &mut self.meter_at)
+                                        && fifine::show(
+                                            ui,
+                                            &self.mic,
+                                            &self.mic_tray,
+                                            &mut self.meter_at,
+                                        )
                                     {
                                         self.back_to_devices()
                                     }

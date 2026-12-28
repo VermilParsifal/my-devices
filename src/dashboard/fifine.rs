@@ -1,4 +1,5 @@
 use super::*;
+use crate::mic_tray::{MicTray, MicTrayStatus};
 use crate::microphone::{Action, Check, Client, Status};
 const OFF: Color32 = Color32::from_rgb(255, 134, 131);
 pub(super) fn summary(s: Status) -> (String, Color32) {
@@ -21,7 +22,7 @@ pub(super) fn summary(s: Status) -> (String, Color32) {
         Status::Error => ("Нет доступа к микрофону".into(), SUN),
     }
 }
-pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
+pub(super) fn show(ui: &mut Ui, mic: &Client, mic_tray: &MicTray, next: &mut Instant) -> bool {
     let s = mic.status();
     let check = mic.check();
     let (label, color) = summary(s);
@@ -40,10 +41,19 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
     } else {
         None
     };
-    device_columns(
-        ui,
-        |ui| models::mic(ui, reading, check == Check::Monitoring),
-        |ui| {
+    let left = |ui: &mut Ui| {
+        panel().show(ui, |ui| models::mic(ui, reading, check == Check::Monitoring));
+        ui.add_space(GUTTER);
+        panel().show(ui, |ui| {
+            let mut visible = mic_tray.is_visible();
+            let status = mic_tray.status();
+            let save_err = mic_tray.save_error();
+            if windows_mic_icon_ui(ui, &mut visible, &status, save_err) {
+                mic_tray.set_visible(visible);
+            }
+        });
+    };
+    let mut right = |ui: &mut Ui| {
             if let Status::Active(r) = s {
                 if Instant::now() >= *next {
                     send(Action::Meter);
@@ -111,9 +121,59 @@ pub(super) fn show(ui: &mut Ui, mic: &Client, next: &mut Instant) -> bool {
                     }
                 });
             });
-        },
-    );
+    };
+    ui.separator();
+    ui.add_space(6.);
+    if ui.available_width() >= 820. {
+        ui.columns(2, |cols| {
+            left(&mut cols[0]);
+            right(&mut cols[1]);
+        });
+    } else {
+        left(ui);
+        ui.add_space(GUTTER);
+        right(ui);
+    }
     back
+}
+
+fn windows_mic_icon_ui(
+    ui: &mut Ui,
+    visible: &mut bool,
+    status: &MicTrayStatus,
+    save_error: bool,
+) -> bool {
+    ui.set_width(ui.available_width());
+    let changed = ui
+        .checkbox(visible, "Показывать иконку микрофона в трее Windows")
+        .changed();
+    match status {
+        MicTrayStatus::Visible => {
+            ui.colored_label(MUTED, "Стандартный значок Windows включён.");
+        }
+        MicTrayStatus::Applying => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.colored_label(MUTED, "Применяется…");
+            });
+        }
+        MicTrayStatus::Hidden { mic_icons, .. } => {
+            let text = if *mic_icons > 0 {
+                format!("Значок скрыт (активных в трее: {mic_icons}).")
+            } else {
+                "Значок скрыт.".into()
+            };
+            ui.colored_label(READY, text);
+        }
+        MicTrayStatus::Error(err) => {
+            ui.colored_label(SUN, err);
+        }
+    }
+    if save_error {
+        ui.colored_label(SUN, "Не удалось сохранить настройку.");
+    }
+    ui.small("При закрытии my-devices значок Windows возвращается.");
+    changed
 }
 
 fn sound_check(ui: &mut Ui, check: Check, muted: bool, send: impl Fn(Action)) {
@@ -247,5 +307,34 @@ fn profile(ui: &mut Ui, r: microphone::Reading, send: impl Fn(Action)) {
     ui.colored_label(MUTED, "При подключении восстановится сохранённый уровень. Если сохранить профиль без звука, включить микрофон можно будет вручную.");
     if r.profile_error {
         ui.colored_label(SUN, "Не удалось сохранить изменения профиля.");
+    }
+}
+
+#[test]
+fn windows_mic_icon_card_fits_narrow_and_wide() {
+    for width in [400., 520.] {
+        for status in [
+            MicTrayStatus::Visible,
+            MicTrayStatus::Applying,
+            MicTrayStatus::Hidden {
+                mic_icons: 1,
+                hidden_icons: 1,
+            },
+            MicTrayStatus::Error("Не найден dbghelp.dll".into()),
+        ] {
+            let ctx = Context::default();
+            let mut visible = !matches!(status, MicTrayStatus::Hidden { .. });
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 200.))),
+                    ..Default::default()
+                },
+                |ui| {
+                    windows_mic_icon_ui(ui, &mut visible, &status, false);
+                    assert!(ui.min_rect().width() <= width + 1.);
+                },
+            );
+            output.textures_delta.clear();
+        }
     }
 }

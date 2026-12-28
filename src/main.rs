@@ -6,6 +6,7 @@ mod dashboard;
 mod devices;
 mod headset;
 mod icon;
+mod mic_tray;
 mod microphone;
 mod monitors;
 mod mouse;

@@ -43,6 +43,15 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=src/icon.rs");
+    println!("cargo:rerun-if-changed=mic-tray/mic_tray_helper.cpp");
+    println!("cargo:rerun-if-changed=target/mic-tray/MicTrayHelper.dll");
+    println!("cargo:rerun-if-changed=target/mic-tray/MicTrayHelper.version");
+    let mic_tray_ver = std::fs::read_to_string("target/mic-tray/MicTrayHelper.version")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=MIC_TRAY_VERSION={mic_tray_ver}");
 
     let icon_path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("sun.ico");
     let size = 32_u32;

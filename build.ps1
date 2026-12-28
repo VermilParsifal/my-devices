@@ -47,6 +47,7 @@ Push-Location $PSScriptRoot
 try {
     $process.PriorityClass = 'BelowNormal'
     & (Join-Path $PSScriptRoot 'gamepad\prepare-drivers.ps1') -Offline:$Offline
+    & (Join-Path $PSScriptRoot 'mic-tray\build-helper.ps1')
     if (Test-Path -LiteralPath $current) {
         $archive = Join-Path $debugDir ("my-devices-build-{0}.exe" -f (Get-Date -Format yyyyMMddHHmmssfff))
         Rename-Item -LiteralPath $current -NewName ([IO.Path]::GetFileName($archive))

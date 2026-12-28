@@ -63,6 +63,7 @@ pub enum Event {
     Headset(Option<crate::battery::Battery>),
     Show,
     Exit,
+    TaskbarCreated,
     Status { visible: bool, wheel: bool },
 }
 
@@ -576,6 +577,7 @@ unsafe extern "system" fn window_proc(
                 }
                 state.remove(window);
                 state.install(window);
+                state.notify(Event::TaskbarCreated);
                 true
             })
             .unwrap_or(false);
