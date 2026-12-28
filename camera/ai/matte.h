@@ -14,6 +14,7 @@ struct Shoulders
     std::vector<Sample> reference;
     void remember(const BYTE *p, int w, int h, const Prediction &r)
     {
+        const auto [mw, mh, area] = r.size;
         reference.clear();
         auto f = r.face;
         for (int j = 0; j < 8; ++j)
@@ -30,6 +31,7 @@ struct Shoulders
     }
     bool matches(const BYTE *p, int w, int h, const Prediction &r) const
     {
+        const auto [mw, mh, area] = r.size;
         if (reference.size() < 12)
             return false;
         for (int dx : {0, -6, 6, -12, 12})
@@ -55,6 +57,7 @@ struct Shoulders
 // A brief full-height detection can survive gaps in the next few masks.
 inline bool croppedTorso(const Prediction &r, bool continuing = false)
 {
+    const auto [mw, mh, area] = r.size;
     int rows = 0, upper = 0, lower = 0, pixels = 0;
     for (int y = 0; y < mh; ++y)
     {
@@ -74,6 +77,7 @@ inline bool croppedTorso(const Prediction &r, bool continuing = false)
 }
 inline bool supportedFace(const Prediction &r)
 {
+    const auto [mw, mh, area] = r.size;
     auto f = r.face;
     if (f.width * f.height < .0025f)
         return false;
@@ -94,6 +98,7 @@ struct SilhouetteFilter
     std::vector<unsigned> labels, queue;
     void filter(Prediction &p)
     {
+        const auto [mw, mh, area] = p.size;
         labels.assign(area, 0);
         unsigned best = 0, size = 0;
         const int anchor = p.face.width ? std::clamp(int(p.face.y * mh), 0, mh - 1) * mw +
@@ -136,7 +141,7 @@ struct SilhouetteFilter
         }
         if (size < area / 100)
         {
-            p.mask.fill(0);
+            std::fill(p.mask.begin(), p.mask.end(), 0.f);
             return;
         }
         // Extend only into the original feathered edge, without expanding opacity.

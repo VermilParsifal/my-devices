@@ -124,7 +124,7 @@ static class Setup
         bool changed = !String.Equals(old, dll, StringComparison.OrdinalIgnoreCase);
         Runtime(stage);
         Extract("app", pending);
-        foreach (string name in new[] {"MediaPipe", "UltraFace", "ORT"}) {
+        foreach (string name in new[] {"RVM", "MediaPipe", "UltraFace", "ORT"}) {
             var license = Path.Combine(Camera, "LICENSE-" + name + ".txt");
             if (!File.Exists(license)) Extract(name, license);
         }

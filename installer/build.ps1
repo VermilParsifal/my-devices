@@ -25,6 +25,7 @@ try {
     & $csc /nologo /platform:x64 /target:winexe /optimize+ /codepage:65001 /reference:System.Windows.Forms.dll "/out:$out" `
         "/resource:$($vc.FullName),vc" /resource:target\debug\my-devices.exe,app `
         /resource:target\manage-camera.exe,manager /resource:target\kiyo-source.dll,camera `
+        /resource:camera\ai\LICENSE-RVM,RVM `
         /resource:camera\ai\LICENSE-MediaPipe,MediaPipe /resource:camera\ai\LICENSE-ORT,ORT `
         /resource:camera\ai\LICENSE-UltraFace,UltraFace installer\Setup.cs
     if ($LASTEXITCODE) { throw 'Setup build failed' }

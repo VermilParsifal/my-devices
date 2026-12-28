@@ -15,12 +15,13 @@ class Vision
 {
     std::mutex mutex;
     std::condition_variable ready;
-    std::vector<BYTE> frame;
+    std::vector<BYTE> frame, pending;
     Prediction latest;
     bool stop = false, busy = false, failed = false;
     ULONGLONG submitted = 0;
     const int w, h;
     const bool mask, face, awayEnabled;
+    const DWORD quality;
     std::thread worker;
     void run()
     {
@@ -28,8 +29,10 @@ class Vision
         try
         {
             Models models;
-            models.init();
-            Prediction result;
+            models.init(quality + 1);
+            Prediction result(quality == 2 ? 512 : 384);
+            const auto interval = std::chrono::milliseconds(!mask ? 145 : quality == 0 ? 100 : 50);
+            auto deadline = std::chrono::steady_clock::now();
             SilhouetteFilter matte;
             Shoulders body;
             unsigned confirmations = 0;
@@ -39,8 +42,11 @@ class Vision
             {
                 std::unique_lock lock(mutex);
                 ready.wait(lock, [&] { return stop || busy; });
-                if (stop)
+                if (stop || ready.wait_until(lock, deadline, [&] { return stop; }))
                     return;
+                deadline = std::chrono::steady_clock::now() + interval;
+                frame.swap(pending);
+                busy = false;
                 auto now = submitted;
                 lock.unlock();
                 bool find = face && now - result.faceTick >= 145;
@@ -79,7 +85,7 @@ class Vision
                     // A disconnected illustration can itself be the largest mask in an empty room.
                     if (!lastSubject || now - lastSubject > 1500)
                     {
-                        result.mask.fill(0);
+                        std::fill(result.mask.begin(), result.mask.end(), 0.f);
                         body.reference.clear();
                     }
                     result.maskPixels = count();
@@ -94,7 +100,6 @@ class Vision
                 result.tick = now;
                 lock.lock();
                 latest = result;
-                busy = false;
             }
         }
         catch (...)
@@ -105,8 +110,9 @@ class Vision
     }
 
   public:
-    Vision(int x, int y, bool m, bool f, bool a)
-        : frame(x * y * 3 / 2), w(x), h(y), mask(m), face(f), awayEnabled(a), worker(&Vision::run, this)
+    Vision(int x, int y, bool m, bool f, bool a, DWORD level)
+        : frame(x * y * 3 / 2), pending(frame.size()), w(x), h(y), mask(m), face(f),
+          awayEnabled(a), quality(level), worker(&Vision::run, this)
     {
     }
     ~Vision()
@@ -127,9 +133,9 @@ class Vision
         std::lock_guard lock(mutex);
         if (failed)
             return false;
-        if (!busy && now - submitted >= (mask ? 75 : 145))
+        if (now != submitted && (mask || now - submitted >= 145))
         {
-            memcpy(frame.data(), p, frame.size());
+            memcpy(pending.data(), p, pending.size());
             busy = true;
             submitted = now;
             ready.notify_one();
@@ -184,7 +190,8 @@ struct AiProcessor
     void configure(AiConfig next, int w, int h)
     {
         bool mask = next.mode != 0 || next.away, face = mask || next.zoom || next.light;
-        if (worker && (!next.active() || !worker->matches(w, h, mask, face, next.away != 0)))
+        if (worker && (!next.active() || (mask && next.quality != c.quality) ||
+                       !worker->matches(w, h, mask, face, next.away != 0)))
         {
             worker.reset();
             if (health)
@@ -216,12 +223,13 @@ struct AiProcessor
             cover = {};
         c = next;
         if (c.active() && !worker)
-            worker = std::make_unique<Vision>(w, h, mask, face, next.away != 0);
+            worker = std::make_unique<Vision>(w, h, mask, face, next.away != 0, next.quality);
     }
     void updateMask()
     {
         if (lastMask == pred.tick)
             return;
+        const int area = pred.size.area;
         alpha.resize(area);
         for (int i = 0; i < area; i++)
         {
@@ -234,6 +242,7 @@ struct AiProcessor
     // Blur on a reduced grid; separable sliding sums keep work independent of radius.
     void blur(const BYTE *p, int w, int h)
     {
+        const auto [mw, mh, area] = pred.size;
         reduced.resize(area * 3);
         scratch.resize(area * 3);
         for (int y = 0; y < mh; y++)
@@ -245,7 +254,7 @@ struct AiProcessor
                 reduced[area + i] = p[uv];
                 reduced[area * 2 + i] = p[uv + 1];
             }
-        int r = 1 + int(c.blur) * 15 / 100;
+        int r = (1 + int(c.blur) * 15 / 100) * mw / 256;
         for (int pass = 0; pass < 2; pass++)
             for (int axis = 0; axis < 2; axis++)
             {
@@ -271,6 +280,7 @@ struct AiProcessor
     }
     void composite(BYTE *p, int w, int h)
     {
+        const auto [mw, mh, area] = pred.size;
         updateMask();
         if (c.mode == 1)
             blur(p, w, h);

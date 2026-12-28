@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub(super) struct Ai {
     pub(super) mode: u32,
+    pub(super) quality: u32,
     blur: u32,
     rgb: u32,
     zoom: u32,
@@ -18,6 +19,7 @@ impl Default for Ai {
     fn default() -> Self {
         Self {
             mode: 0,
+            quality: 1,
             blur: 50,
             rgb: 0x00b140,
             zoom: 0,
@@ -34,8 +36,9 @@ struct Wire {
     values: [u32; 8],
     id: [u8; 16],
     name: [u16; 260],
+    quality: u32,
 }
-const _: () = assert!(size_of::<Wire>() == 568);
+const _: () = assert!(size_of::<Wire>() == 572);
 #[repr(C)]
 #[derive(Default)]
 struct Stats {
@@ -59,6 +62,7 @@ impl Ai {
             ],
             id: self.background.id,
             name: [0; 260],
+            quality: self.quality,
         };
         for (dest, v) in w.name[..259]
             .iter_mut()
@@ -77,6 +81,7 @@ impl Ai {
         let n = w.name.iter().position(|&v| v == 0).unwrap_or(259);
         Ok(Self {
             mode,
+            quality: w.quality,
             blur,
             rgb,
             zoom,
@@ -141,6 +146,17 @@ impl Ai {
                     0 => ui.weak("ИИ не запущен"),
                     _ => ui.weak("Статус недоступен"),
                 };
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Режим RVM");
+                for (level, name, hint) in [
+                    (0, "Эко", "384×216 · 1 поток · до 10 масок/с"),
+                    (1, "Баланс", "384×216 · 2 потока · до 20 масок/с"),
+                    (2, "Качество", "512×288 · 3 потока · до 20 масок/с"),
+                ] {
+                    ui.selectable_value(&mut self.quality, level, name)
+                        .on_hover_text(hint);
+                }
             });
             if state == 1 {
                 ui.collapsing("Диагностика ИИ", |ui| {
@@ -273,6 +289,7 @@ impl Ai {
 fn ai_settings_roundtrip() {
     let ai = Ai {
         mode: 3,
+        quality: 2,
         blur: 75,
         rgb: 0x234567,
         zoom: 20,
@@ -289,6 +306,9 @@ fn ai_settings_roundtrip() {
     assert_eq!(restored.wire().values, [1, 3, 75, 0x234567, 20, 60, 32, 4]);
     assert!(restored.persist(true).is_ok());
     let mut bad = restored;
+    bad.quality = 3;
+    assert!(bad.persist(true).is_err());
+    bad.quality = 1;
     bad.mode = 4;
     assert!(bad.persist(true).is_err());
 }

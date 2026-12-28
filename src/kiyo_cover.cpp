@@ -137,7 +137,16 @@ extern "C" HRESULT kiyo_ai(AiConfig *c, size_t n, int op)
     if (!op) return readAi(*c);
     if (!c->valid()) return E_INVALIDARG;
     if (op == 2) return S_OK;
-    return HRESULT_FROM_WIN32(RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"AiV1", REG_BINARY, c, DWORD(n)));
+    AiConfig previous;
+    if (FAILED(readAi(previous))) previous = {};
+    auto err = RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"RvmQuality", REG_DWORD,
+                               &c->quality, sizeof(DWORD));
+    if (err) return HRESULT_FROM_WIN32(err);
+    err = RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"AiV1", REG_BINARY, c, aiV1Size);
+    if (err)
+        RegSetKeyValueW(HKEY_LOCAL_MACHINE, outputKey, L"RvmQuality", REG_DWORD,
+                        &previous.quality, sizeof(DWORD));
+    return HRESULT_FROM_WIN32(err);
 }
 extern "C" int kiyo_ai_status(kiyo::AiStats *s, size_t n)
 {

@@ -7,6 +7,17 @@ int main()
         kiyo::Models m;
         m.init();
         std::vector<BYTE> image(1920 * 1080 * 3 / 2, 128);
+        for (int level : {0, 2})
+        {
+            kiyo::Models other;
+            other.init(level + 1);
+            kiyo::Prediction check(level == 2 ? 512 : 384);
+            for (int i = 0; i < 2; ++i)
+                other.predict(image.data(), 1920, 1080, true, false, check);
+            if (!std::all_of(check.mask.begin(), check.mask.end(),
+                             [](float a) { return a >= 0 && a <= 1; }))
+                return 26;
+        }
         kiyo::Prediction out;
         m.predict(image.data(), 1920, 1080, true, true, out);
         auto start = GetTickCount64();
@@ -25,7 +36,7 @@ int main()
         ai.composite(image.data(), 1920, 1080);
         if (image[0] != 144 || image[1920 * 1080] != 54 || image.back() != 34)
             return 2;
-        ai.pred.mask.fill(1);
+        std::fill(ai.pred.mask.begin(), ai.pred.mask.end(), 1.f);
         ai.lastMask = 0;
         image[0] = 90;
         ai.composite(image.data(), 1920, 1080);
@@ -67,38 +78,39 @@ int main()
         ai.pred.faceTick = 9600;
         if (ai.absent(9600) || ai.absent(11000) || !ai.absent(11600))
             return 20;
+        out = kiyo::Prediction(256); // Original synthetic fixtures use a 256 x 144 grid.
         kiyo::Shoulders body;
         out.face = {.5f, .6f, .12f, .25f};
-        out.mask.fill(1);
+        std::fill(out.mask.begin(), out.mask.end(), 1.f);
         if (!kiyo::croppedTorso(out))
             return 21;
         body.remember(image.data(), 1920, 1080, out);
         if (!kiyo::supportedFace(out) || !body.matches(image.data(), 1920, 1080, out))
             return 15;
-        out.mask.fill(0);
+        std::fill(out.mask.begin(), out.mask.end(), 0.f);
         if (kiyo::supportedFace(out) || body.matches(image.data(), 1920, 1080, out))
             return 16;
         for (int y = 10; y < 25; y++)
             for (int x = 40; x < 50; x++)
-                out.mask[y * kiyo::mw + x] = 1;
+                out.mask[y * out.size.mw + x] = 1;
         for (int y = 75; y < 130; y++)
             for (int x = 90; x < 140; x++)
-                out.mask[y * kiyo::mw + x] = 1;
+                out.mask[y * out.size.mw + x] = 1;
         kiyo::SilhouetteFilter matte;
         matte.filter(out);
         if (kiyo::croppedTorso(out))
             return 22;
         for (int y = 14; y < 132; ++y)
-            std::fill_n(out.mask.begin() + y * kiyo::mw + 100, 100, 1.f);
+            std::fill_n(out.mask.begin() + y * out.size.mw + 100, 100, 1.f);
         if (!kiyo::croppedTorso(out))
             return 23;
-        std::fill_n(out.mask.begin(), kiyo::mw * 55, 0.f);
+        std::fill_n(out.mask.begin(), out.size.mw * 55, 0.f);
         if (kiyo::croppedTorso(out) || !kiyo::croppedTorso(out, true))
             return 24;
-        std::fill_n(out.mask.begin(), kiyo::mw * 67, 0.f);
+        std::fill_n(out.mask.begin(), out.size.mw * 67, 0.f);
         if (kiyo::croppedTorso(out, true))
             return 25;
-        if (out.mask[15 * kiyo::mw + 45] != 0 || out.mask[80 * kiyo::mw + 100] != 1)
+        if (out.mask[15 * out.size.mw + 45] != 0 || out.mask[80 * out.size.mw + 100] != 1)
             return 12;
         ai.c.light = 100;
         kiyo::FaceBox face{.7f, .5f, .1f, .2f};
@@ -110,7 +122,7 @@ int main()
         if (ai.centerX <= .5f || ai.scale <= 1)
             return 7;
         ai.c.mode = 2;
-        ai.pred.mask.fill(0);
+        std::fill(ai.pred.mask.begin(), ai.pred.mask.end(), 0.f);
         ai.lastMask = 0;
         ai.background.pixels.assign(image.size(), 77);
         ai.composite(image.data(), 1920, 1080);

@@ -15,10 +15,15 @@ struct FaceBox
 {
     float x = .5f, y = .4f, width = 0, height = 0;
 };
-constexpr int mw = 256, mh = 144, area = mw * mh;
+struct MaskSize
+{
+    int mw, mh, area;
+};
 struct Prediction
 {
-    std::array<float, area> mask{};
+    MaskSize size;
+    std::vector<float> mask;
+    Prediction(int width = 384) : size{width, width * 9 / 16, width * width * 9 / 16}, mask(size.area) {}
     FaceBox face;
     bool shoulders = false;
     bool partial = false, palm = false, palmLoaded = false;
@@ -57,12 +62,51 @@ class Models
         auto size = SizeofResource(mod, res);
         if (!p || size < 16)
             throw std::runtime_error("Empty model");
-        // The pinned PyTorch graph uses opset 14 without IR 10 features.
-        // The Windows 11 ORT 1.17 reader understands IR through version 9.
-        std::vector<BYTE> model(p, p + size);
-        if (id == 201 && model[0] == 8 && model[1] == 10)
-            model[1] = 9;
-        check(api->CreateSessionFromArray(env, model.data(), size, opt, &session));
+        check(api->SetIntraOpNumThreads(opt, id == 201 ? threads : 1));
+        check(api->CreateSessionFromArray(env, p, size, opt, &session));
+    }
+    int threads = 2;
+    OrtValue *history[4]{};
+    void matting(const BYTE *p, int w, int h, Prediction &out)
+    {
+        load(segment, 201);
+        const auto [mw, mh, area] = out.size;
+        prepare(p, w, h, mw, mh, false);
+        const int64_t shape[] = {1, 3, mh, mw}, empty[] = {1, 1, 1, 1};
+        const char *names[] = {"src", "r1i", "r2i", "r3i", "r4i", "downsample_ratio"};
+        const char *outputs[] = {"pha", "r1o", "r2o", "r3o", "r4o"};
+        float zero = 0, ratio = 1;
+        OrtValue *src = nullptr, *down = nullptr, *initial = nullptr, *values[5]{};
+        auto release = [&] {
+            for (auto x : {src, down, initial})
+                if (x) api->ReleaseValue(x);
+            for (auto x : values)
+                if (x) api->ReleaseValue(x);
+        };
+        auto tensor = [&](float *ptr, size_t n, const int64_t *dims, size_t rank, OrtValue **value) {
+            check(api->CreateTensorWithDataAsOrtValue(memory, ptr, n * sizeof(float), dims, rank,
+                                                       ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, value));
+        };
+        try
+        {
+            tensor(rgb.data(), rgb.size(), shape, 4, &src);
+            tensor(&ratio, 1, empty, 1, &down);
+            tensor(&zero, 1, empty, 4, &initial);
+            const OrtValue *args[] = {src, initial, initial, initial, initial, down};
+            for (int i = 0; i < 4; ++i)
+                if (history[i]) args[i + 1] = history[i];
+            check(api->Run(segment, nullptr, names, args, 6, outputs, 5, values));
+            std::copy_n(data(values[0], area), area, out.mask.begin());
+            // Retain the recurrent tensors for the next frame in this session only.
+            for (int i = 0; i < 4; ++i)
+                std::swap(history[i], values[i + 1]);
+        }
+        catch (...)
+        {
+            release();
+            throw;
+        }
+        release();
     }
     void run(OrtSession *s, int w, int h, const char *input, const char **names, size_t count,
              OrtValue **outputs, bool channelsLast = false)
@@ -119,8 +163,9 @@ class Models
     }
 
   public:
-    void init()
+    void init(int maskThreads = 2)
     {
+        threads = maskThreads;
         dll = LoadLibraryExW(L"onnxruntime.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         auto base =
             dll ? reinterpret_cast<decltype(&OrtGetApiBase)>(GetProcAddress(dll, "OrtGetApiBase"))
@@ -130,12 +175,14 @@ class Models
         check(api->CreateEnv(ORT_LOGGING_LEVEL_ERROR, "VirtualKiyo", &env));
         check(api->DisableTelemetryEvents(env));
         check(api->CreateSessionOptions(&opt));
-        check(api->SetIntraOpNumThreads(opt, 1));
+        check(api->AddSessionConfigEntry(opt, "session.intra_op.allow_spinning", "0"));
         check(api->SetInterOpNumThreads(opt, 1));
         check(api->CreateCpuMemoryInfo(OrtArenaAllocator, OrtMemTypeDefault, &memory));
     }
     ~Models()
     {
+        for (auto x : history)
+            if (x) api->ReleaseValue(x);
         if (hands)
             api->ReleaseSession(hands);
         if (detect)
@@ -185,16 +232,7 @@ class Models
         try
         {
             if (mask)
-            {
-                load(segment, 201);
-                prepare(p, w, h, mw, mh, false);
-                const char *names[] = {"alphas"};
-                run(segment, mw, mh, "pixel_values", names, 1, v);
-                auto alpha = data(v[0], area);
-                std::copy_n(alpha, area, out.mask.begin());
-                api->ReleaseValue(v[0]);
-                v[0] = nullptr;
-            }
+                matting(p, w, h, out);
             if (face)
             {
                 load(detect, 202);

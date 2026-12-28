@@ -868,6 +868,7 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
     });
     page.effects = effects::Effects::sample();
     page.ai.mode = 3;
+    page.ai.quality = 2;
     page.ai.background = cover::Cover {
         id: [34; 16],
         name: "Фон.jpg".into(),
@@ -878,6 +879,10 @@ fn virtual_preset_restores_output_filters_and_auto_controls() {
     };
     let profile = Profile::capture(&page, "Вечер".into()).unwrap();
     let mut legacy = serde_json::to_value(&profile).unwrap();
+    legacy["ai"].as_object_mut().unwrap().remove("quality");
+    let old: Profile = serde_json::from_value(legacy.clone()).unwrap();
+    assert_eq!(old.ai.quality, 1);
+    assert_eq!(old.ai.mode, 3);
     legacy.as_object_mut().unwrap().remove("ai");
     let legacy: Profile = serde_json::from_value(legacy).unwrap();
     assert!(legacy.ai == ai::Ai::default());
