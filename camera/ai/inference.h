@@ -15,6 +15,11 @@ struct FaceBox
 {
     float x = .5f, y = .4f, width = 0, height = 0;
 };
+struct Palm
+{
+    float x = 0, y = 0, radius = 0; // in 192 x 108 content coordinates
+};
+using Palms = std::array<Palm, 2>;
 struct MaskSize
 {
     int mw, mh, area;
@@ -199,7 +204,7 @@ class Models
             FreeLibrary(dll);
     }
     // Palm detector uses a square NHWC tensor. All Kiyo outputs are 16:9.
-    bool hasPalm(const BYTE *p, int w, int h)
+    bool hasPalm(const BYTE *p, int w, int h, Palms *locations = nullptr)
     {
         load(hands, 204);
         constexpr int side = 192, rows = 108, plane = side * rows;
@@ -209,20 +214,45 @@ class Models
             for (int c = 0; c < 3; c++)
                 padded[((side - rows) / 2 * side + i) * 3 + c] = rgb[c * plane + i];
         rgb.swap(padded);
-        const char *name = "Identity_1";
-        OrtValue *scores = nullptr;
+        const char *names[] = {"Identity_1", "Identity"};
+        OrtValue *output[2]{};
         try
         {
-            run(hands, side, side, "input_1", &name, 1, &scores, true);
-            auto values = data(scores, 2016);
-            bool found = *std::max_element(values, values + 2016) > 1.f; // sigmoid > 0.73
-            api->ReleaseValue(scores);
+            run(hands, side, side, "input_1", names, 2, output, true);
+            auto scores = data(output[0], 2016);
+            bool found = *std::max_element(scores, scores + 2016) > 1.f;
+            if (locations)
+            {
+                *locations = {};
+                auto boxes = data(output[1], 2016 * 18);
+                // Two anchors per 8px cell, then six per 16px cell.
+                for (auto &palm : *locations)
+                {
+                    float best = 1.f;
+                    for (int i = 0; i < 2016; ++i)
+                    {
+                        if (!(scores[i] > best)) continue;
+                        int step = i < 1152 ? 8 : 16;
+                        int cell = i < 1152 ? i / 2 : (i - 1152) / 6;
+                        auto b = boxes + 18 * i;
+                        float x = (cell % (side / step) + .5f) * step + b[0];
+                        float y = (cell / (side / step) + .5f) * step + b[1] - (side - rows) / 2;
+                        float r = .5f * std::max(b[2], b[3]);
+                        if (!(x >= 0 && x < side && y >= 0 && y < rows && r >= 2 && r <= 45)) continue;
+                        auto first = (*locations)[0];
+                        if (&palm != &(*locations)[0] && std::hypot(x - first.x, y - first.y) < r + first.radius)
+                            continue;
+                        palm = {x, y, r};
+                        best = scores[i];
+                    }
+                }
+            }
+            for (auto v : output) api->ReleaseValue(v);
             return found;
         }
         catch (...)
         {
-            if (scores)
-                api->ReleaseValue(scores);
+            for (auto v : output) if (v) api->ReleaseValue(v);
             throw;
         }
     }

@@ -38,6 +38,8 @@ class Vision
             unsigned confirmations = 0;
             ULONGLONG lastSubject = 0;
             ULONGLONG lastPalmCheck = 0;
+            Palms palms{};
+            bool confidentPalm = false;
             for (;;)
             {
                 std::unique_lock lock(mutex);
@@ -61,7 +63,13 @@ class Vision
                     auto original = count();
                     if (find && !supportedFace(result))
                         result.face = {};
-                    matte.filter(result);
+                    if (now - lastPalmCheck >= 100)
+                    {
+                        confidentPalm = models.hasPalm(frame.data(), w, h, &palms);
+                        result.palmLoaded = true;
+                        lastPalmCheck = now;
+                    }
+                    matte.filter(result, palms);
                     if (find)
                     {
                         confirmations = result.face.width ? std::min(2u, confirmations + 1) : 0;
@@ -71,15 +79,8 @@ class Vision
                             !result.face.width && body.matches(frame.data(), w, h, result);
                         bool lost = awayEnabled && !result.face.width && !result.shoulders;
                         result.partial = lost && croppedTorso(result, result.partial);
-                        if (!lost || result.partial)
-                            result.palm = false;
-                        else if (now - lastPalmCheck >= 300)
-                        {
-                            result.palm = models.hasPalm(frame.data(), w, h);
-                            result.palmLoaded = true;
-                            lastPalmCheck = now;
-                        }
-                        if (result.face.width || result.shoulders || result.partial || result.palm)
+                        result.palm = lost && !result.partial && confidentPalm;
+                        if (result.face.width || result.shoulders || result.partial || confidentPalm)
                             lastSubject = now;
                     }
                     // A disconnected illustration can itself be the largest mask in an empty room.

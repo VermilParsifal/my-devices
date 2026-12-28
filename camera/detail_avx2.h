@@ -27,7 +27,7 @@ template <int divisor, int shift> inline V divide(V magnitude, V sign)
     auto q = _mm256_srli_epi16(_mm256_mulhi_epu16(magnitude, lanes(multiplier)), shift);
     return _mm256_sign_epi16(q, sign);
 }
-__declspec(noinline) inline int temporal(BYTE *p, BYTE *prev, int n, int strength)
+__declspec(noinline) inline int temporal(BYTE *p, const BYTE *prev, int n, int strength)
 {
     int i = 0;
     for (; i + 16 <= n; i += 16)
@@ -37,7 +37,6 @@ __declspec(noinline) inline int temporal(BYTE *p, BYTE *prev, int n, int strengt
         V factor = _mm256_mullo_epi16(abs, _mm256_subs_epu16(lanes(32), abs));
         V delta = divide<4000, 11>(_mm256_mullo_epi16(factor, lanes(strength)), d);
         V result = _mm256_add_epi16(a, delta);
-        store(prev + i, result);
         store(p + i, result);
     }
     return i;

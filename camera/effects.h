@@ -51,14 +51,16 @@ struct Config
     int values[Count]{};
     BYTE cube[cubeBytes]{};
     char name[128]{};
-    BYTE reserved = 0;
+    // Formerly reserved. Zero enables the improvements for existing presets.
+    enum Noise : BYTE { Light = 1, Motion = 2, Chroma = 4, Protect = 8 };
+    BYTE noiseDisabled = 0;
     int operator[](Field i) const
     {
         return (enabled & (1u << i)) ? values[i] : 0;
     }
     bool valid() const
     {
-        if (version != 1 || enabled >> Count || name[127])
+        if (version != 1 || enabled >> Count || name[127] || noiseDisabled > 15)
             return false;
         for (int i = 0; i < Count; ++i)
         {
@@ -116,6 +118,11 @@ inline YUV rgb(int r, int g, int b)
             128 + ((-38 * r - 74 * g + 112 * b + 128) >> 8),
             128 + ((112 * r - 94 * g - 18 * b + 128) >> 8)};
 }
+struct NoiseMask
+{
+    const float *pixels = nullptr;
+    int width = 0, height = 0;
+};
 struct Processor
 {
     bool useAvx2 = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE) != FALSE;
@@ -289,25 +296,111 @@ struct Processor
             p[n + 2 * i + 1] = j < 0 ? BYTE(fill.v) : scratch[n + j + 1];
         }
     }
-    void detail(BYTE *p)
+    void blend(BYTE *dst, const BYTE *history, int length, int strength)
+    {
+        int i = useAvx2 ? simd::temporal(dst, history, length, strength) : 0;
+        for (; i < length; ++i)
+        {
+            int d = history[i] - dst[i];
+            int weight = std::max(0, 32 - std::abs(d)) * strength;
+            dst[i] = BYTE(dst[i] + d * weight / 4000);
+        }
+    }
+    std::vector<BYTE> foreground;
+    void denoise(BYTE *p, NoiseMask mask, DWORD flags)
+    {
+        const int n = w * h, strength = c[Temporal];
+        const bool chroma = !(c.noiseDisabled & Config::Chroma);
+        const bool protect = !(c.noiseDisabled & Config::Protect);
+        const int bytes = chroma ? n + n / 2 : n;
+        if (previous.size() != size_t(bytes))
+        {
+            previous.assign(p, p + bytes);
+            return;
+        }
+        // Project the last available output matte back to sensor blocks before grading.
+        const int cols = (w + 15) / 16;
+        bool guided = protect && mask.pixels;
+        if (guided)
+        {
+            foreground.assign(cols * ((h + 7) / 8), 0);
+            for (int y = 0; y < mask.height; ++y)
+                for (int x = 0; x < mask.width; ++x)
+                {
+                    if (mask.pixels[y * mask.width + x] < .45f) continue;
+                    int sx = (2 * x + 1) * w / (2 * mask.width);
+                    int sy = (2 * y + 1) * h / (2 * mask.height);
+                    if (flags & mirrorFlag) sx = w - 1 - sx;
+                    int pos = geometry ? map[sy * w + sx] : sy * w + sx;
+                    if (pos >= 0) foreground[pos / w / 8 * cols + pos % w / 16] = 1;
+                }
+        }
+        // Match even offsets so each luma block and its NV12 chroma stay aligned.
+        for (int y = 0; y < h; y += 8)
+            for (int x = 0; x < w; x += 16)
+            {
+                const int bw = std::min(16, w - x), bh = std::min(8, h - y);
+                const int pos = y * w + x;
+                int dx = 0, dy = 0, amount = strength;
+                if (bw == 16 && bh == 8)
+                {
+                    int sum = 0, edges = 0, error = 0;
+                    for (int j = 1; j < 8; j += 2)
+                        for (int i = 1; i < 16; i += 4)
+                        {
+                            int k = pos + j * w + i;
+                            sum += p[k];
+                            edges += abs(p[k] - p[k - 1]) + abs(p[k] - p[k - w]);
+                            error += abs(p[k] - previous[k]);
+                        }
+                    if (!(c.noiseDisabled & Config::Light))
+                        amount = std::min(100, strength * std::clamp(128 - sum / 64, 72, 120) / 100);
+                    if (protect && edges > 32 * 16) amount = amount * 3 / 4;
+                    if (guided && foreground[y / 8 * cols + x / 16]) amount = amount * 4 / 5;
+                    if (!(c.noiseDisabled & Config::Motion) && error > 16 * 9)
+                    {
+                        int best = error;
+                        for (int v : {-2, 0, 2})
+                            for (int u : {-2, 0, 2})
+                            {
+                                if ((!u && !v) || x + u < 0 || y + v < 0 ||
+                                    x + u + bw > w || y + v + bh > h) continue;
+                                int cost = 0;
+                                for (int j = 1; j < 8; j += 2)
+                                    for (int i = 1; i < 16; i += 4)
+                                    {
+                                        int k = pos + j * w + i;
+                                        cost += abs(p[k] - previous[k + v * w + u]);
+                                    }
+                                if (cost < best && cost * 4 < error * 3)
+                                {
+                                    best = cost;
+                                    dx = u;
+                                    dy = v;
+                                }
+                            }
+                        if (best > 16 * 16) amount /= 3;
+                    }
+                }
+                for (int j = 0; j < bh; ++j)
+                {
+                    int k = pos + j * w;
+                    blend(p + k, previous.data() + k + dy * w + dx, bw, amount);
+                }
+                if (chroma)
+                    for (int j = 0; j < bh / 2; ++j)
+                    {
+                        int k = n + (y / 2 + j) * w + x;
+                        blend(p + k, previous.data() + k + dy / 2 * w + dx, bw, amount);
+                    }
+            }
+        memcpy(previous.data(), p, bytes);
+    }
+    void detail(BYTE *p, NoiseMask mask, DWORD flags)
     {
         int n = w * h;
-        const int temp = c[Temporal];
-        if (temp)
-        {
-            if (previous.size() != size_t(n))
-                previous.assign(p, p + n);
-            else
-            {
-                int i = useAvx2 ? simd::temporal(p, previous.data(), n, temp) : 0;
-                for (; i < n; i++)
-                {
-                    int d = previous[i] - p[i];
-                    int weight = std::max(0, 32 - std::abs(d)) * temp;
-                    previous[i] = p[i] = BYTE(p[i] + d * weight / 4000);
-                }
-            }
-        }
+        if (c[Temporal])
+            denoise(p, mask, flags);
         if (!details)
             return;
         memcpy(scratch.data(), p, n);
@@ -375,7 +468,7 @@ struct Processor
         }
         return rgb(a[0], a[1], a[2]);
     }
-    void process(BYTE *p, int width, int height, DWORD flags)
+    void process(BYTE *p, int width, int height, DWORD flags, NoiseMask mask = {})
     {
         if (c[Bypass])
             return;
@@ -397,7 +490,7 @@ struct Processor
                 prepareTone();
             }
             if (details || c[Temporal])
-                detail(p);
+                detail(p, mask, flags);
             if (graded)
             {
                 if (tone)

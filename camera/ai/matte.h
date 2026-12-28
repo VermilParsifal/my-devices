@@ -96,7 +96,7 @@ inline bool supportedFace(const Prediction &r)
 struct SilhouetteFilter
 {
     std::vector<unsigned> labels, queue;
-    void filter(Prediction &p)
+    void filter(Prediction &p, const Palms &palms = {})
     {
         const auto [mw, mh, area] = p.size;
         labels.assign(area, 0);
@@ -139,10 +139,31 @@ struct SilhouetteFilter
                 size = unsigned(queue.size());
             }
         }
+        // Preserve detached RVM components only around a detected hand.
+        // Never promote a whole poster just because it touches a finger.
         if (size < area / 100)
         {
-            std::fill(p.mask.begin(), p.mask.end(), 0.f);
-            return;
+            if (!palms[0].radius)
+            {
+                std::fill(p.mask.begin(), p.mask.end(), 0.f);
+                return;
+            }
+            best = area + 1; // No main component. Keep only validated hand regions.
+        }
+        for (auto hand : palms)
+        {
+            if (!hand.radius) continue;
+            float scale = mw / 192.f;
+            int cx = int(hand.x * scale), cy = int(hand.y * scale);
+            int radius = int(hand.radius * scale * 2.6f);
+            for (int y = std::max(0, cy - radius); y <= std::min(mh - 1, cy + radius); ++y)
+                for (int x = std::max(0, cx - radius); x <= std::min(mw - 1, cx + radius); ++x)
+                {
+                    int i = y * mw + x;
+                    if (p.mask[i] < .16f || (x - cx) * (x - cx) + (y - cy) * (y - cy) > radius * radius) continue;
+                    labels[i] = best;
+                    p.mask[i] = std::min(1.f, p.mask[i] * 1.35f);
+                }
         }
         // Extend only into the original feathered edge, without expanding opacity.
         for (int i = 0; i < area; i++)

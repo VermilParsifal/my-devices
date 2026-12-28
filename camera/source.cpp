@@ -490,7 +490,11 @@ struct Pump final : RuntimeClass<Classic, IUnknown>, Counted
                         if (focus)
                             autofocus.frame(pixels, width, height, lastFrame);
                         compare.send(pixels, width, height);
-                        processor.process(pixels, width, height, effects);
+                        kiyo::NoiseMask guide;
+                        if (ai && (ai->c.mode || ai->c.away) && ai->pred.tick &&
+                            lastFrame - ai->pred.tick < 250)
+                            guide = {ai->pred.mask.data(), ai->pred.size.mw, ai->pred.size.mh};
+                        processor.process(pixels, width, height, effects, guide);
                         if (ai) ai->process(pixels, width, height, lastFrame, masked);
                         if (masked)
                             preview.send(pixels, width, height);

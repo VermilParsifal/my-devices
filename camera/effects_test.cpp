@@ -117,6 +117,36 @@ static void checkGrade()
 int main()
 {
     checkDetails();
+    {
+        Config config;
+        set(config, Temporal, 100);
+        Processor proc;
+        proc.configure(config);
+        std::vector<BYTE> a(64 * 32 * 3 / 2, 100);
+        proc.process(a.data(), 64, 32, 0);
+        std::fill(a.begin(), a.end(), 110);
+        a[99] = 220;
+        proc.process(a.data(), 64, 32, 0);
+        assert(a[0] < 110 && a.back() < 110 && a[99] == 220);
+        config.noiseDisabled = Config::Chroma;
+        proc.configure(config);
+        std::fill(a.begin(), a.end(), 100);
+        proc.process(a.data(), 64, 32, 0);
+        assert(a.front() == 100);
+        std::fill(a.begin(), a.end(), 110);
+        proc.process(a.data(), 64, 32, 0);
+        assert(a.front() < 110 && a.back() == 110);
+        // A two-pixel translation plus noise should use the aligned history.
+        for (int y = 0; y < 32; ++y)
+            for (int x = 0; x < 64; ++x)
+            {
+                proc.previous[y * 64 + x] = BYTE(30 + (x % 8) * 20);
+                a[y * 64 + x] = BYTE(38 + ((x + 2) % 8) * 20);
+            }
+        auto noisy = a[16];
+        proc.process(a.data(), 64, 32, 0);
+        assert(a[16] < noisy && a[16] >= noisy - 8);
+    }
     checkGrade();
     Config c;
     Processor fx;

@@ -97,6 +97,11 @@ int main()
             for (int x = 90; x < 140; x++)
                 out.mask[y * out.size.mw + x] = 1;
         kiyo::SilhouetteFilter matte;
+        auto withHand = out;
+        kiyo::Palms palms{};
+        palms[0] = {34, 12, 6};
+        matte.filter(withHand, palms);
+        if (withHand.mask[15 * out.size.mw + 45] != 1) return 27;
         matte.filter(out);
         if (kiyo::croppedTorso(out))
             return 22;

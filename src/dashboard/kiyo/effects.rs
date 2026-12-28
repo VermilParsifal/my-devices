@@ -8,6 +8,8 @@ const BYPASS: usize = 30;
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Effects {
     enabled: u32,
+    #[serde(default)]
+    noise_disabled: u8,
     values: [i32; 31],
     cube: Vec<u8>,
     name: String,
@@ -21,7 +23,7 @@ struct Wire {
     values: [i32; 31],
     cube: [u8; BYTES],
     name: [u8; 128],
-    reserved: u8,
+    noise_disabled: u8,
 }
 unsafe extern "C" {
     fn kiyo_effects(data: *mut Wire, size: usize, op: i32) -> i32;
@@ -68,7 +70,7 @@ impl Effects {
             values: self.values,
             cube: [0; BYTES],
             name: [0; 128],
-            reserved: 0,
+            noise_disabled: self.noise_disabled,
         };
         if self.name.len() > 127
             || self.name.contains('\0')
@@ -92,6 +94,7 @@ impl Effects {
                 .into_owned();
         Self {
             enabled: w.enabled,
+            noise_disabled: w.noise_disabled,
             values: w.values,
             cube: if name.is_empty() {
                 vec![]
@@ -314,6 +317,21 @@ impl CameraPage {
                                 "Локальный контраст",
                             ],
                         );
+                        ui.add_enabled_ui(fx.on(14) && fx.values[14] > 0, |ui| {
+                            ui.collapsing("Настройки шума между кадрами", |ui| {
+                                for (bit, label, hint) in [
+                                    (1, "Адаптация к свету", "Сильнее сглаживает тёмные участки"),
+                                    (2, "Компенсация движения", "Сопоставляет смещённые участки соседних кадров"),
+                                    (4, "Цветовой шум", "Сглаживает колебания цвета"),
+                                    (8, "Защита деталей", "Сохраняет контуры и снижает сглаживание человека при активной маске RVM"),
+                                ] {
+                                    let mut enabled = fx.noise_disabled & bit == 0;
+                                    if ui.checkbox(&mut enabled, label).on_hover_text(hint).changed() {
+                                        fx.noise_disabled ^= bit;
+                                    }
+                                }
+                            });
+                        });
                         ui.small("Смягчение действует на близкие к коже оттенки по всему кадру.");
                     }
                 }
@@ -374,14 +392,27 @@ impl CameraPage {
 impl Effects {
     pub(super) fn sample() -> Self {
         let mut fx = Self {
+            noise_disabled: 5,
             name: "тест.cube".into(),
             cube: vec![128; BYTES],
             ..Default::default()
         };
-        for (i, v) in [(0, 24), (LUT, 40), (19, 50), (27, 3), (29, 0xaaccff)] {
+        for (i, v) in [(0, 24), (LUT, 40), (14, 80), (19, 50), (27, 3), (29, 0xaaccff)] {
             fx.values[i] = v;
             fx.enable(i, true);
         }
         fx
     }
+}
+
+#[test]
+fn noise_options_roundtrip_and_legacy() {
+    let mut json = serde_json::to_value(Effects::sample()).unwrap();
+    let restored: Effects = serde_json::from_value(json.clone()).unwrap();
+    assert_eq!(restored.wire().unwrap().noise_disabled, 5);
+    assert!(restored.persist(true).is_ok());
+    json.as_object_mut().unwrap().remove("noise_disabled");
+    let old: Effects = serde_json::from_value(json).unwrap();
+    assert_eq!(old.wire().unwrap().noise_disabled, 0);
+    assert!(old.on(14));
 }
