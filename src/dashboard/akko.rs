@@ -201,7 +201,7 @@ impl Editor {
             ctx.request_repaint();
         });
     }
-    pub fn show(&mut self, ui: &mut Ui, charge: Option<u8>) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, charge: Option<u8>, connection: Presence) -> bool {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(Ok(b)) => {
@@ -236,10 +236,16 @@ impl Editor {
                 {
                     job = Some(Job::Read)
                 }
+                if matches!(connection, Presence::Bluetooth) {
+                    ui.colored_label(READY, "Bluetooth");
+                }
                 ui.colored_label(
                     MUTED,
                     charge.map_or_else(
-                        || "Заряд · нет данных Windows".into(),
+                        || match connection {
+                            Presence::Receiver => "Заряд · приёмник не сообщает".into(),
+                            _ => "Заряд · нет данных".into(),
+                        },
                         |v| format!("Заряд · {v}%"),
                     ),
                 );
@@ -278,8 +284,8 @@ impl Editor {
                         }
                     }
                     ui.separator();
-                    ui.colored_label(READY, format!("{} Гц", 1000 / w.draft.rates[w.draft.active as usize] as u16))
-                        .on_hover_text("Настройка из памяти профиля");
+                    ui.colored_label(MUTED, format!("Профиль · {} Гц", 1000 / w.draft.rates[w.draft.active as usize] as u16))
+                        .on_hover_text("Значение из профиля. Фактическая частота соединения не измеряется.");
                     ui.colored_label(MUTED, if self.local{"Копия на ПК"}else{"USB · прошивка 2.12"});
                 });
                 ui.separator();
@@ -877,7 +883,7 @@ fn akko_tabs_read_only_until_edited() {
                     ..Default::default()
                 },
                 |ui| {
-                    e.show(ui, None);
+                    e.show(ui, None, Presence::Receiver);
                     assert!(
                         ui.min_rect().width() <= width + 1.,
                         "tab {tab} width {} > {width}",

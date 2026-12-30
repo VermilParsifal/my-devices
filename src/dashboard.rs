@@ -616,8 +616,11 @@ impl eframe::App for Dashboard {
                                     }
                                 }
                                 Page::Keyboard => {
+                                    let connection = DEVICES.iter().zip(&self.snapshot.devices)
+                                        .find(|(device, _)| matches!(device.kind, Kind::Keyboard))
+                                        .map(|(_, state)| *state).unwrap_or_default();
                                     if !self.hidden
-                                        && self.keyboard.show(ui, self.snapshot.akko_charge)
+                                        && self.keyboard.show(ui, self.snapshot.akko_charge, connection)
                                     {
                                         self.back_to_devices()
                                     }
@@ -1009,6 +1012,7 @@ fn device_card(
 fn status(ui: &mut Ui, presence: Presence) {
     let (text, color) = match presence {
         Presence::Connected => ("Обнаружено", READY),
+        Presence::Bluetooth => ("Подключено · Bluetooth", READY),
         Presence::XInput => ("Подключён", READY),
         Presence::Receiver => ("Виден приёмник", SUN),
         Presence::Absent => ("Нет подключения", MUTED),
