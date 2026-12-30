@@ -9,7 +9,7 @@ $root = Join-Path $env:LOCALAPPDATA 'my-devices'
 $camera = Join-Path $env:ProgramFiles 'my-devices\Camera'
 $key = 'HKLM:\SOFTWARE\my-devices\Virtual Kiyo'
 $items = [ordered]@{}
-foreach ($name in 'tray-enabled','Kiyo/profiles.json','fifine.json','gamepad/config.json','gamepad/lighting.json','Pulsar/settings/default-stage','Pulsar/settings/follow-dpi') {
+foreach ($name in 'tray-enabled','Akko/profiles.json','Kiyo/profiles.json','fifine.json','gamepad/config.json','gamepad/lighting.json','Pulsar/settings/default-stage','Pulsar/settings/follow-dpi') {
     $path = Join-Path $root $name
     if (!(Test-Path -LiteralPath $path)) {
         $path = Join-Path $root ($name.Replace('Kiyo/profiles.json','kiyo-profiles.json').Replace('Pulsar/settings/','Pulsar/'))

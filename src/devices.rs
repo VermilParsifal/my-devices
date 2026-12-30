@@ -42,6 +42,7 @@ pub struct Device {
 }
 
 enum Detection {
+    Akko,
     Usb(&'static str),
     Pnp(&'static str),
     Gamepad,
@@ -56,7 +57,7 @@ pub const DEVICES: &[Device] = &[
         category: "Клавиатура",
         detail: "",
         kind: Kind::Keyboard,
-        detect: Detection::Usb("25A7&PID_FA19"),
+        detect: Detection::Akko,
     },
     Device {
         name: "HATOR Pulsar 2 Pro Wireless",
@@ -158,14 +159,89 @@ pub const DEVICES: &[Device] = &[
     },
 ];
 
+#[cfg(test)]
 pub fn scan() -> Vec<Presence> {
-    scan_ids(connected_ids())
+    scan_with_charge().0
+}
+
+pub fn scan_with_charge() -> (Vec<Presence>, Option<u8>) {
+    use windows_sys::Win32::Devices::{
+        DeviceAndDriverInstallation::{CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW},
+        Properties::{
+            DEVPKEY_Device_BusReportedDeviceDesc, DEVPROP_TYPE_BYTE, DEVPROP_TYPE_STRING,
+            DEVPROPKEY,
+        },
+    };
+    let mut ids = connected_ids();
+    let mut charge = None;
+    // The VID/PID also belong to unrelated keyboards. Check the USB product
+    // string here, then the board number and firmware in the HID editor.
+    if let Some(ids) = &mut ids {
+        ids.retain(|id| {
+            let expected = if id.starts_with(r"USB\VID_3151&PID_4002") {
+                "AKKO Multi-modes Keyboard-B"
+            } else if id.starts_with(r"USB\VID_25A7&PID_FA19") {
+                "Akko 2.4G wireless Keyboard"
+            } else {
+                return true;
+            };
+            let mut node = 0;
+            let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
+            if unsafe { CM_Locate_DevNodeW(&mut node, wide.as_ptr(), 0) } != CR_SUCCESS {
+                return false;
+            }
+            let mut kind = 0;
+            let mut name = [0u16; 128];
+            let mut size = size_of_val(&name) as u32;
+            if unsafe {
+                CM_Get_DevNode_PropertyW(
+                    node,
+                    &DEVPKEY_Device_BusReportedDeviceDesc,
+                    &mut kind,
+                    name.as_mut_ptr().cast(),
+                    &mut size,
+                    0,
+                )
+            } != CR_SUCCESS
+                || kind != DEVPROP_TYPE_STRING
+                || !from_wide(&name).eq_ignore_ascii_case(expected)
+            {
+                return false;
+            }
+            // System.Devices.BatteryLife is optional. Never infer 0% from an echo.
+            let prop = DEVPROPKEY {
+                fmtid: windows_sys::core::GUID::from_u128(0x49cd1f76_5626_4b17_a4e8_18b4aa1a2213),
+                pid: 10,
+            };
+            let mut level = 0;
+            size = 1;
+            if unsafe { CM_Get_DevNode_PropertyW(node, &prop, &mut kind, &mut level, &mut size, 0) }
+                == CR_SUCCESS
+                && kind == DEVPROP_TYPE_BYTE
+                && size == 1
+                && level <= 100
+            {
+                charge = Some(level)
+            }
+            true
+        });
+    }
+    (scan_ids(ids), charge)
 }
 fn scan_ids(ids: Option<Vec<String>>) -> Vec<Presence> {
     DEVICES
         .iter()
         .map(|device| {
             let present = match device.detect {
+                Detection::Akko => {
+                    let cable = matches_prefix(&ids, r"USB\VID_3151&PID_4002");
+                    if cable == Some(false)
+                        && matches_prefix(&ids, r"USB\VID_25A7&PID_FA19") == Some(true)
+                    {
+                        return Presence::Receiver;
+                    }
+                    cable
+                }
                 Detection::Usb(id) => matches_prefix(&ids, &format!("USB\\VID_{id}")),
                 Detection::Pnp(id) => matches_prefix(&ids, id),
                 Detection::Gamepad => return gamepad(&ids),
@@ -299,6 +375,7 @@ fn peripheral_detection_ignores_port_suffix() {
             let found = scan_ids(Some(ids));
             for (i, dev) in DEVICES.iter().enumerate() {
                 match dev.detect {
+                    Detection::Akko => assert!(matches!(found[i], Presence::Receiver)),
                     Detection::Usb(_) => {
                         assert!(matches!(found[i], Presence::Connected), "{}", dev.name)
                     }

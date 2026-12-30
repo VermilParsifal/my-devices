@@ -11,7 +11,7 @@ function Read-DeviceSettings([string]$Archive) {
             $name = $entry.FullName
             $total += $entry.Length
             if ($entry.Length -gt 64MB -or $total -gt 256MB -or $data.ContainsKey($name)) { throw 'Invalid size or duplicate' }
-            if ($name -notmatch "^(manifest\.json|covers/$id\.nv12|settings/(tray-enabled|mic-tray-icon|fifine\.json|kiyo-profiles\.json|Kiyo/(profiles\.json|covers/$id\.(png|jpg|nv12))|gamepad/(config|lighting)\.json|Pulsar/((profiles/)?profile-[1-6]\.(bin|json)|(bindings/)?buttons-[1-6]\.json|(settings/)?buttons-0\.json|(settings/)?(default-stage|follow-dpi))))\z") { throw 'Unexpected archive entry' }
+            if ($name -notmatch "^(manifest\.json|covers/$id\.nv12|settings/(Akko/profiles\.json|tray-enabled|mic-tray-icon|fifine\.json|kiyo-profiles\.json|Kiyo/(profiles\.json|covers/$id\.(png|jpg|nv12))|gamepad/(config|lighting)\.json|Pulsar/((profiles/)?profile-[1-6]\.(bin|json)|(bindings/)?buttons-[1-6]\.json|(settings/)?buttons-0\.json|(settings/)?(default-stage|follow-dpi))))\z") { throw 'Unexpected archive entry' }
             $stream = $entry.Open()
             try {
                 $bytes = [byte[]]::new($entry.Length)

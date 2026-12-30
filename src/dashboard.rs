@@ -14,6 +14,7 @@ use crate::monitors::{
 };
 use crate::panel::{Icons, Item};
 use crate::tray::{Event, Tray};
+mod akko;
 mod fifine;
 mod headphones;
 mod kiyo;
@@ -35,6 +36,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Keyboard,
     Camera,
     Mouse,
     Devices,
@@ -45,6 +47,7 @@ enum Page {
 }
 
 pub struct Dashboard {
+    keyboard: akko::Editor,
     camera: kiyo::CameraPage,
     transfer: transfer::Transfer,
     mouse: pulsar::Editor,
@@ -95,6 +98,7 @@ impl Dashboard {
             gamepad.shared.clone(),
         );
         let mut app = Self {
+            keyboard: Default::default(),
             mouse,
             mic,
             mic_tray,
@@ -394,7 +398,14 @@ impl Dashboard {
                 } else {
                     presence
                 };
-                let battery = if matches!(DEVICES[index].kind, Kind::Mouse) {
+                let battery = if matches!(DEVICES[index].kind, Kind::Keyboard) {
+                    self.snapshot.akko_charge.map(|percent| {
+                        crate::battery::Power::Level(crate::battery::Battery {
+                            percent,
+                            charging: false,
+                        })
+                    })
+                } else if matches!(DEVICES[index].kind, Kind::Mouse) {
                     mouse.map(|s| s.battery)
                 } else if matches!(DEVICES[index].kind, Kind::Headset) {
                     self.headset.map(crate::battery::Power::Level)
@@ -410,7 +421,11 @@ impl Dashboard {
                     self.headphones.preset(),
                     self.mic.status(),
                 ) {
-                    if matches!(DEVICES[index].kind, Kind::Mouse) {
+                    if matches!(DEVICES[index].kind, Kind::Keyboard) {
+                        self.page = Page::Keyboard;
+                        self.keyboard
+                            .open(ui.ctx(), matches!(presence, Presence::Connected));
+                    } else if matches!(DEVICES[index].kind, Kind::Mouse) {
                         self.page = Page::Mouse;
                         self.mouse.refresh();
                     } else if matches!(DEVICES[index].kind, Kind::Camera) {
@@ -539,7 +554,7 @@ impl eframe::App for Dashboard {
         }
         if (matches!(
             self.page,
-            Page::Displays | Page::Headset | Page::Microphone | Page::Camera
+            Page::Displays | Page::Headset | Page::Microphone | Page::Camera | Page::Keyboard
         ) || (self.page == Page::Mouse && !self.mouse.recording())
             || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -547,6 +562,7 @@ impl eframe::App for Dashboard {
             self.back_to_devices();
         }
         let scroll_id = match self.page {
+            Page::Keyboard => "keyboard-settings",
             Page::Camera => "camera-settings",
             Page::Mouse => "mouse-settings",
             Page::Devices => "device-dashboard",
@@ -597,6 +613,13 @@ impl eframe::App for Dashboard {
                                         }
                                     } else {
                                         self.camera.close();
+                                    }
+                                }
+                                Page::Keyboard => {
+                                    if !self.hidden
+                                        && self.keyboard.show(ui, self.snapshot.akko_charge)
+                                    {
+                                        self.back_to_devices()
                                     }
                                 }
                                 Page::Mouse => {
@@ -879,11 +902,13 @@ fn device_card(
         ui.horizontal(|ui| match (device.kind, presence) {
             (Kind::Gamepad, Presence::Receiver) => status_label(ui, "На док-станции", SUN),
             (Kind::Mouse, Presence::Receiver) => status_label(ui, "В режиме сна", SUN),
+            (Kind::Keyboard, Presence::Receiver) => status_label(ui, "Приёмник 2,4 ГГц", SUN),
             _ => status(ui, presence),
         });
         if (matches!(device.kind, Kind::Gamepad)
             && matches!(presence, Presence::Connected | Presence::XInput))
-            || (matches!(device.kind, Kind::Headset | Kind::Mouse) && battery.is_some())
+            || (matches!(device.kind, Kind::Headset | Kind::Mouse | Kind::Keyboard)
+                && battery.is_some())
         {
             let mut label = battery.map_or_else(
                 || "Заряд —".to_owned(),
@@ -928,6 +953,13 @@ fn device_card(
                     MUTED
                 },
             ));
+        } else if matches!(device.kind, Kind::Keyboard) {
+            let detail = if matches!(presence, Presence::Connected) {
+                "USB · Настройки клавиатуры"
+            } else {
+                "Настройка по USB · Fn + U"
+            };
+            ui.label(RichText::new(detail).size(11.).color(MUTED));
         } else if matches!(device.kind, Kind::Microphone) {
             let (text, color) = fifine::summary(mic);
             ui.label(RichText::new(text).size(11.).color(color));
@@ -939,7 +971,12 @@ fn device_card(
     });
     if !matches!(
         device.kind,
-        Kind::Gamepad | Kind::Headset | Kind::Microphone | Kind::Mouse | Kind::Camera
+        Kind::Gamepad
+            | Kind::Headset
+            | Kind::Microphone
+            | Kind::Mouse
+            | Kind::Camera
+            | Kind::Keyboard
     ) {
         return false;
     }
