@@ -91,7 +91,7 @@ pub const DEVICES: &[Device] = &[
     Device {
         name: "Ajazz AKP153R",
         category: "Макропад",
-        detail: "",
+        detail: "15 кнопок · Боковой экран",
         kind: Kind::Deck,
         detect: Detection::Usb("0300&PID_1020"),
     },

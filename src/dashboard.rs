@@ -15,6 +15,7 @@ use crate::monitors::{
 use crate::panel::{Icons, Item};
 use crate::tray::{Event, Tray};
 mod akko;
+mod deck;
 mod fifine;
 mod headphones;
 mod kiyo;
@@ -36,6 +37,7 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Deck,
     Keyboard,
     Camera,
     Mouse,
@@ -47,6 +49,7 @@ enum Page {
 }
 
 pub struct Dashboard {
+    deck: deck::Editor,
     keyboard: akko::Editor,
     camera: kiyo::CameraPage,
     transfer: transfer::Transfer,
@@ -98,6 +101,7 @@ impl Dashboard {
             gamepad.shared.clone(),
         );
         let mut app = Self {
+            deck: deck::Editor::new(mic.clone()),
             keyboard: Default::default(),
             mouse,
             mic,
@@ -425,6 +429,8 @@ impl Dashboard {
                         self.page = Page::Keyboard;
                         self.keyboard
                             .open(ui.ctx(), matches!(presence, Presence::Connected));
+                    } else if matches!(DEVICES[index].kind, Kind::Deck) {
+                        self.page = Page::Deck;
                     } else if matches!(DEVICES[index].kind, Kind::Mouse) {
                         self.page = Page::Mouse;
                         self.mouse.refresh();
@@ -554,7 +560,7 @@ impl eframe::App for Dashboard {
         }
         if (matches!(
             self.page,
-            Page::Displays | Page::Headset | Page::Microphone | Page::Camera | Page::Keyboard
+            Page::Displays | Page::Headset | Page::Microphone | Page::Camera | Page::Keyboard | Page::Deck
         ) || (self.page == Page::Mouse && !self.mouse.recording())
             || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -562,6 +568,7 @@ impl eframe::App for Dashboard {
             self.back_to_devices();
         }
         let scroll_id = match self.page {
+            Page::Deck => "deck-settings",
             Page::Keyboard => "keyboard-settings",
             Page::Camera => "camera-settings",
             Page::Mouse => "mouse-settings",
@@ -614,6 +621,9 @@ impl eframe::App for Dashboard {
                                     } else {
                                         self.camera.close();
                                     }
+                                }
+                                Page::Deck => {
+                                    if !self.hidden && self.deck.show(ui) { self.back_to_devices(); }
                                 }
                                 Page::Keyboard => {
                                     let connection = DEVICES.iter().zip(&self.snapshot.devices)
@@ -980,6 +990,7 @@ fn device_card(
             | Kind::Mouse
             | Kind::Camera
             | Kind::Keyboard
+            | Kind::Deck
     ) {
         return false;
     }

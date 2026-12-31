@@ -1,0 +1,159 @@
+use super::*;
+use image::{RgbImage, codecs::jpeg::JpegEncoder, imageops};
+use std::ptr::null_mut;
+use windows_sys::{
+    Win32::{Foundation::RECT, Graphics::Gdi::*},
+    core::w,
+};
+pub fn load(file: &Path) -> Result<Vec<u8>, String> {
+    if fs::metadata(file).map_err(err)?.len() > 16 * 1024 * 1024 {
+        return Err("Файл больше 16 МБ".into());
+    }
+    let mut r = image::ImageReader::open(file)
+        .map_err(err)?
+        .with_guessed_format()
+        .map_err(err)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    r.limits(limits);
+    let rgba = r
+        .decode()
+        .map_err(err)?
+        .resize(85, 85, imageops::FilterType::Lanczos3)
+        .into_rgba8();
+    let mut out = image::RgbaImage::from_pixel(85, 85, image::Rgba([0, 0, 0, 255]));
+    imageops::overlay(
+        &mut out,
+        &rgba,
+        ((85 - rgba.width()) / 2).into(),
+        ((85 - rgba.height()) / 2).into(),
+    );
+    Ok(image::DynamicImage::ImageRgba8(out).into_rgb8().into_raw())
+}
+
+fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32) {
+    if label.is_empty() {
+        return;
+    }
+    let wide = label
+        .chars()
+        .take(64)
+        .collect::<String>()
+        .encode_utf16()
+        .collect::<Vec<_>>();
+    // Render into a top-down DIB to support Cyrillic without shipping a font.
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return;
+        }
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as _;
+        info.bmiHeader.biWidth = 85;
+        info.bmiHeader.biHeight = -85;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut ptr = null_mut();
+        let bmp = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut ptr, null_mut(), 0);
+        if bmp.is_null() {
+            DeleteDC(dc);
+            return;
+        }
+        let prev = SelectObject(dc, bmp);
+        let pixels = std::slice::from_raw_parts_mut(ptr as *mut u8, 85 * 85 * 4);
+        for (src, dst) in img.pixels().zip(pixels.chunks_exact_mut(4)) {
+            let [r, g, b] = src.0;
+            dst.copy_from_slice(&[b, g, r, 0])
+        }
+        let font = CreateFontW(-size, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0xffffff);
+        let mut rect = RECT {
+            left: 1,
+            right: 84,
+            top,
+            bottom,
+        };
+        DrawTextW(
+            dc,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut rect,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+        GdiFlush();
+        for (dst, src) in img.pixels_mut().zip(pixels.chunks_exact(4)) {
+            dst.0 = [src[2], src[1], src[0]]
+        }
+        SelectObject(dc, old);
+        SelectObject(dc, prev);
+        DeleteObject(font);
+        DeleteObject(bmp);
+        DeleteDC(dc);
+    }
+}
+pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
+    let bg = book
+        .images
+        .get(&k.image)
+        .and_then(|b| RgbImage::from_raw(85, 85, b.clone()));
+    let has = bg.is_some();
+    let mut img = bg.unwrap_or_else(|| {
+        RgbImage::from_pixel(
+            85,
+            85,
+            image::Rgb(if k.action.is_empty() && k.title.is_empty() {
+                [0, 0, 0]
+            } else {
+                [20, 53, 71]
+            }),
+        )
+    });
+    let text = if has { k.title.clone() } else { k.text() };
+    if !value.is_empty() {
+        let tag = if k.title.is_empty() {
+            match k.action.as_str() {
+                "Cpu_Clock" => "ГГц",
+                "NetWork" => "МБ/с",
+                _ => k.label(),
+            }
+        } else {
+            &k.title
+        };
+        if has {
+            for p in img.pixels_mut() {
+                for c in &mut p.0 {
+                    *c /= 3
+                }
+            }
+        }
+        caption(&mut img, tag, 4, 34, 16);
+        caption(&mut img, value, 33, 78, 23)
+    } else if has && !text.is_empty() {
+        for p in img.pixels_mut().skip(85 * 63) {
+            for c in &mut p.0 {
+                *c /= 3
+            }
+        }
+        caption(&mut img, &text, 63, 85, 14)
+    } else {
+        caption(
+            &mut img,
+            &text,
+            0,
+            85,
+            if text.chars().count() > 6 { 13 } else { 20 },
+        )
+    }
+    img
+}
+pub fn encode(img: &RgbImage) -> Vec<u8> {
+    let mut bytes = vec![];
+    JpegEncoder::new_with_quality(&mut bytes, 90)
+        .encode_image(&imageops::rotate270(img))
+        .expect("85px RGB to Vec");
+    bytes
+}
