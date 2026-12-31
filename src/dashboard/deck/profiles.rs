@@ -19,6 +19,8 @@ pub struct Book {
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Backdrop {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clock_color: Option<[u8; 3]>,
     pub color: [u8; 3],
     pub image: String,
     pub strip: String,
@@ -51,6 +53,8 @@ pub struct Key {
     pub icon_color: Option<[u8; 3]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alternate_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub widget_color: Option<[u8; 3]>,
     #[serde(skip)]
     pub underlay: String,
     #[serde(skip)]
@@ -297,7 +301,7 @@ impl Book {
     pub fn visual(&self, pos: Pos, i: usize) -> Key {
         let mut k = self.keys(pos)[i].clone();
         let id = &self.profiles[pos.0].pages[pos.1];
-        if !self.backgrounds.get(id).is_some_and(|bg| bg.original) {
+        if !self.backgrounds.get(id).is_some_and(|bg| bg.original) || k.action == "soundpadplay" {
             if k.image.starts_with("vendor")
                 && (monitor::supports(&k.action)
                     || stats::dynamic(&k.action)
@@ -323,6 +327,7 @@ impl Book {
                     return Key {
                         action: ["clock_h", "clock_m", "date"][i / 6].into(),
                         image: format!("clock-{}", i / 6),
+                        widget_color: bg.clock_color,
                         ..Default::default()
                     };
                 }

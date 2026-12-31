@@ -213,6 +213,11 @@ impl Book {
             .map(|im| im.resize_exact(85, 85, FilterType::Triangle).into_rgb8())
             .unwrap_or_else(|| RgbImage::new(85, 85));
         for (id, data) in &self.images {
+            if id.eq_ignore_ascii_case("neon:nvidia") && data.len() == 85 * 85 * 4 {
+                self.masks
+                    .insert(id.clone(), Arc::new(neon::sharp_logo(data).into_raw()));
+                continue;
+            }
             if !id.starts_with("vendor") || data.len() != 85 * 85 * 3 {
                 continue;
             }
@@ -229,7 +234,26 @@ impl Book {
                 })
                 .count()
                 > 3000;
-            let mask = if blue_back {
+            // Soundpad's white glyph was flattened onto a turquoise disk.
+            // Its red channel separates the speaker from both disk and corners.
+            let sound = src
+                .pixels()
+                .filter(|p| {
+                    p[0].abs_diff(49) < 16 && p[1].abs_diff(175) < 16 && p[2].abs_diff(145) < 16
+                })
+                .count()
+                > 2200
+                && self
+                    .pages
+                    .values()
+                    .flatten()
+                    .any(|k| k.image == *id && k.action == "soundpadplay");
+            let mask = if sound {
+                image::RgbaImage::from_fn(85, 85, |x, y| {
+                    let a = (u16::from(src[(x, y)][0].saturating_sub(75)) * 255 / 170).min(255);
+                    image::Rgba([255, 255, 255, a as u8])
+                })
+            } else if blue_back {
                 image::RgbaImage::from_fn(85, 85, |x, y| {
                     let r = src[(x, y)][0];
                     image::Rgba([

@@ -6,7 +6,9 @@ mod actions;
 mod argus;
 mod assets;
 mod audio;
+mod colors;
 mod edit;
+mod removal;
 mod sensors;
 mod shadow;
 use edit::Drag;
@@ -50,6 +52,8 @@ pub struct Editor {
     icons: bool,
     backgrounds: bool,
     batch: media::Batch,
+    colors: Option<colors::Picker>,
+    removal: Option<removal::Pending>,
     second: bool,
     selection: u32,
     paint: [u8; 3],
@@ -116,6 +120,8 @@ impl Editor {
             icons: false,
             backgrounds: false,
             batch: Default::default(),
+            colors: None,
+            removal: None,
             second: false,
             selection: 0,
             paint: [22, 40, 66],
@@ -432,6 +438,14 @@ impl Editor {
                 ui.label("Для этого подключения доступен вывод в три отдельные области.");
             }
             ui.label("Исходные виджеты сохранены.");
+            let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
+            if let Some(bg) = self.book.backgrounds.get_mut(id)
+                && bg.strip == "clock"
+                && let Some(color) = colors::palette(ui, "Цвет часов", bg.clock_color, false, true)
+            {
+                bg.clock_color = color;
+                self.dirty = true;
+            }
             if ui.button("Вернуть виджеты").clicked() {
                 self.book
                     .backgrounds
@@ -589,6 +603,7 @@ impl Editor {
             }
         });
         self.icon_palette(ui, alt);
+        self.widget_palette(ui);
         self.cell_background(ui);
     }
     fn icon_palette(&mut self, ui: &mut Ui, alt: bool) {
@@ -622,55 +637,7 @@ impl Editor {
         if targets == 0 {
             return;
         }
-        let mut change = None;
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Цвет иконки");
-            let mut rgb = chosen.unwrap_or([255; 3]);
-            if ui
-                .color_edit_button_srgb(&mut rgb)
-                .on_hover_text("Выбрать свой цвет")
-                .changed()
-            {
-                change = Some(Some(rgb));
-            }
-            if mixed {
-                ui.small("Разные");
-            }
-            if ui
-                .add_enabled(mixed || chosen.is_some(), egui::Button::new("Оригинал"))
-                .clicked()
-            {
-                change = Some(None);
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
-            for rgb in [
-                [255, 255, 255],
-                [255, 85, 101],
-                [255, 180, 65],
-                [74, 230, 158],
-                [49, 213, 255],
-                [102, 144, 255],
-                [187, 128, 255],
-                [255, 113, 207],
-            ] {
-                let [r, g, b] = rgb;
-                let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.), Sense::click());
-                ui.painter()
-                    .circle_filled(rect.center(), 8., Color32::from_rgb(r, g, b));
-                if response.hovered() || response.has_focus() || (!mixed && chosen == Some(rgb)) {
-                    ui.painter()
-                        .circle_stroke(rect.center(), 10., Stroke::new(1., Color32::WHITE));
-                }
-                if response
-                    .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
-                    .clicked()
-                {
-                    change = Some(Some(rgb));
-                }
-            }
-        });
+        let change = colors::palette(ui, "Цвет иконки", chosen, mixed, true);
         if let Some(color) = change {
             let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
             for (i, key) in self.book.pages.get_mut(id).unwrap().iter_mut().enumerate() {
@@ -1119,6 +1086,13 @@ impl Editor {
                     ui.close();
                 }
             });
+            removal::Kind::Profile.button(
+                ui,
+                &self.book,
+                pos,
+                &mut self.removal,
+                self.assets.busy(),
+            );
         });
         ui.add_space(6.);
         ui.separator();
@@ -1150,6 +1124,13 @@ impl Editor {
                     }
                     start = range.end;
                 }
+                removal::Kind::Section.button(
+                    ui,
+                    &self.book,
+                    pos,
+                    &mut self.removal,
+                    self.assets.busy(),
+                );
             });
         }
         row(ui, "Страница", &mut |ui| {
@@ -1176,6 +1157,7 @@ impl Editor {
             if ui.button("На главную").clicked() {
                 pos.1 = 0;
             }
+            removal::Kind::Page.button(ui, &self.book, pos, &mut self.removal, self.assets.busy());
         });
         if pos != self.pos {
             self.select(pos);
@@ -1221,10 +1203,11 @@ impl Editor {
                 self.file.clear();
             }
         }
-        self.shortcuts(ui);
+        if self.colors.is_none() && self.removal.is_none() {
+            self.shortcuts(ui);
+        }
         let back = ui
             .horizontal_wrapped(|ui| {
-                self.shortcuts(ui);
                 let back = ui.button("← Устройства").clicked();
                 ui.heading("AJAZZ AKP153R");
                 ui.colored_label(
@@ -1237,6 +1220,13 @@ impl Editor {
                 );
                 if ui.button("Фон").clicked() {
                     self.backgrounds = true;
+                }
+                if ui
+                    .button("Цвета…")
+                    .on_hover_text("Иконки и виджеты на одной или нескольких страницах")
+                    .clicked()
+                {
+                    self.colors = Some(colors::Picker::new(self.pos));
                 }
                 if ui.button("Обновить экран").clicked() {
                     self.send(Request::Refresh);
@@ -1272,6 +1262,8 @@ impl Editor {
                 });
             }
         });
+        self.color_dialog(ui.ctx());
+        self.remove_dialog(ui.ctx());
         self.publish();
         back
     }
@@ -1306,7 +1298,9 @@ impl Editor {
                         .min_size(vec2(175., 34.)),
                     )
                     .clicked()
-                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)))
+                    || self.removal.is_none()
+                        && self.colors.is_none()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)))
             {
                 self.message = self.save().err().unwrap_or_else(|| "Сохранено".into());
             }

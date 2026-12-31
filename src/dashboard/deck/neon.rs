@@ -9,6 +9,21 @@ pub(super) struct Icon {
 
 // This local pack includes a blank tile with the same stars and grid.
 pub(super) fn isolate(src: &RgbImage, blank: &RgbImage) -> RgbaImage {
+    // On dense marks (notably NVIDIA), bloom fills in the negative space.
+    // Keep the hard white strokes and their antialiased edges instead.
+    let dense = src.pixels().filter(|p| p[1] > 210).count() * 5 > src.len() / 3;
+    if dense {
+        let mask = RgbaImage::from_fn(src.width(), src.height(), |x, y| {
+            let g = src[(x, y)][1];
+            let a = if g > blank[(x, y)][1].saturating_add(82) {
+                (u16::from(g.saturating_sub(155)) * 255 / 80).min(255) as u8
+            } else {
+                0
+            };
+            image::Rgba([255, 255, 255, a])
+        });
+        return outline(&mask);
+    }
     // The green channel separates the white strokes from the purple haze.
     // Rebuild the halo from those strokes so it cannot carry the grid.
     let lines = image::GrayImage::from_fn(src.width(), src.height(), |x, y| {
@@ -29,6 +44,33 @@ pub(super) fn isolate(src: &RgbImage, blank: &RgbImage) -> RgbaImage {
         let color = |v: u16| ((255 * a + v * h) / total) as u8;
         image::Rgba([color(227), color(90), 255, total as u8])
     })
+}
+// Keep the one-pixel keyline separate from the tinted foreground.
+fn outline(mask: &RgbaImage) -> RgbaImage {
+    let (w, h) = mask.dimensions();
+    RgbaImage::from_fn(w, h, |x, y| {
+        let pixel = mask[(x, y)];
+        if pixel[3] < 48
+            && (y.saturating_sub(1)..=(y + 1).min(h - 1))
+                .any(|j| (x.saturating_sub(1)..=(x + 1).min(w - 1)).any(|i| mask[(i, j)][3] > 150))
+        {
+            image::Rgba([0, 0, 0, 170])
+        } else {
+            pixel
+        }
+    })
+}
+
+// The older transparent pack already contains bloom. Reconstruct the
+// high-contrast mark in memory without overwriting the user's PNG.
+pub(super) fn sharp_logo(data: &[u8]) -> RgbaImage {
+    let mask = RgbaImage::from_fn(85, 85, |x, y| {
+        let i = (85 * y + x) as usize * 4;
+        let strength = u16::from(data[i + 1]) * u16::from(data[i + 3]) / 255;
+        let alpha = (strength.saturating_sub(155) * 255 / 80).min(255);
+        image::Rgba([255, 255, 255, alpha as u8])
+    });
+    outline(&mask)
 }
 pub(super) fn import() -> Result<usize, String> {
     let src = PathBuf::from(std::env::var_os("APPDATA").ok_or("Нет APPDATA")?)
@@ -77,12 +119,16 @@ pub(super) fn paint(book: &Book, id: &str, img: &mut RgbImage, tint: Option<[u8;
     let Some(data) = pixels.filter(|v| v.len() == 85 * 85 * 4) else {
         return false;
     };
+    let outlined = id.starts_with("clear:")
+        || book.masks.contains_key(id)
+        || id.eq_ignore_ascii_case("neon:nvidia");
     // A fully opaque import has no silhouette. Preserve its shading instead
     // of replacing the entire square with one solid color.
     let opaque = tint.is_some() && data.chunks_exact(4).all(|p| p[3] == 255);
     for (p, rgba) in img.pixels_mut().zip(data.chunks_exact(4)) {
         let a = rgba[3] as u16;
         let ink = match tint {
+            Some(_) if outlined && rgba == [0, 0, 0, 170] => [0; 3],
             Some(color) if opaque => {
                 let light =
                     (77 * u16::from(rgba[0]) + 150 * u16::from(rgba[1]) + 29 * u16::from(rgba[2]))
@@ -113,10 +159,13 @@ pub(super) fn load(ctx: &Context) -> Vec<Icon> {
             continue;
         };
         let name = path.file_stem().unwrap().to_string_lossy().into_owned();
-        let pixels = src
+        let mut pixels = src
             .resize_exact(85, 85, imageops::FilterType::Lanczos3)
             .into_rgba8()
             .into_raw();
+        if name.eq_ignore_ascii_case("nvidia") {
+            pixels = sharp_logo(&pixels).into_raw();
+        }
         let texture = ctx.load_texture(
             &name,
             egui::ColorImage::from_rgba_unmultiplied([85, 85], &pixels),

@@ -779,3 +779,99 @@ fn audio_and_sound_options_persist() {
     let clone: Book = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
     assert!(clone.pages == b.pages);
 }
+
+#[test]
+fn speaker_mask_drops_turquoise_and_keeps_white_glyph() {
+    let mut b = blank();
+    let k = &mut b.pages.get_mut("0").unwrap()[0];
+    k.action = "soundpadplay".into();
+    k.image = "vendor-test".into();
+    let mut data = [49, 175, 145].repeat(85 * 85);
+    data[0..3].fill(255);
+    data[3..6].fill(0);
+    b.images.insert("vendor-test".into(), data.clone());
+    b.prepare_media().unwrap();
+    let mask = &b.masks["vendor-test"];
+    assert_eq!(&mask[..4], &[255; 4]);
+    assert_eq!(mask[7], 0);
+    assert_eq!(mask[11], 0);
+    assert_eq!(b.images["vendor-test"], data);
+}
+
+#[test]
+fn dense_logo_keeps_open_lines_when_recolored() {
+    let mut b = blank();
+    let blank = image::RgbImage::new(85, 85);
+    let mut src = blank.clone();
+    for x in 10..76 {
+        for y in 10..76 {
+            src[(x, y)] = if (35..40).contains(&x) {
+                image::Rgb([120, 110, 130])
+            } else {
+                image::Rgb([255; 3])
+            };
+        }
+    }
+    let mask = neon::isolate(&src, &blank);
+    b.masks
+        .insert("vendor-test".into(), Arc::new(mask.into_raw()));
+    let k = Key {
+        image: "clear:vendor-test".into(),
+        icon_color: Some([0, 255, 0]),
+        underlay: "colorffffff".into(),
+        ..Default::default()
+    };
+    let tile = render::tile(&b, &k, "");
+    assert_eq!(tile[(34, 40)].0, [0, 255, 0]);
+    assert_eq!(tile[(37, 40)].0, [255; 3]);
+    assert_eq!(tile[(35, 40)].0, [85; 3]);
+}
+
+#[test]
+fn open_picker_and_cancel_removal_without_mutating_book() {
+    let mut e = offline_editor();
+    let ctx = Context::default();
+    configure_theme(&ctx);
+    let render = |e: &mut Editor, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1104., 850.))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            e.show(ui);
+        });
+        out.textures_delta.clear();
+        out.shapes
+            .into_iter()
+            .filter_map(|s| match s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let escape = || {
+        vec![egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }]
+    };
+    let before = serde_json::to_vec(&e.book.pages).unwrap();
+    e.colors = Some(colors::Picker::new(e.pos));
+    render(&mut e, vec![]);
+    let labels = render(&mut e, vec![]);
+    assert!(labels.iter().any(|s| s == "Весь профиль"));
+    render(&mut e, escape());
+    assert!(e.colors.is_none());
+    e.removal = Some(removal::Pending::for_test(e.pos));
+    render(&mut e, vec![]);
+    let labels = render(&mut e, vec![]);
+    assert!(labels.iter().any(|s| s == "Удалить страницу?"));
+    render(&mut e, escape());
+    assert!(e.removal.is_none());
+    assert_eq!(serde_json::to_vec(&e.book.pages).unwrap(), before);
+    assert!(!e.dirty);
+}

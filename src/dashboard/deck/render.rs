@@ -20,7 +20,7 @@ pub(super) fn decode(file: &Path) -> Result<image::DynamicImage, String> {
     r.limits(limits);
     r.decode().map_err(err)
 }
-fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32) {
+fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32, color: [u8; 3]) {
     if label.is_empty() {
         return;
     }
@@ -57,7 +57,8 @@ fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32) {
         let font = CreateFontW(-size, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 4, 0, w!("Segoe UI"));
         let old = SelectObject(dc, font);
         SetBkMode(dc, TRANSPARENT as i32);
-        SetTextColor(dc, 0xffffff);
+        let [r, g, b] = color;
+        SetTextColor(dc, u32::from_le_bytes([r, g, b, 0]));
         let mut rect = RECT {
             left: 1,
             right: 84,
@@ -120,6 +121,14 @@ pub(super) fn display_on(
         }
         return display_on(book, &face, "", continuous, base);
     }
+    let ink = if stats::dynamic(&k.action) {
+        k.widget_color.unwrap_or([255; 3])
+    } else {
+        [255; 3]
+    };
+    let caption = |img: &mut RgbImage, label: &str, top, bottom, size| {
+        caption(img, label, top, bottom, size, ink)
+    };
     let source = if k.image.starts_with("tabler:")
         || k.image.starts_with("clear:")
         || book
