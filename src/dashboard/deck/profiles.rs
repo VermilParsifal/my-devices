@@ -16,6 +16,8 @@ pub struct Book {
     pub groups: BTreeMap<String, String>,
     #[serde(default)]
     pub backgrounds: BTreeMap<String, Backdrop>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock_image: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Backdrop {
@@ -307,7 +309,19 @@ impl Book {
             pages: BTreeMap::from([(id.clone(), Default::default())]),
             ..Default::default()
         };
-        if let Some(mut bg) = self.backgrounds.get(id).cloned() {
+        if let Some(movie) = self.movies.get(&self.lock_image).filter(|m| m.full_panel()) {
+            // The lock image spans both surfaces. Do not inherit cell overrides,
+            // a hidden strip or the clock from the underlying page.
+            view.movies.insert(self.lock_image.clone(), movie.clone());
+            view.backgrounds.insert(
+                id.clone(),
+                Backdrop {
+                    image: self.lock_image.clone(),
+                    side: self.lock_image.clone(),
+                    ..Default::default()
+                },
+            );
+        } else if let Some(mut bg) = self.backgrounds.get(id).cloned() {
             if bg.strip == "clock" {
                 bg.strip.clear();
             }

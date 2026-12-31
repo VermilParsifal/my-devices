@@ -201,6 +201,7 @@ fn editor_fits_dashboard() {
                     .unwrap_or_else(|| panic!("missing {name} at {width}"))
             };
             if idx == 2 && width >= 920. {
+                label("Блокировка");
                 label("Боковой экран…");
                 label("Вся панель…");
             }
@@ -719,6 +720,98 @@ fn addon_catalog_and_shortcuts() {
         assert!(stats::dynamic(a));
     }
 }
+#[test]
+fn lock_background_is_global_and_survives_asset_cleanup_and_reload() {
+    let mut ed = offline_editor();
+    ed.book.add(None);
+    let bg = ed.book.backgrounds.entry("0".into()).or_default();
+    bg.strip = "clock".into();
+    bg.cells.insert(0, "colorff0000".into());
+    ed.book.backgrounds.entry("1".into()).or_default().strip = "hidden".into();
+    let before = ed.book.backgrounds.clone();
+    let ctx = Context::default();
+    let mut gif = Some(media::demo(6)[4..].to_vec());
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        let mut out = ctx.run_ui(Default::default(), |ui| {
+            if let Some(bytes) = gif.take() {
+                ed.assets
+                    .apply(ui, String::new(), assets::Target::Lock, bytes, [50, 50, 0]);
+                ed.pos = (1, 0);
+            }
+            ed.poll_assets(ui);
+        });
+        out.textures_delta.clear();
+        if !ed.assets.busy() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(ed.dirty, "{}", ed.message);
+    assert!(ed.book.backgrounds == before);
+    let id = ed.book.lock_image.clone();
+    assert!(ed.book.movies[&id].animated());
+    ed.book.prune_media();
+    let mut loaded: Book =
+        serde_json::from_slice(&serde_json::to_vec(&ed.snapshot()).unwrap()).unwrap();
+    loaded.prepare_media().unwrap();
+    assert_eq!(loaded.lock_image, id);
+    let movie = &loaded.movies[&id];
+    for pos in [(0, 0), (0, 1), (1, 0)] {
+        let view = loaded.background_only(pos);
+        assert!(view.animated(pos));
+        assert!(view.keys(pos).iter().all(|k| *k == Key::default()));
+        assert_eq!(view.visual(pos, 0).layer, Some((id.clone(), 0, 0)));
+        let corner = movie.button(0, 0);
+        assert_eq!(
+            render::display(&view, &view.visual(pos, 0), "", true),
+            corner
+        );
+        let side = media::canvas(&view, pos, &Default::default(), 0);
+        assert!(side.pixels().all(|p| p == corner.get_pixel(0, 0)));
+    }
+    assert_eq!(loaded.visual((0, 0), 5).action, "clock_h");
+    loaded.lock_image.clear();
+    loaded.prune_media();
+    assert!(!loaded.movies.contains_key(&id) && !loaded.images.contains_key(&id));
+    assert_eq!(
+        loaded.background_only((0, 0)).visual((0, 0), 0).image,
+        "colorff0000"
+    );
+}
+
+#[test]
+fn lock_panel_previews_static_image_and_keeps_it_after_page_replacement() {
+    let mut ed = offline_editor();
+    let mut png = std::io::Cursor::new(vec![6, 50, 50, 0]);
+    png.set_position(4);
+    image::RgbImage::from_pixel(16, 9, image::Rgb([41, 66, 90]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let id = "media-lock".to_string();
+    ed.book.lock_image = id.clone();
+    ed.book.images.insert(id.clone(), png.into_inner());
+    ed.book.prepare_media().unwrap();
+    ed.book.backgrounds.entry("0".into()).or_default().image = id.clone();
+    ed.book.backgrounds.remove("0");
+    ed.book.prune_media();
+    assert!(!ed.book.movies[&id].animated());
+    let view = ed.book.background_only((0, 1));
+    assert_eq!(
+        media::canvas(&view, (0, 1), &Default::default(), 0)[(0, 0)].0,
+        [41, 66, 90]
+    );
+    ed.lock_panel.open = true;
+    let ctx = Context::default();
+    let mut out = ctx.run_ui(Default::default(), |ui| {
+        ui.set_width(270.);
+        ed.appearance(ui);
+    });
+    out.textures_delta.clear();
+    assert!(out.shapes.iter().any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Вернуть фон текущей страницы")));
+    assert!(ed.book.backgrounds.is_empty());
+}
+
 #[test]
 fn icons_async_keep_original_page() {
     let (tx, _rx) = std::sync::mpsc::channel();

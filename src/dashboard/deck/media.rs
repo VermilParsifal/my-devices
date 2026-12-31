@@ -144,6 +144,9 @@ impl Movie {
     pub fn animated(&self) -> bool {
         self.frames.len() > 1
     }
+    pub(super) fn full_panel(&self) -> bool {
+        self.kind == 6
+    }
     pub fn index(&self) -> usize {
         let t = self.start.elapsed().as_millis() as u64 % self.duration;
         self.frames.partition_point(|(end, _)| *end <= t)
@@ -195,15 +198,18 @@ impl Book {
             })
     }
     pub fn prepare_media(&mut self) -> Result<(), String> {
-        for bg in self.backgrounds.values() {
-            for id in [&bg.side, &bg.image] {
-                if id.starts_with("media-")
-                    && !self.movies.contains_key(id)
-                    && let Some(bytes) = self.images.get(id)
-                {
-                    self.movies
-                        .insert(id.clone(), Arc::new(Movie::decode(bytes)?));
-                }
+        let sources = self
+            .backgrounds
+            .values()
+            .flat_map(|bg| [&bg.side, &bg.image])
+            .chain(std::iter::once(&self.lock_image));
+        for id in sources {
+            if id.starts_with("media-")
+                && !self.movies.contains_key(id)
+                && let Some(bytes) = self.images.get(id)
+            {
+                self.movies
+                    .insert(id.clone(), Arc::new(Movie::decode(bytes)?));
             }
         }
         // The original import flattened the alpha channel. Derive masks without modifying it.
@@ -277,6 +283,107 @@ impl Book {
         Ok(())
     }
 }
+#[derive(Default)]
+pub(super) struct LockPanel {
+    pub open: bool,
+    path: String,
+    preview: Option<(String, usize, egui::TextureHandle)>,
+}
+
+impl LockPanel {
+    fn show_image(&mut self, ui: &mut Ui, id: &str, movie: &Movie) {
+        let frame = movie.index();
+        if self
+            .preview
+            .as_ref()
+            .is_none_or(|(name, n, _)| name != id || *n != frame)
+        {
+            let thumb =
+                image::imageops::resize(&movie.frames[frame].1, 320, 180, FilterType::Nearest);
+            let image = egui::ColorImage::from_rgb([320, 180], thumb.as_raw());
+            if let Some((name, n, texture)) = &mut self.preview {
+                if name != id {
+                    *name = id.to_owned();
+                }
+                *n = frame;
+                texture.set(image, Default::default());
+            } else {
+                let texture = ui
+                    .ctx()
+                    .load_texture("lock-preview", image, Default::default());
+                self.preview = Some((id.to_owned(), frame, texture));
+            }
+        }
+        let width = ui.available_width().min(320.);
+        if let Some((_, _, texture)) = &self.preview {
+            ui.image((texture.id(), vec2(width, width * 9. / 16.)));
+        }
+        if movie.animated() {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Editor {
+    pub(super) fn lock_background(&mut self, ui: &mut Ui, page: &str) {
+        ui.label(RichText::new("При блокировке Windows · Win+L").strong());
+        ui.small("Один фон на все кнопки и боковой экран во всех профилях. Нажатия отключены.");
+        let panel = &mut self.lock_panel;
+        let id = &self.book.lock_image;
+        let mut change = None;
+        if let Some(movie) = self.book.movies.get(id).filter(|m| m.full_panel()) {
+            panel.show_image(ui, id, movie);
+            if ui
+                .add_enabled(
+                    !self.assets.busy(),
+                    egui::Button::new("Вернуть фон текущей страницы"),
+                )
+                .clicked()
+            {
+                change = Some(String::new());
+            }
+        } else {
+            panel.preview = None;
+            ui.label("Сейчас используется фон открытой страницы.");
+        }
+        ui.separator();
+        ui.small("PNG, JPEG или GIF · до 16 МБ");
+        ui.small("Вся панель · 854 × 480 · 427∶240");
+        ui.push_id("lock-image", |ui| assets::image_path(ui, &mut panel.path));
+        ui.add_enabled_ui(!self.assets.busy(), |ui| {
+            let button = if panel.path.trim().is_empty() {
+                "Выбрать файл…"
+            } else {
+                "Кадрировать…"
+            };
+            if ui.button(button).clicked()
+                && let Some(path) = assets::pick_path(&mut panel.path)
+            {
+                self.assets
+                    .choose(ui, String::new(), assets::Target::Lock, path);
+            }
+            if let Some(bg) = self.book.backgrounds.get(page)
+                && &bg.image != id
+                && self
+                    .book
+                    .movies
+                    .get(&bg.image)
+                    .is_some_and(|m| m.full_panel())
+                && ui.button("Взять панораму этой страницы").clicked()
+            {
+                change = Some(bg.image.clone());
+            }
+        });
+        if let Some(image) = change {
+            self.book.lock_image = image;
+            self.book.prune_media();
+            self.dirty = true;
+            self.message.clear();
+        }
+        ui.small("После выбора нажми «Сохранить профиль», чтобы оставить фон после перезапуска.");
+    }
+}
+
 pub fn canvas(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -> RgbImage {
     let mut full = book
         .movie(pos)

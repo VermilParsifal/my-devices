@@ -1,10 +1,32 @@
 use super::*;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+
+pub(super) fn image_path(ui: &mut Ui, field: &mut String) {
+    let path = ui.add(
+        egui::TextEdit::singleline(field)
+            .desired_width(ui.available_width() - 6.)
+            .hint_text("Вставь путь или перетащи файл"),
+    );
+    if path.contains_pointer()
+        && let Some(p) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+    {
+        *field = p.display().to_string();
+    }
+}
+
+pub(super) fn pick_path(field: &mut String) -> Option<String> {
+    if field.trim().is_empty() {
+        icons::browse()
+    } else {
+        Some(std::mem::take(field))
+    }
+}
 pub(super) enum Target {
     Icon(usize, bool, Key),
     Cells(u32),
     Page(u32),
     Side,
+    Lock,
 }
 type Loaded = (Vec<Vec<u8>>, Option<Arc<media::Movie>>);
 type ImageJob = (String, Target, Receiver<Result<Loaded, String>>);
@@ -120,6 +142,7 @@ impl Target {
     fn kind(&self) -> u8 {
         match self {
             Self::Side => 1,
+            Self::Lock => 6,
             Self::Page(n) => *n as u8,
             _ => 0,
         }
@@ -291,9 +314,9 @@ impl Editor {
             }
             Ok(Ok(v)) => v,
         };
-        let Some(keys) = self.book.pages.get_mut(&page) else {
+        if !matches!(target, Target::Lock) && !self.book.pages.contains_key(&page) {
             return;
-        };
+        }
         let mut id = format!("wall-{}", self.book.images.len());
         while self.book.images.contains_key(&id)
             || self.book.images.contains_key(&format!("{id}-0"))
@@ -302,6 +325,7 @@ impl Editor {
         }
         match target {
             Target::Icon(i, alt, original) => {
+                let keys = self.book.pages.get_mut(&page).unwrap();
                 if keys[i] != original {
                     self.message =
                         "Кнопка изменилась во время загрузки. Выбери картинку ещё раз".into();
@@ -328,7 +352,7 @@ impl Editor {
                     }
                 }
             }
-            Target::Side | Target::Page(_) => {
+            Target::Side | Target::Page(_) | Target::Lock => {
                 let kind = target.kind();
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 id = format!(
@@ -341,32 +365,42 @@ impl Editor {
                 }
                 self.book.images.insert(id.clone(), data.remove(0));
                 self.book.movies.insert(id.clone(), movie.unwrap());
-                let bg = self.book.backgrounds.entry(page).or_default();
-                if kind != 1 {
-                    bg.hide_cells = !bg.cells.is_empty();
-                    bg.buttons_only = true;
-                    bg.image = id.clone();
-                }
-                if kind != 5 {
-                    if bg.strip.starts_with("wall-") {
-                        bg.strip.clear();
+                if matches!(target, Target::Lock) {
+                    self.book.lock_image = id;
+                } else {
+                    let bg = self.book.backgrounds.entry(page).or_default();
+                    if kind != 1 {
+                        bg.hide_cells = !bg.cells.is_empty();
+                        bg.buttons_only = true;
+                        bg.image = id.clone();
                     }
-                    bg.side = id;
+                    if kind != 5 {
+                        if bg.strip.starts_with("wall-") {
+                            bg.strip.clear();
+                        }
+                        bg.side = id;
+                    }
                 }
             }
         }
-        // Release superseded decoded animations as soon as a replacement is ready.
-        self.book.movies.retain(|id, _| {
-            self.book
-                .backgrounds
-                .values()
-                .any(|b| &b.image == id || &b.side == id)
-        });
-        self.book
-            .images
-            .retain(|id, _| !id.starts_with("media-") || self.book.movies.contains_key(id));
+        self.book.prune_media();
         self.textures = Default::default();
         self.message.clear();
         self.dirty = true;
+    }
+}
+
+impl Book {
+    // Release decoded animations only after their last use, including Win+L.
+    pub(super) fn prune_media(&mut self) {
+        self.movies.retain(|id, _| {
+            id == &self.lock_image
+                || self
+                    .backgrounds
+                    .values()
+                    .any(|b| &b.image == id || &b.side == id)
+        });
+        self.images
+            .retain(|id, _| !id.starts_with("media-") || self.movies.contains_key(id));
     }
 }

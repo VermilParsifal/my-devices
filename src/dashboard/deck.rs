@@ -51,6 +51,7 @@ pub struct Editor {
     atlas: Option<egui::TextureHandle>,
     icons: bool,
     backgrounds: bool,
+    lock_panel: media::LockPanel,
     batch: media::Batch,
     colors: Option<colors::Picker>,
     removal: Option<removal::Pending>,
@@ -119,6 +120,7 @@ impl Editor {
             atlas: None,
             icons: false,
             backgrounds: false,
+            lock_panel: Default::default(),
             batch: Default::default(),
             colors: None,
             removal: None,
@@ -144,15 +146,14 @@ impl Editor {
     fn send(&self, r: Request) {
         let _ = self.client.tx.send(r);
     }
-    fn save(&mut self) -> Result<(), String> {
-        self.book.validate()?;
-        audio::remember(&mut self.book);
+    fn snapshot(&self) -> Book {
         let mut b = self.book.clone();
         b.images.retain(|id, _| {
-            b.pages
-                .values()
-                .flatten()
-                .any(|k| &k.image == id || &k.alternate == id)
+            id == &b.lock_image
+                || b.pages
+                    .values()
+                    .flatten()
+                    .any(|k| &k.image == id || &k.alternate == id)
                 || b.backgrounds.values().any(|bg| {
                     &bg.side == id
                         || &bg.image == id
@@ -163,6 +164,12 @@ impl Editor {
                 })
         });
         b.movies.retain(|id, _| b.images.contains_key(id));
+        b
+    }
+    fn save(&mut self) -> Result<(), String> {
+        self.book.validate()?;
+        audio::remember(&mut self.book);
+        let b = self.snapshot();
         write("profiles.json", &serde_json::to_vec(&b).map_err(err)?)?;
         self.saved = Arc::new(b);
         self.preview = self.saved.clone();
@@ -556,7 +563,7 @@ impl Editor {
         let original = k.clone();
         let icon = if alt { &mut k.alternate } else { &mut k.image };
         let mut load = false;
-        if (!self.icons || ui.rect_contains_pointer(ui.max_rect()))
+        if ((!self.icons && !self.backgrounds) || ui.rect_contains_pointer(ui.max_rect()))
             && let Some(path) = ui
                 .ctx()
                 .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
@@ -962,22 +969,20 @@ impl Editor {
     }
     fn appearance(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.lock_panel.open, false, "Фон страницы");
+            ui.selectable_value(&mut self.lock_panel.open, true, "Блокировка");
+        });
+        if self.lock_panel.open {
+            self.lock_background(ui, &id);
+            return;
+        }
         let bg = self.book.backgrounds.entry(id.clone()).or_default();
         let old = bg.clone();
-        ui.separator();
-        ui.label(RichText::new("Фон страницы").strong());
         ui.small("PNG, JPEG или GIF · до 16 МБ");
         ui.small("Нажми на область, чтобы выбрать файл, или вставь путь.");
-        let path = ui.add(
-            egui::TextEdit::singleline(&mut self.page_file)
-                .desired_width(ui.available_width() - 6.)
-                .hint_text("Вставь путь или перетащи файл"),
-        );
-        if path.contains_pointer()
-            && let Some(p) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
-        {
-            self.page_file = p.display().to_string();
-        }
+        assets::image_path(ui, &mut self.page_file);
         let mut pick = None;
         for (name, hint, target) in [
             ("15 кнопок", "425 × 255  ·  5∶3", assets::Target::Page(5)),
@@ -995,15 +1000,10 @@ impl Editor {
                 ui.small(hint);
             });
         }
-        if let Some(target) = pick {
-            let path = if self.page_file.trim().is_empty() {
-                icons::browse()
-            } else {
-                Some(std::mem::take(&mut self.page_file))
-            };
-            if let Some(path) = path {
-                self.assets.choose(ui, id.clone(), target, path);
-            }
+        if let Some(target) = pick
+            && let Some(path) = assets::pick_path(&mut self.page_file)
+        {
+            self.assets.choose(ui, id.clone(), target, path);
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
@@ -1273,6 +1273,7 @@ impl Editor {
         }
         if self.preview.pages != self.book.pages
             || self.preview.backgrounds != self.book.backgrounds
+            || self.preview.lock_image != self.book.lock_image
             || self.preview.profiles.len() != self.book.profiles.len()
         {
             self.preview = Arc::new(self.book.clone());
@@ -1309,6 +1310,7 @@ impl Editor {
                 .clicked()
             {
                 self.assets.cancel();
+                self.lock_panel = Default::default();
                 self.batch = Default::default();
                 self.book = (*self.saved).clone();
                 self.textures = Default::default();
