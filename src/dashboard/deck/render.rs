@@ -5,7 +5,7 @@ use windows_sys::{
     Win32::{Foundation::RECT, Graphics::Gdi::*},
     core::w,
 };
-pub fn load(file: &Path) -> Result<Vec<u8>, String> {
+fn decode(file: &Path) -> Result<image::DynamicImage, String> {
     if fs::metadata(file).map_err(err)?.len() > 16 * 1024 * 1024 {
         return Err("Файл больше 16 МБ".into());
     }
@@ -18,9 +18,22 @@ pub fn load(file: &Path) -> Result<Vec<u8>, String> {
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(128 * 1024 * 1024);
     r.limits(limits);
-    let rgba = r
-        .decode()
-        .map_err(err)?
+    r.decode().map_err(err)
+}
+pub fn panorama(file: &Path, columns: u32) -> Result<Vec<Vec<u8>>, String> {
+    let img = decode(file)?
+        .resize_to_fill(columns * 85, 255, imageops::FilterType::Triangle)
+        .to_rgb8();
+    Ok((0..columns * 3)
+        .map(|i| {
+            imageops::crop_imm(&img, i % columns * 85, i / columns * 85, 85, 85)
+                .to_image()
+                .into_raw()
+        })
+        .collect())
+}
+pub fn load(file: &Path) -> Result<Vec<u8>, String> {
+    let rgba = decode(file)?
         .resize(85, 85, imageops::FilterType::Lanczos3)
         .into_rgba8();
     let mut out = image::RgbaImage::from_pixel(85, 85, image::Rgba([0, 0, 0, 255]));
@@ -100,7 +113,17 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         .images
         .get(&k.image)
         .and_then(|b| RgbImage::from_raw(85, 85, b.clone()));
-    let has = bg.is_some();
+    let bg = bg.or_else(|| {
+        let color = u32::from_str_radix(k.image.strip_prefix("color")?, 16)
+            .ok()?
+            .to_be_bytes();
+        Some(RgbImage::from_pixel(
+            85,
+            85,
+            image::Rgb([color[1], color[2], color[3]]),
+        ))
+    });
+    let has = bg.is_some() && !k.image.starts_with("wall-") && !k.image.starts_with("color");
     let mut img = bg.unwrap_or_else(|| {
         RgbImage::from_pixel(
             85,
@@ -113,7 +136,22 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         )
     });
     let text = if has { k.title.clone() } else { k.text() };
-    if !value.is_empty() {
+    if k.image.starts_with("vendor")
+        && !value.is_empty()
+        && k.title.is_empty()
+        && matches!(k.action.as_str(), "cpu" | "memory" | "Cpu_Clock")
+    {
+        if k.action == "Cpu_Clock" {
+            let mhz = value
+                .parse::<f64>()
+                .map(|x| format!("{:.0}", x * 1000.))
+                .unwrap_or_else(|_| value.to_owned());
+            caption(&mut img, &mhz, 14, 43, 18);
+            caption(&mut img, "MHz", 42, 68, 17);
+        } else {
+            caption(&mut img, value, 19, 53, 19);
+        }
+    } else if !value.is_empty() {
         let tag = if k.title.is_empty() {
             match k.action.as_str() {
                 "Cpu_Clock" => "ГГц",

@@ -8,7 +8,14 @@ pub struct Book {
     pub pages: BTreeMap<String, [Key; 18]>,
     pub images: BTreeMap<String, Vec<u8>>,
     pub brightness: u8,
-    pub sleep_min: u32,
+    #[serde(default)]
+    pub backgrounds: BTreeMap<String, Backdrop>,
+}
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Backdrop {
+    pub color: [u8; 3],
+    pub image: String,
+    pub strip: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -30,10 +37,12 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("mic", "Микрофон Fifine"),
     ("mute", "Звук Windows"),
     ("brightness", "Яркость"),
-    ("sleep", "Погасить экран"),
+    ("toggle", "Переключить аудиовыход"),
+    ("replay", "ShadowPlay · повтор"),
+    ("settings", "Оверлей NVIDIA"),
     ("website", "Сайт"),
     ("open", "Программа"),
-    ("soundpadplay", "Soundpad по номеру"),
+    ("soundpadplay", "Soundpad"),
     ("save", "ShadowPlay · сохранить"),
     ("record", "ShadowPlay · запись"),
     ("rotate", "Открыть профиль"),
@@ -89,7 +98,7 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), String> {
 impl Book {
     pub fn validate(&self) -> Result<(), String> {
         if self.profiles.is_empty()
-            || self.brightness > 100
+            || !(1..=100).contains(&self.brightness)
             || self.profiles.iter().any(|p| {
                 p.pages.is_empty() || p.pages.iter().any(|id| !self.pages.contains_key(id))
             })
@@ -122,6 +131,29 @@ impl Book {
     }
     pub fn keys(&self, pos: Pos) -> &[Key; 18] {
         &self.pages[&self.profiles[pos.0].pages[pos.1]]
+    }
+    pub fn visual(&self, pos: Pos, i: usize) -> Key {
+        let mut k = self.keys(pos)[i].clone();
+        let id = &self.profiles[pos.0].pages[pos.1];
+        if let Some(bg) = self.backgrounds.get(id) {
+            if i % 6 == 5 && !bg.strip.is_empty() {
+                return Key {
+                    image: format!("{}-{}", bg.strip, i / 6),
+                    ..Default::default()
+                };
+            }
+            if k.image.is_empty() {
+                if !bg.image.is_empty() {
+                    k.image = format!("{}-{i}", bg.image);
+                } else if bg.color != [0; 3] {
+                    k.image = format!(
+                        "color{:06x}",
+                        u32::from_be_bytes([0, bg.color[0], bg.color[1], bg.color[2]])
+                    );
+                }
+            }
+        }
+        k
     }
     pub fn navigate(&self, pos: Pos, k: &Key) -> Option<Pos> {
         let n = self.profiles[pos.0].pages.len();

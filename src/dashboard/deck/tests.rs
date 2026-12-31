@@ -41,7 +41,7 @@ fn hardware() {
     let (tx, _rx) = std::sync::mpsc::channel();
     let client = worker::Client::start(microphone::Client::new(tx));
     let mut b = blank();
-    b.sleep_min = 0;
+
     let first = b.pages.get_mut("0").unwrap();
     for (i, k) in first.iter_mut().enumerate() {
         k.title = test_label(i);
@@ -88,7 +88,7 @@ fn hardware() {
     std::thread::sleep(Duration::from_secs(38));
     let s = status();
     println!("dynamic {:?}, {} packets", s.values, s.packets - n);
-    client.tx.send(Request::Stop).unwrap();
+    drop(client);
     std::thread::sleep(Duration::from_millis(300));
 }
 
@@ -114,7 +114,32 @@ fn switches() {
             break;
         }
     }
-    client.tx.send(Request::Stop).unwrap();
+    drop(client);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(mask, 0x7fff);
+}
+
+#[test]
+fn strip_overlay_preserves_widgets_and_button_bindings() {
+    let mut b = blank();
+    let page = b.pages.get_mut("0").unwrap();
+    page[5].action = "memory".into();
+    page[4].action = "mute".into();
+    page[4].image = "speaker".into();
+    b.backgrounds.insert(
+        "0".into(),
+        Backdrop {
+            image: "wall-test".into(),
+            strip: "wall-side".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(b.visual((0, 0), 4).image, "speaker");
+    assert_eq!(b.visual((0, 0), 4).action, "mute");
+    assert_eq!(b.visual((0, 0), 3).image, "wall-test-3");
+    for i in [5, 11, 17] {
+        assert_eq!(b.visual((0, 0), i).image, format!("wall-side-{}", i / 6));
+    }
+    b.backgrounds.get_mut("0").unwrap().strip.clear();
+    assert_eq!(b.visual((0, 0), 5).action, "memory");
 }

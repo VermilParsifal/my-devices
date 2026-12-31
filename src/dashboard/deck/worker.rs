@@ -10,9 +10,9 @@ pub struct Status {
     pub info: String,
     pub notice: String,
     pub pos: Pos,
+    pub navigation: u64,
     pub pressed: Option<usize>,
     pub tested: u16,
-    pub asleep: bool,
     pub values: [String; 18],
     pub packets: u64,
     pub last_ms: f32,
@@ -20,10 +20,8 @@ pub struct Status {
 pub enum Request {
     Shutdown,
     Apply(Arc<Book>, Pos),
-    Stop,
     Page(Pos),
     Light(u8),
-    Sleep(bool),
     Test(bool),
     Refresh,
 }
@@ -65,8 +63,7 @@ impl Client {
                     continue;
                 }
                 let err = match w.connected(&rx) {
-                    Ok(false) => return,
-                    Ok(true) => continue,
+                    Ok(()) => return,
                     Err(e) => e,
                 };
                 w.out.lock().unwrap().info = format!("Ожидание AKP153R · {err}");
@@ -99,12 +96,6 @@ impl Runtime {
                 self.pos = pos;
                 self.cache.clear();
             }
-            Request::Stop => {
-                self.book = None;
-                self.cache.clear();
-                self.test = false;
-                *self.out.lock().unwrap() = Status::default();
-            }
             Request::Page(pos) => {
                 if self
                     .book
@@ -125,7 +116,7 @@ impl Runtime {
             _ => {}
         }
     }
-    fn connected(&mut self, rx: &Receiver<Request>) -> io::Result<bool> {
+    fn connected(&mut self, rx: &Receiver<Request>) -> io::Result<()> {
         let mut pad = hid::Pad::connect()?;
         let version = pad.firmware();
         self.out.lock().unwrap().info = format!("Подключён · {version}");
@@ -133,70 +124,40 @@ impl Runtime {
         let mut sent: Tiles = Default::default();
         let mut prev_light = 0;
         let mut stats = stats::Stats::default();
-        let mut last_input = Instant::now();
         let mut alive = Instant::now();
         let mut tick = Instant::now();
-        let mut asleep = false;
         let mut pending = None;
         loop {
-            let mut sleep = asleep;
             loop {
                 match pending.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
                     Ok(Request::Shutdown) => {
                         let _ = pad.cmd(b"HAN");
-                        return Ok(false);
+                        return Ok(());
                     }
                     Ok(r) => {
                         match r {
-                            Request::Sleep(state) => sleep = state,
                             Request::Refresh => {
                                 sent = Default::default();
                                 dirty = true;
-                                sleep = false;
                                 prev_light = 0;
                             }
                             Request::Apply(..) | Request::Page(..) | Request::Test(_) => {
                                 dirty = true;
-                                sleep = false
                             }
-                            Request::Light(_) => sleep = false,
                             _ => {}
                         }
-                        last_input = Instant::now();
                         self.apply(r);
-                        if self.book.is_none() {
-                            let _ = pad.cmd(b"HAN");
-                            return Ok(true);
-                        }
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         let _ = pad.cmd(b"HAN");
-                        return Ok(false);
+                        return Ok(());
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
             let book = self.book.as_ref().unwrap();
             let keys = book.keys(self.pos);
-            if book.sleep_min > 0
-                && last_input.elapsed().as_secs() >= u64::from(book.sleep_min) * 60
             {
-                sleep = true
-            }
-            if asleep != sleep {
-                asleep = sleep;
-                if asleep {
-                    pad.cmd(b"HAN")?;
-                    stats = Default::default();
-                } else {
-                    pad.cmd(b"DIS")?;
-                    dirty = true;
-                    prev_light = 0;
-                    sent = Default::default()
-                }
-            }
-            self.out.lock().unwrap().asleep = asleep;
-            if !asleep {
                 if alive.elapsed().as_secs() >= 8 {
                     pad.cmd(b"CONNECT")?;
                     alive = Instant::now()
@@ -222,7 +183,8 @@ impl Runtime {
                     let mut count = 0;
                     let cache = self.cache.entry(self.pos).or_default();
                     let prev = self.out.lock().unwrap().values.clone();
-                    for (i, k) in keys.iter().enumerate() {
+                    for i in 0..18 {
+                        let k = &book.visual(self.pos, i);
                         let dynamic = stats::dynamic(&k.action);
                         if !self.test && dynamic {
                             values[i] = stats.value(&k.action, &self.mic)
@@ -268,25 +230,14 @@ impl Runtime {
                     let invalidate = matches!(
                         r,
                         Request::Shutdown
-                            | Request::Stop
                             | Request::Test(_)
                             | Request::Apply(..)
                             | Request::Page(_)
-                            | Request::Sleep(_)
                     );
                     pending = Some(r);
                     if invalidate {
                         continue;
                     }
-                }
-                last_input = Instant::now();
-                if asleep {
-                    pad.cmd(b"DIS")?;
-                    dirty = true;
-                    asleep = false;
-                    prev_light = 0;
-                    sent = Default::default();
-                    continue;
                 }
                 {
                     let mut s = self.out.lock().unwrap();
@@ -302,11 +253,10 @@ impl Runtime {
                 let k = &keys[i];
                 if let Some(pos) = book.navigate(self.pos, k) {
                     self.pos = pos;
+                    let mut status = self.out.lock().unwrap();
+                    status.pos = pos;
+                    status.navigation += 1;
                     dirty = true;
-                } else if k.action == "sleep" {
-                    pad.cmd(b"HAN")?;
-                    asleep = true;
-                    stats = Default::default()
                 } else if k.action == "brightness" {
                     self.light = k.value.parse::<u8>().unwrap_or(70).clamp(1, 100)
                 } else if let Err(e) = actions::run(k, &self.mic) {

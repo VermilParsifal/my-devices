@@ -3,6 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, sync::Arc};
 mod actions;
+mod audio;
 mod hid;
 mod profiles;
 mod render;
@@ -26,7 +27,11 @@ pub struct Editor {
     book: Book,
     pos: Pos,
     idx: usize,
-    enabled: bool,
+    outputs: Vec<(String, String)>,
+    saved: Arc<Book>,
+    navigation: u64,
+    dirty: bool,
+    design: bool,
     test: bool,
     message: String,
     file: String,
@@ -36,7 +41,7 @@ pub struct Editor {
 fn blank() -> Book {
     let mut b = Book {
         brightness: 70,
-        sleep_min: 15,
+
         ..Default::default()
     };
     b.add(None);
@@ -54,18 +59,20 @@ impl Editor {
         } else {
             blank()
         };
-        let enabled = message.is_empty() && dir().join("enabled").is_file();
-        if enabled {
-            let _ = client
-                .tx
-                .send(Request::Apply(Arc::new(book.clone()), (0, 0)));
+        let saved = Arc::new(book.clone());
+        if message.is_empty() {
+            let _ = client.tx.send(Request::Apply(saved.clone(), (0, 0)));
         }
         Self {
             client,
             book,
             pos: (0, 0),
             idx: 0,
-            enabled,
+            outputs: vec![],
+            saved,
+            navigation: 0,
+            dirty: false,
+            design: false,
             test: false,
             message,
             file: String::new(),
@@ -79,27 +86,31 @@ impl Editor {
     fn save(&mut self) -> Result<(), String> {
         self.book.validate()?;
         let mut b = self.book.clone();
-        b.images
-            .retain(|id, _| b.pages.values().flatten().any(|k| &k.image == id));
+        b.images.retain(|id, _| {
+            b.pages.values().flatten().any(|k| &k.image == id)
+                || b.backgrounds.values().any(|bg| {
+                    [&bg.image, &bg.strip]
+                        .iter()
+                        .any(|prefix| !prefix.is_empty() && id.starts_with(&format!("{prefix}-")))
+                })
+        });
         write("profiles.json", &serde_json::to_vec(&b).map_err(err)?)?;
-        if self.enabled {
-            self.send(Request::Apply(Arc::new(b), self.pos))
-        }
+        self.saved = Arc::new(b);
+        self.dirty = false;
+        self.send(Request::Apply(self.saved.clone(), self.pos));
         Ok(())
     }
-    fn switch(&mut self) {
-        let result = if self.enabled {
-            self.send(Request::Stop);
-            self.enabled = false;
-            self.test = false;
-            fs::remove_file(dir().join("enabled")).map_err(err)
-        } else {
-            self.save().and_then(|_| write("enabled", b"1")).map(|_| {
-                self.enabled = true;
-                self.send(Request::Apply(Arc::new(self.book.clone()), self.pos))
-            })
-        };
-        self.message = result.err().unwrap_or_default();
+    fn select(&mut self, pos: Pos) {
+        self.pos = pos;
+        self.file.clear();
+        if self
+            .saved
+            .profiles
+            .get(pos.0)
+            .is_some_and(|p| pos.1 < p.pages.len())
+        {
+            self.send(Request::Page(pos))
+        }
     }
     fn tiles(&mut self, ui: &mut Ui, status: &worker::Status) {
         let size = ((ui.available_width() - 65.) / 6.).clamp(42., 85.);
@@ -111,7 +122,9 @@ impl Editor {
             5.,
             Color32::BLACK,
         );
-        for (i, k) in self.book.keys(self.pos).iter().enumerate() {
+        let mut swap = None;
+        for i in 0..18 {
+            let k = &self.book.visual(self.pos, i);
             let x = i % 6;
             let y = i / 6;
             let side = x == 5;
@@ -125,12 +138,33 @@ impl Editor {
                     y as f32 * (size + 8.),
                 );
             let rect = Rect::from_min_size(min, Vec2::splat(size));
-            let r = ui.interact(rect, ui.scope_id().with(("ajazz", i)), Sense::click());
+            let r = ui
+                .interact(
+                    rect,
+                    ui.scope_id().with(("ajazz", i)),
+                    Sense::click_and_drag(),
+                )
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(format!("{}  ·  {}", test_label(i), k.label()));
+            if !side && r.drag_started() {
+                r.dnd_set_drag_payload(i);
+            }
+            if !side && let Some(src) = r.dnd_release_payload::<usize>() {
+                swap = Some((*src, i));
+            }
+
             if r.clicked() {
                 self.idx = i;
+                self.design = false;
                 self.file.clear()
             }
-            let value = if self.pos == status.pos {
+            let value = if self.pos == status.pos
+                && self
+                    .saved
+                    .pages
+                    .get(&self.book.profiles[self.pos.0].pages[self.pos.1])
+                    .is_some_and(|ks| ks[i].action == k.action)
+            {
                 &status.values[i][..]
             } else {
                 ""
@@ -175,19 +209,30 @@ impl Editor {
                     egui::StrokeKind::Inside,
                 );
             }
-            if k.action.is_empty() && k.title.is_empty() && k.image.is_empty() {
+            if self.test || (k.action.is_empty() && k.title.is_empty() && k.image.is_empty()) {
+                if self.test {
+                    p.rect_filled(inner, 4., BACKGROUND);
+                }
                 p.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
                     if side {
-                        format!("Зона {}", y + 1)
+                        test_label(i)
                     } else {
                         (y * 5 + x + 1).to_string()
                     },
-                    FontId::proportional(12.),
-                    MUTED,
+                    FontId::proportional(if self.test { 22. } else { 15. }),
+                    if self.test { color } else { MUTED },
                 );
             }
+        }
+        if let Some((a, b)) = swap
+            && a != b
+        {
+            let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
+            self.book.pages.get_mut(id).unwrap().swap(a, b);
+            self.idx = b;
+            self.dirty = true;
         }
     }
     fn settings(&mut self, ui: &mut Ui) {
@@ -198,6 +243,26 @@ impl Editor {
             format!("Кнопка {}", self.idx / 6 * 5 + self.idx % 6 + 1)
         };
         ui.heading(key);
+        ui.add_space(5.);
+        if side
+            && self
+                .book
+                .backgrounds
+                .get(&self.book.profiles[self.pos.0].pages[self.pos.1])
+                .is_some_and(|b| !b.strip.is_empty())
+        {
+            ui.label("Показана общая картинка. Три виджета сохранены.");
+            if ui.button("Вернуть виджеты").clicked() {
+                self.book
+                    .backgrounds
+                    .get_mut(&self.book.profiles[self.pos.0].pages[self.pos.1])
+                    .unwrap()
+                    .strip
+                    .clear();
+                self.dirty = true;
+            }
+            return;
+        }
         let names: Vec<_> = self
             .book
             .profiles
@@ -235,13 +300,14 @@ impl Editor {
                     }
                 }
             });
+        ui.add_space(6.);
         ui.label("Подпись");
         ui.text_edit_singleline(&mut k.title);
         let hint = match k.action.as_str() {
             "hotkey" => "Например, Ctrl+F12, Insert",
             "website" => "https://…",
-            "open" => "Полный путь к .exe",
-            "soundpadplay" => "Номер звука",
+            "open" => "Путь к .exe или .cmd",
+            "soundpadplay" => "Номер или точное название звука",
             "brightness" => "Яркость 1–100",
             _ => "",
         };
@@ -252,6 +318,38 @@ impl Editor {
                 && let Err(e) = actions::sequence(&k.value)
             {
                 ui.colored_label(SUN, e);
+            }
+        }
+        if k.action == "toggle" {
+            if self.outputs.is_empty() {
+                self.outputs = audio::outputs().unwrap_or_default();
+            }
+            ui.label("Аудиовыходы Windows");
+            let mut ids = k
+                .value
+                .split_once('|')
+                .map(|(a, b)| [a.to_owned(), b.to_owned()])
+                .unwrap_or_default();
+            for n in 0..2 {
+                egui::ComboBox::from_id_salt(("audio", n))
+                    .width(225.)
+                    .selected_text(
+                        self.outputs
+                            .iter()
+                            .find(|(id, _)| id.eq_ignore_ascii_case(&ids[n]))
+                            .map_or("Выбрать устройство", |x| x.1.as_str()),
+                    )
+                    .show_ui(ui, |ui| {
+                        for (id, name) in &self.outputs {
+                            ui.selectable_value(&mut ids[n], id.clone(), name);
+                        }
+                    });
+            }
+            if ui.button("Обновить список").clicked() {
+                self.outputs = audio::outputs().unwrap_or_default();
+            }
+            if ids.iter().any(|v| !v.is_empty()) {
+                k.value = ids.join("|");
             }
         }
         if k.action == "rotate" {
@@ -320,165 +418,257 @@ impl Editor {
             }
         });
     }
+    fn appearance(&mut self, ui: &mut Ui) {
+        let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
+        let bg = self.book.backgrounds.entry(id).or_default();
+        ui.heading("Фон страницы");
+        ui.horizontal(|ui| {
+            ui.label("Цвет свободных ячеек");
+            if ui.color_edit_button_srgb(&mut bg.color).changed() {
+                bg.image.clear();
+                self.dirty = true;
+            }
+        });
+        ui.label("Картинка PNG или JPEG");
+        if let Some(path) = ui
+            .ctx()
+            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        {
+            self.file = path.display().to_string();
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.file).hint_text("Перетащи файл или укажи путь"),
+        );
+        let mut cols = 0;
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Панорама").clicked() {
+                cols = 6;
+            }
+            if ui.button("Только справа").clicked() {
+                cols = 1;
+            }
+        });
+        if cols != 0 {
+            match render::panorama(Path::new(self.file.trim_matches('"')), cols) {
+                Ok(parts) => {
+                    let prefix = format!("wall-{}", self.book.images.len());
+                    for (n, data) in parts.into_iter().enumerate() {
+                        self.book.images.insert(format!("{prefix}-{n}"), data);
+                    }
+                    if cols == 1 {
+                        bg.strip = prefix;
+                    } else {
+                        bg.image = prefix;
+                    }
+                    self.dirty = true;
+                    self.file.clear();
+                    self.message.clear();
+                }
+                Err(e) => self.message = e,
+            }
+        }
+        ui.add_space(8.);
+        ui.label("Панорама заполняет ячейки без иконок. Картинка справа закрывает три виджета, сохраняя их настройки. Между секциями остаются чёрные промежутки.");
+        if !bg.strip.is_empty() && ui.button("Вернуть виджеты").clicked() {
+            bg.strip.clear();
+            self.dirty = true;
+        }
+        if ui.button("Чёрный фон").clicked() {
+            bg.image.clear();
+            bg.color = [0; 3];
+            self.dirty = true;
+        }
+    }
+    fn inspector(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for (mode, name) in [(false, "Назначение"), (true, "Оформление")] {
+                if device_tab(ui, name, self.design == mode) && self.design != mode {
+                    self.design = mode;
+                    self.file.clear();
+                }
+            }
+        });
+        ui.add_space(10.);
+        if self.design {
+            self.appearance(ui);
+        } else {
+            let old = self.book.keys(self.pos)[self.idx].clone();
+            self.settings(ui);
+            if old != self.book.keys(self.pos)[self.idx] {
+                self.dirty = true;
+            }
+        }
+    }
+    fn layout(&mut self, ui: &mut Ui, status: &worker::Status) {
+        let mut pos = self.pos;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Профиль");
+            egui::ComboBox::from_id_salt("akpProfile")
+                .selected_text(&self.book.profiles[pos.0].name)
+                .width(165.)
+                .show_ui(ui, |ui| {
+                    for (n, profile) in self.book.profiles.iter().enumerate() {
+                        if ui.selectable_label(pos.0 == n, &profile.name).clicked() {
+                            pos = (n, 0);
+                        }
+                    }
+                });
+            if ui.button("+ Профиль").clicked() {
+                self.book.add(None);
+                pos = (self.book.profiles.len() - 1, 0);
+                self.dirty = true;
+            }
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.book.profiles[pos.0].name)
+                        .desired_width(132.)
+                        .hint_text("Название"),
+                )
+                .changed()
+            {
+                self.dirty = true;
+            }
+        });
+        ui.add_space(6.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Страница");
+            for i in 0..self.book.profiles[pos.0].pages.len() {
+                if ui
+                    .selectable_label(pos.1 == i, format!(" {} ", i + 1))
+                    .clicked()
+                {
+                    pos.1 = i;
+                }
+            }
+            if ui.button("+").on_hover_text("Добавить страницу").clicked() {
+                pos.1 = self.book.profiles[pos.0].pages.len();
+                self.book.add(Some(pos.0));
+                self.dirty = true;
+            }
+            if ui.button("На главную").clicked() {
+                pos = (0, 0);
+            }
+        });
+        if pos != self.pos {
+            self.select(pos);
+        }
+        ui.add_space(12.);
+        self.tiles(ui, status);
+        ui.add_space(10.);
+        ui.colored_label(
+            MUTED,
+            "Перетащи кнопку на другую, чтобы поменять их местами.",
+        );
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Яркость");
+            if ui
+                .add(egui::Slider::new(&mut self.book.brightness, 1..=100).suffix("%"))
+                .changed()
+            {
+                self.dirty = true;
+                self.send(Request::Light(self.book.brightness));
+            }
+            if ui.checkbox(&mut self.test, "Тест без действий").changed() {
+                self.send(Request::Test(self.test));
+            }
+            if self.test {
+                ui.colored_label(READY, format!("{}/15", status.tested.count_ones()));
+            }
+        });
+    }
     pub fn show(&mut self, ui: &mut Ui) -> bool {
         let status = self.client.status.lock().unwrap().clone();
-        if self.enabled {
-            ui.ctx().request_repaint_after(Duration::from_millis(250))
+        ui.ctx().request_repaint_after(Duration::from_millis(200));
+        if status.navigation != self.navigation {
+            self.navigation = status.navigation;
+            if !self.dirty && !ui.ctx().egui_wants_keyboard_input() {
+                self.pos = status.pos;
+                self.file.clear();
+            }
         }
         let back = ui
             .horizontal_wrapped(|ui| {
-                let b = ui.button("← Устройства").clicked();
+                let back = ui.button("← Устройства").clicked();
                 ui.heading("AJAZZ AKP153R");
-                if ui
-                    .button(if self.enabled {
-                        "Отключить"
+                ui.colored_label(
+                    if status.info.starts_with("Подключён") {
+                        READY
                     } else {
-                        "Включить управление"
-                    })
-                    .clicked()
-                {
-                    self.switch()
+                        MUTED
+                    },
+                    &status.info,
+                );
+                if ui.button("Обновить экран").clicked() {
+                    self.send(Request::Refresh);
                 }
-                ui.label(if self.enabled {
-                    &status.info
-                } else {
-                    "Управление выключено"
-                });
-                b
+                back
             })
             .inner;
-        if back {
-            return true;
+        ui.add_space(12.);
+        if ui.available_width() > 900. {
+            ui.horizontal_top(|ui| {
+                panel().show(ui, |ui| {
+                    ui.set_width(578.);
+                    self.layout(ui, &status);
+                });
+                let width = (ui.available_width() - 30.).max(245.);
+                panel().show(ui, |ui| {
+                    ui.set_width(width);
+                    self.inspector(ui);
+                });
+            });
+        } else {
+            panel().show(ui, |ui| self.layout(ui, &status));
+            ui.add_space(10.);
+            panel().show(ui, |ui| self.inspector(ui));
         }
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
-                    egui::Slider::new(&mut self.book.brightness, 1..=100)
-                        .text("Яркость")
-                        .suffix("%"),
+                    egui::Button::new(
+                        RichText::new("Сохранить и применить")
+                            .color(BACKGROUND)
+                            .strong(),
+                    )
+                    .fill(SUN)
+                    .min_size(vec2(175., 34.)),
                 )
-                .changed()
-                && self.enabled
+                .clicked()
+                || ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
             {
-                self.send(Request::Light(self.book.brightness))
+                self.message = self.save().err().unwrap_or_else(|| "Сохранено".into());
             }
-            ui.label("Сон через");
-            ui.add(
-                egui::DragValue::new(&mut self.book.sleep_min)
-                    .range(0..=240)
-                    .suffix(" мин"),
-            )
-            .on_hover_text("0 — не гасить экран");
-            if self.enabled {
-                if ui
-                    .button(if status.asleep {
-                        "Разбудить"
-                    } else {
-                        "Сон"
-                    })
-                    .clicked()
-                {
-                    self.send(Request::Sleep(!status.asleep))
-                }
-                if ui.checkbox(&mut self.test, "Тест без действий").changed() {
-                    self.send(Request::Test(self.test))
-                }
-                if ui.button("Показать страницу").clicked() {
-                    self.send(Request::Page(self.pos))
-                }
-                if ui.button("Обновить экран").clicked() {
-                    self.send(Request::Refresh)
-                }
+            if ui
+                .add_enabled(self.dirty, egui::Button::new("Отменить правки"))
+                .clicked()
+            {
+                self.book = (*self.saved).clone();
+                self.textures = Default::default();
+                self.clipboard = None;
+                self.select(status.pos);
+                self.dirty = false;
+                self.message.clear();
+                self.send(Request::Light(self.book.brightness));
+            }
+            if self.dirty {
+                ui.colored_label(SUN, "Есть изменения");
+            } else if !self.message.is_empty() {
+                ui.label(&self.message);
+            }
+            if let Some(i) = status.pressed {
+                ui.colored_label(MUTED, format!("Последняя кнопка  {}", test_label(i)));
             }
         });
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            for (i, p) in self.book.profiles.iter().enumerate() {
-                if ui.selectable_label(self.pos.0 == i, &p.name).clicked() {
-                    self.pos = (i, 0)
-                }
-            }
-            if ui.button("+ Профиль").clicked() {
-                self.book.add(None);
-                self.pos = (self.book.profiles.len() - 1, 0)
-            }
-        });
-        ui.horizontal_wrapped(|ui| {
-            let p = &mut self.book.profiles[self.pos.0];
-            ui.add(egui::TextEdit::singleline(&mut p.name).desired_width(140.));
-            ui.label("Страница");
-            for i in 0..p.pages.len() {
-                if ui
-                    .selectable_label(self.pos.1 == i, (i + 1).to_string())
-                    .clicked()
-                {
-                    self.pos.1 = i
-                }
-            }
-            if ui.button("+").clicked() {
-                self.pos.1 = p.pages.len();
-                self.book.add(Some(self.pos.0))
-            }
-        });
-        ui.add_space(12.);
-        if ui.available_width() > 850. {
-            ui.horizontal_top(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(578.);
-                    self.tiles(ui, &status);
-                });
-                ui.vertical(|ui| self.settings(ui));
-            });
-        } else {
-            self.tiles(ui, &status);
-            self.settings(ui)
+        if self.dirty && self.message != "Сохранено" && !self.message.is_empty() {
+            ui.colored_label(SUN, &self.message);
         }
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Сохранить и применить").clicked() {
-                self.message = self.save().err().unwrap_or_else(|| "Сохранено".into())
-            }
-            if ui.button("Отменить правки").clicked() {
-                match Book::load() {
-                    Ok(b) => {
-                        self.book = b;
-                        self.textures=Default::default();
-                        self.clipboard=None;
-                        self.pos = (0, 0);
-                        self.message.clear();
-                        if self.enabled {
-                            self.send(Request::Light(self.book.brightness))
-                        }
-                    }
-                    Err(e) => self.message = e,
-                }
-            }
-            if self.enabled {
-                ui.label(format!(
-                    "Профиль {} / стр. {}   ·   отрисовка и отправка {:.1} мс   ·   всего {} пакетов графики",
-                    status.pos.0 + 1,
-                    status.pos.1 + 1,
-                    status.last_ms,
-                    status.packets
-                ));
-                if self.test {
-                    ui.label(format!("Проверено {}/15", status.tested.count_ones()));
-                }
-                if let Some(i) = status.pressed {
-                    ui.label(format!("Нажата кнопка {}", i / 6 * 5 + i % 6 + 1));
-                }
-            }
-        });
-        ui.label("15 кнопок слева · справа три зоны одного экрана. В режиме теста на устройстве показаны номера.");
-        for s in [&self.message, &status.notice] {
-            if !s.is_empty() {
-                ui.colored_label(SUN, s);
-            }
+        if !status.notice.is_empty() {
+            ui.colored_label(SUN, &status.notice);
         }
-        false
+        back
     }
 }
-
 #[cfg(test)]
 mod tests;

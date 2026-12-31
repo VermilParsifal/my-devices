@@ -114,6 +114,9 @@ impl Pad {
                 event,
             };
             pad.cmd(b"DIS")?;
+            // DIS alone leaves white gaps between slots on V2.293S.
+            pad.cmd(b"CLE\0\0\0\xff")?;
+            pad.cmd(b"STP")?;
             Ok(pad)
         }
     }
@@ -173,4 +176,21 @@ fn positions() {
         assert_eq!(input(&p), (i % 6 != 5).then_some(i));
     }
     assert_eq!(input(b"\0ACK\0\0OK"), None);
+}
+
+#[test]
+fn stream_dock_ordinals_match_physical_keys() {
+    // The five button columns in a Stream Dock manifest enumerate hardware
+    // IDs, top to bottom from the right. Display slots are a separate column.
+    for row in 0..3 {
+        for col in 0..5 {
+            let id = 1 + row * 5 + col;
+            let cell = (id - 1) % 3 * 6 + 4 - (id - 1) / 3;
+            assert_eq!(KEYS[cell], id as u8);
+            let mut packet = *b"\0ACK\0\0OK\0\0\0";
+            packet[10] = id as u8;
+            assert_eq!(input(&packet), Some(cell));
+        }
+        assert_eq!(KEYS[row * 6 + 5], 16 + row as u8);
+    }
 }
