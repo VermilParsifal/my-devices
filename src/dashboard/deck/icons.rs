@@ -39,7 +39,7 @@ pub(super) fn atlas() -> &'static image::RgbaImage {
             .into_rgba8()
     })
 }
-pub fn paint(id: &str, img: &mut image::RgbImage) -> bool {
+pub fn paint(id: &str, img: &mut image::RgbImage, color: Option<[u8; 3]>) -> bool {
     let Some(n) = id.strip_prefix("tabler:").and_then(|s| {
         include_str!("tabler.txt")
             .split_whitespace()
@@ -48,10 +48,11 @@ pub fn paint(id: &str, img: &mut image::RgbImage) -> bool {
         return false;
     };
     let src = atlas();
+    let ink = color.unwrap_or([255; 3]);
     for (x, y, p) in img.enumerate_pixels_mut() {
         let a = src.get_pixel(x + (n % 10) as u32 * 85, y + (n / 10) as u32 * 85)[3] as u16;
-        for v in &mut p.0 {
-            *v = ((*v as u16 * (255 - a) + 255 * a) / 255) as u8;
+        for (v, c) in p.0.iter_mut().zip(ink) {
+            *v = ((*v as u16 * (255 - a) + u16::from(c) * a) / 255) as u8;
         }
     }
     true

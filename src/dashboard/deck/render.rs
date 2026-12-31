@@ -104,6 +104,7 @@ pub(super) fn display_on(
         let mut face = k.clone();
         face.action.clear();
         if value == "B" {
+            face.icon_color = k.alternate_color;
             face.image = if k.alternate.is_empty() {
                 if mute {
                     "tabler:volume-off"
@@ -198,7 +199,9 @@ pub(super) fn display_on(
         }
         return img;
     }
-    let has = neon::paint(book, &k.image, &mut img) || icons::paint(&k.image, &mut img) || has;
+    let has = neon::paint(book, &k.image, &mut img, k.icon_color)
+        || icons::paint(&k.image, &mut img, k.icon_color)
+        || has;
     let text = if k.action == "soundpadplay" && k.options.show_name && k.title.is_empty() {
         if k.options.sound_title.is_empty() {
             k.value.clone()

@@ -65,18 +65,34 @@ pub(super) fn import() -> Result<usize, String> {
     }
     Ok(count)
 }
-pub(super) fn paint(book: &Book, id: &str, img: &mut RgbImage) -> bool {
+pub(super) fn paint(book: &Book, id: &str, img: &mut RgbImage, tint: Option<[u8; 3]>) -> bool {
     let pixels = if let Some(key) = id.strip_prefix("clear:") {
         book.masks.get(key).map(|a| a.as_ref())
+    } else if tint.is_some() && book.masks.contains_key(id) {
+        // Original preset mode keeps the flattened tile underneath the mask.
+        book.masks.get(id).map(|a| a.as_ref())
     } else {
         book.images.get(id)
     };
     let Some(data) = pixels.filter(|v| v.len() == 85 * 85 * 4) else {
         return false;
     };
+    // A fully opaque import has no silhouette. Preserve its shading instead
+    // of replacing the entire square with one solid color.
+    let opaque = tint.is_some() && data.chunks_exact(4).all(|p| p[3] == 255);
     for (p, rgba) in img.pixels_mut().zip(data.chunks_exact(4)) {
         let a = rgba[3] as u16;
-        for (v, &src) in p.0.iter_mut().zip(rgba) {
+        let ink = match tint {
+            Some(color) if opaque => {
+                let light =
+                    (77 * u16::from(rgba[0]) + 150 * u16::from(rgba[1]) + 29 * u16::from(rgba[2]))
+                        >> 8;
+                color.map(|c| (u16::from(c) * light / 255) as u8)
+            }
+            Some(color) => color,
+            None => [rgba[0], rgba[1], rgba[2]],
+        };
+        for (v, src) in p.0.iter_mut().zip(ink) {
             *v = ((*v as u16 * (255 - a) + src as u16 * a) / 255) as u8;
         }
     }

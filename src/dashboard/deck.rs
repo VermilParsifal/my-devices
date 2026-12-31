@@ -463,8 +463,21 @@ impl Editor {
             format!("Кнопка {}", self.idx / 6 * 5 + self.idx % 6 + 1)
         };
         ui.horizontal(|ui| {
-            if let Some((_, _, icon)) = &self.textures[self.idx] {
-                ui.add(egui::Image::new((icon.id(), Vec2::splat(56.))).corner_radius(6));
+            if let Some((k, value, icon)) = &self.textures[self.idx] {
+                // Preview the state being edited without changing the live output.
+                let preview = if matches!(k.action.as_str(), "toggle" | "mute")
+                    && (value == "B") != self.second
+                {
+                    let tile = render::tile(&self.book, k, if self.second { "B" } else { "A" });
+                    ui.ctx().load_texture(
+                        "icon-state",
+                        egui::ColorImage::from_rgb([85, 85], tile.as_raw()),
+                        egui::TextureOptions::LINEAR,
+                    )
+                } else {
+                    icon.clone()
+                };
+                ui.add(egui::Image::new((preview.id(), Vec2::splat(56.))).corner_radius(6));
             }
             ui.vertical(|ui| {
                 ui.heading(key);
@@ -567,10 +580,110 @@ impl Editor {
                 self.query.clear();
             }
             if !icon.is_empty() && ui.button("Убрать").clicked() {
-                icon.clear()
+                icon.clear();
+                if alt {
+                    k.alternate_color = None;
+                } else {
+                    k.icon_color = None;
+                }
             }
         });
+        self.icon_palette(ui, alt);
         self.cell_background(ui);
+    }
+    fn icon_palette(&mut self, ui: &mut Ui, alt: bool) {
+        let mask = if self.selection == 0 {
+            1 << self.idx
+        } else {
+            self.selection
+        };
+        let mut targets = 0u32;
+        let mut chosen = None;
+        let mut mixed = false;
+        for (i, key) in self.book.keys(self.pos).iter().enumerate() {
+            if mask & (1 << i) == 0 || self.covered(i) {
+                continue;
+            }
+            let switch = matches!(key.action.as_str(), "toggle" | "mute");
+            if !switch
+                && (alt || self.book.visual(self.pos, i).image.is_empty() || key.image.is_empty())
+            {
+                continue;
+            }
+            let color = if alt {
+                key.alternate_color
+            } else {
+                key.icon_color
+            };
+            mixed |= targets != 0 && chosen != color;
+            targets |= 1 << i;
+            chosen = color;
+        }
+        if targets == 0 {
+            return;
+        }
+        let mut change = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Цвет иконки");
+            let mut rgb = chosen.unwrap_or([255; 3]);
+            if ui
+                .color_edit_button_srgb(&mut rgb)
+                .on_hover_text("Выбрать свой цвет")
+                .changed()
+            {
+                change = Some(Some(rgb));
+            }
+            if mixed {
+                ui.small("Разные");
+            }
+            if ui
+                .add_enabled(mixed || chosen.is_some(), egui::Button::new("Оригинал"))
+                .clicked()
+            {
+                change = Some(None);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.;
+            for rgb in [
+                [255, 255, 255],
+                [255, 85, 101],
+                [255, 180, 65],
+                [74, 230, 158],
+                [49, 213, 255],
+                [102, 144, 255],
+                [187, 128, 255],
+                [255, 113, 207],
+            ] {
+                let [r, g, b] = rgb;
+                let (rect, response) = ui.allocate_exact_size(Vec2::splat(22.), Sense::click());
+                ui.painter()
+                    .circle_filled(rect.center(), 8., Color32::from_rgb(r, g, b));
+                if response.hovered() || response.has_focus() || (!mixed && chosen == Some(rgb)) {
+                    ui.painter()
+                        .circle_stroke(rect.center(), 10., Stroke::new(1., Color32::WHITE));
+                }
+                if response
+                    .on_hover_text(format!("#{r:02X}{g:02X}{b:02X}"))
+                    .clicked()
+                {
+                    change = Some(Some(rgb));
+                }
+            }
+        });
+        if let Some(color) = change {
+            let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
+            for (i, key) in self.book.pages.get_mut(id).unwrap().iter_mut().enumerate() {
+                if targets & (1 << i) != 0 {
+                    if alt {
+                        key.alternate_color = color;
+                    } else {
+                        key.icon_color = color;
+                    }
+                }
+            }
+            self.dirty = true;
+        }
     }
     fn fields(&mut self, ui: &mut Ui) {
         ui.spacing_mut().text_edit_width = ui.available_width() - 10.;

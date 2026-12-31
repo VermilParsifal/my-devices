@@ -155,6 +155,7 @@ fn editor_fits_dashboard() {
     }
     let page = b.pages.get_mut("0").unwrap();
     page[0].action = "rotate".into();
+    page[0].image = "tabler:camera".into();
     page[1].action = "hotkey".into();
     page[1].value = "Insert".into();
     let mut editor = Editor::with_book(client, b, "offline".into());
@@ -207,6 +208,9 @@ fn editor_fits_dashboard() {
             let pages = label("Страница");
             let brightness = label("Яркость");
             let settings = label("Фон ячейки · 85 × 85 · 1∶1");
+            if idx == 0 {
+                assert!(label("Цвет иконки").y < settings.y);
+            }
             let save = label("Сохранить профиль");
             let library = label("Библиотека");
             if width >= 920. && idx == 5 && !icons {
@@ -541,6 +545,118 @@ fn images_survive_serialization() {
     assert_eq!(tile(3).get_pixel(0, 0).0, [42; 3]);
     assert_ne!(tile(1), tile(3));
     assert_ne!(tile(1), tile(2));
+}
+
+#[test]
+fn palette_works_on_selected_icons_and_skips_empty_slots() {
+    let mut e = offline_editor();
+    let keys = e.book.pages.get_mut("0").unwrap();
+    keys[0].image = "tabler:camera".into();
+    keys[1].action = "mute".into();
+    keys[3].image = "tabler:camera".into();
+    e.selection = 0b111;
+    let ctx = Context::default();
+    let color = [74, 230, 158];
+    let mut frame = |alt, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(340., 160.))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| e.icon_palette(ui, alt));
+        out.textures_delta.clear();
+        out.shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::Circle(c) if c.fill == Color32::from_rgb(74, 230, 158) => {
+                    Some(c.center)
+                }
+                _ => None,
+            })
+            .unwrap()
+    };
+    let pos = frame(false, vec![]);
+    for pressed in [true, false] {
+        frame(
+            false,
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                },
+            ],
+        );
+    }
+    assert!(e.dirty);
+    let keys = e.book.keys(e.pos);
+    assert_eq!(keys[0].icon_color, Some(color));
+    assert_eq!(keys[1].icon_color, Some(color));
+    assert_eq!(keys[1].alternate_color, None);
+    assert!(keys[2] == Key::default());
+    assert_eq!(keys[3].icon_color, None);
+    let tile = render::tile(&e.book, &e.book.visual(e.pos, 0), "");
+    assert!(tile.pixels().any(|p| p.0 == color));
+    e.place(Drag::Slot(e.pos, 0), 2);
+    assert_eq!(e.book.keys(e.pos)[2].icon_color, Some(color));
+}
+
+#[test]
+fn icon_tint_preserves_alpha_state_and_source() {
+    let mut b = blank();
+    let mut pixels = vec![0; 85 * 85 * 4];
+    pixels[..8].copy_from_slice(&[12, 24, 36, 255, 12, 24, 36, 128]);
+    b.images.insert("icon".into(), pixels.clone());
+    let k = &mut b.pages.get_mut("0").unwrap()[0];
+    k.image = "icon".into();
+    k.alternate = "icon".into();
+    k.action = "toggle".into();
+    k.icon_color = Some([255, 0, 0]);
+    k.alternate_color = Some([0, 255, 0]);
+    let mut b: Book = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+    let k = b.visual((0, 0), 0);
+    for (state, ink) in [("A", [255, 0, 0]), ("B", [0, 255, 0])] {
+        let base = image::RgbImage::from_pixel(85, 85, image::Rgb([40, 20, 10]));
+        let img = render::display_on(&b, &k, state, true, Some(base));
+        assert_eq!(img[(0, 0)].0, ink);
+        assert_eq!(
+            img[(1, 0)].0,
+            if state == "A" {
+                [147, 9, 4]
+            } else {
+                [19, 137, 4]
+            }
+        );
+        assert_eq!(img[(2, 0)].0, [40, 20, 10]);
+    }
+    b.pages.get_mut("0").unwrap()[0].icon_color = None;
+    let k = b.visual((0, 0), 0);
+    assert_eq!(render::tile(&b, &k, "A")[(0, 0)].0, [12, 24, 36]);
+    assert_eq!(b.images["icon"], pixels);
+}
+
+#[test]
+fn tint_handles_vendor_masks_and_opaque_uploads() {
+    let mut b = blank();
+    let mut mask = vec![0; 85 * 85 * 4];
+    mask[..4].copy_from_slice(&[250, 200, 240, 255]);
+    b.masks.insert("vendor1".into(), Arc::new(mask));
+    b.backgrounds.entry("0".into()).or_default().color = [10, 20, 30];
+    let key = &mut b.pages.get_mut("0").unwrap()[0];
+    key.image = "vendor1".into();
+    key.icon_color = Some([0, 0, 255]);
+    let img = render::tile(&b, &b.visual((0, 0), 0), "");
+    assert_eq!(img[(0, 0)].0, [0, 0, 255]);
+    assert_eq!(img[(1, 0)].0, [10, 20, 30]);
+    let mut rgb = vec![255; 85 * 85 * 4];
+    rgb[..3].fill(85);
+    b.images.insert("image-1".into(), rgb);
+    b.pages.get_mut("0").unwrap()[0].image = "image-1".into();
+    let img = render::tile(&b, &b.visual((0, 0), 0), "");
+    assert_eq!(img[(0, 0)].0, [0, 0, 85]);
+    assert_eq!(img[(1, 0)].0, [0, 0, 255]);
 }
 
 #[test]

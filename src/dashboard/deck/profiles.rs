@@ -47,6 +47,10 @@ pub struct Key {
     pub outputs: [audio::Identity; 2],
     #[serde(default)]
     pub alternate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_color: Option<[u8; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_color: Option<[u8; 3]>,
     #[serde(skip)]
     pub underlay: String,
     #[serde(skip)]
