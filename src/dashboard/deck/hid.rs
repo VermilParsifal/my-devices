@@ -14,6 +14,7 @@ use windows_sys::Win32::{
     System::{IO::*, Threading::*},
 };
 
+pub(super) const STRIP_EDGES: [u16; 8] = [0, 64, 128, 192, 256, 320, 384, 406];
 const KEYS: [u8; 18] = [
     13, 10, 7, 4, 1, 16, 14, 11, 8, 5, 2, 17, 15, 12, 9, 6, 3, 18,
 ];
@@ -187,21 +188,37 @@ impl Pad {
         self.packet(&[b"CRT\0\0", cmd])
     }
     // V2.293S.00.003 draws directly onto the visible frame. STP would erase it.
-    pub fn strip(&mut self, jpg: &[u8]) -> io::Result<u64> {
-        if self.osd.is_some() || jpg.is_empty() {
+    pub fn strip(&mut self, pieces: &[Vec<u8>]) -> io::Result<u64> {
+        if self.osd.is_some()
+            || pieces.len() != STRIP_EDGES.len() - 1
+            || pieces
+                .iter()
+                .any(|jpg| jpg.is_empty() || jpg.len() > u16::MAX as usize)
+        {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let len = u16::try_from(jpg.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-        self.packet(&[
-            b"CRT\0\0DRA\0\0",
-            &len.to_be_bytes(),
-            &[1, 1, 150, 0, 85, 0, 35, 0, 10],
-        ])?;
-        for block in jpg.chunks(512) {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-            self.packet(&[block])?;
+        let mut packets = 0;
+        let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
+        for (pair, jpg) in STRIP_EDGES.windows(2).zip(pieces) {
+            let x = 35 + pair[0];
+            let width = pair[1] - pair[0];
+            self.packet(&[
+                b"CRT\0\0DRA\0\0",
+                &(jpg.len() as u16).to_be_bytes(),
+                &[1],
+                &width.to_be_bytes(),
+                &85u16.to_be_bytes(),
+                &x.to_be_bytes(),
+                &10u16.to_be_bytes(),
+            ])?;
+            for block in jpg.chunks(512) {
+                pause(1);
+                self.packet(&[block])?;
+            }
+            pause(5);
+            packets += 1 + jpg.len().div_ceil(512) as u64;
         }
-        Ok(1 + jpg.len().div_ceil(512) as u64)
+        Ok(packets)
     }
     pub fn draw(&mut self, index: usize, jpg: &[u8]) -> io::Result<()> {
         if self.osd.is_some() {

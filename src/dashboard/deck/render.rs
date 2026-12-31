@@ -275,21 +275,24 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
     }
     img
 }
-pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<u8> {
+pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<Vec<u8>> {
     let mut img = RgbImage::new(85, 255);
     for i in [5, 11, 17] {
         let tile = display(book, &book.visual(pos, i), &values[i], true);
         imageops::replace(&mut img, &tile, 0, (i / 6 * 85) as i64);
     }
-    encode(&imageops::resize(
-        &img,
-        85,
-        406,
-        imageops::FilterType::Triangle,
-    ))
+    let full = imageops::resize(&img, 85, 406, imageops::FilterType::Triangle);
+    // Resize once across all seams. After rotation each row becomes native X.
+    hid::STRIP_EDGES
+        .windows(2)
+        .map(|pair| {
+            let y = u32::from(pair[0]);
+            encode(&imageops::crop_imm(&full, 0, y, 85, u32::from(pair[1]) - y).to_image())
+        })
+        .collect()
 }
 #[test]
-fn stock_strip_is_one_native_jpeg_in_row_order() {
+fn stock_strip_covers_all_406_pixels_in_row_order() {
     let mut book = blank();
     let page = book.profiles[0].pages[0].clone();
     book.backgrounds.entry(page).or_default().strip = "picture".into();
@@ -298,8 +301,16 @@ fn stock_strip_is_one_native_jpeg_in_row_order() {
             .insert(format!("picture-{row}"), vec![gray; 85 * 85 * 3]);
     }
     let data = strip(&book, (0, 0), &Default::default());
-    let img = image::load_from_memory(&data).unwrap().to_rgb8();
-    assert_eq!(img.dimensions(), (406, 85));
+    assert_eq!(data.len(), 7);
+    let mut img = RgbImage::new(406, 85);
+    let mut x = 0;
+    for (i, jpg) in data.iter().enumerate() {
+        let piece = image::load_from_memory(jpg).unwrap().to_rgb8();
+        assert_eq!(piece.dimensions(), (if i == 6 { 22 } else { 64 }, 85));
+        imageops::replace(&mut img, &piece, x, 0);
+        x += i64::from(piece.width());
+    }
+    assert_eq!(x, 406);
     for (x, gray) in [(0, 20), (148, 100), (405, 220)] {
         assert!(img.get_pixel(x, 42)[0].abs_diff(gray) < 3);
     }
