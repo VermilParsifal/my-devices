@@ -7,6 +7,8 @@ mod audio;
 mod edit;
 use edit::Drag;
 mod hid;
+mod icons;
+mod osd;
 mod profiles;
 mod render;
 mod stats;
@@ -29,7 +31,15 @@ pub struct Editor {
     book: Book,
     pos: Pos,
     idx: usize,
-    outputs: Vec<(String, String)>,
+    outputs: Vec<audio::Output>,
+    refreshed: Option<Instant>,
+    atlas: Option<egui::TextureHandle>,
+    icons: bool,
+    second: bool,
+    selection: u32,
+    paint: [u8; 3],
+    preview: Arc<Book>,
+    live: bool,
     saved: Arc<Book>,
     navigation: u64,
     dirty: bool,
@@ -75,6 +85,14 @@ impl Editor {
             pos: (0, 0),
             idx: 0,
             outputs: vec![],
+            refreshed: None,
+            atlas: None,
+            icons: false,
+            second: false,
+            selection: 0,
+            paint: [22, 40, 66],
+            preview: saved.clone(),
+            live: message.is_empty(),
             saved,
             navigation: 0,
             dirty: false,
@@ -93,26 +111,35 @@ impl Editor {
     }
     fn save(&mut self) -> Result<(), String> {
         self.book.validate()?;
+        audio::remember(&mut self.book);
         let mut b = self.book.clone();
         b.images.retain(|id, _| {
-            b.pages.values().flatten().any(|k| &k.image == id)
+            b.pages
+                .values()
+                .flatten()
+                .any(|k| &k.image == id || &k.alternate == id)
                 || b.backgrounds.values().any(|bg| {
-                    [&bg.image, &bg.strip]
-                        .iter()
-                        .any(|prefix| !prefix.is_empty() && id.starts_with(&format!("{prefix}-")))
+                    bg.cells.values().any(|c| c == id)
+                        || [&bg.image, &bg.strip].iter().any(|prefix| {
+                            !prefix.is_empty() && id.starts_with(&format!("{prefix}-"))
+                        })
                 })
         });
         write("profiles.json", &serde_json::to_vec(&b).map_err(err)?)?;
         self.saved = Arc::new(b);
+        self.preview = self.saved.clone();
+        self.live = true;
         self.dirty = false;
         self.send(Request::Apply(self.saved.clone(), self.pos));
         Ok(())
     }
     fn select(&mut self, pos: Pos) {
+        self.selection = 0;
+        self.second = false;
         self.pos = pos;
         self.file.clear();
         if self
-            .saved
+            .preview
             .profiles
             .get(pos.0)
             .is_some_and(|p| pos.1 < p.pages.len())
@@ -170,7 +197,7 @@ impl Editor {
                 } else {
                     format!("{}  ·  {}", test_label(i), k.label())
                 });
-            if !self.covered(i) && self.book.keys(self.pos)[i] != Key::default() {
+            if !self.design && !self.covered(i) && self.book.keys(self.pos)[i] != Key::default() {
                 r.dnd_set_drag_payload(Drag::Slot(self.pos, i));
             }
             let target = r.dnd_hover_payload::<Drag>().map(|d| self.can_drop(*d, i));
@@ -178,18 +205,28 @@ impl Editor {
                 swap = Some((*src, i));
             }
             if r.clicked() {
+                if self.design {
+                    if ui.input(|input| input.modifiers.ctrl) {
+                        if self.selection == 0 {
+                            self.selection = 1 << self.idx;
+                        }
+                        self.selection ^= 1 << i;
+                    } else {
+                        self.selection = 1 << i
+                    }
+                } else {
+                    self.selection = 0
+                }
+                self.second = false;
                 self.widgets = side;
                 self.idx = i;
-                self.design = false;
                 self.file.clear()
             }
             let value = if self.pos == status.pos
-                && self
-                    .saved
-                    .pages
-                    .get(&self.book.profiles[self.pos.0].pages[self.pos.1])
-                    .is_some_and(|_| self.saved.visual(self.pos, i).action == k.action)
-            {
+                && self.preview.profiles.get(self.pos.0).is_some_and(|p| {
+                    self.pos.1 < p.pages.len()
+                        && self.preview.visual(self.pos, i).action == k.action
+                }) {
                 &status.values[i][..]
             } else {
                 ""
@@ -208,11 +245,16 @@ impl Editor {
                 );
                 *slot = Some((k.clone(), value.to_owned(), texture));
             }
+            let selected = if self.design && self.selection != 0 {
+                self.selection & (1 << i) != 0
+            } else {
+                i == self.idx
+            };
             let color = if let Some(valid) = target {
                 if valid { READY } else { Color32::LIGHT_RED }
             } else if self.test && !side && status.tested & (1 << (i / 6 * 5 + i % 6)) != 0 {
                 READY
-            } else if i == self.idx {
+            } else if selected {
                 SUN
             } else if r.hovered() {
                 READY
@@ -221,32 +263,34 @@ impl Editor {
             };
             let p = ui.painter();
             let inner = if side { rect } else { rect.shrink(4.) };
-            p.rect_filled(rect, 6., Color32::BLACK);
-            p.image(
-                slot.as_ref().unwrap().2.id(),
-                inner,
-                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
-                Color32::WHITE,
+            let empty = k.action.is_empty() && k.title.is_empty() && k.image.is_empty();
+            p.rect_filled(
+                rect,
+                9.,
+                if empty && !side {
+                    BACKGROUND
+                } else {
+                    Color32::BLACK
+                },
             );
-            if target.is_some() || (!self.covered(i) && (!side || i == self.idx || r.hovered())) {
+            if !empty {
+                p.image(
+                    slot.as_ref().unwrap().2.id(),
+                    inner,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
+            if target.is_some() || (!self.covered(i) && (!side || selected || r.hovered())) {
                 p.rect_stroke(
                     rect,
                     5.,
-                    Stroke::new(
-                        if target.is_some() || i == self.idx {
-                            2.
-                        } else {
-                            1.
-                        },
-                        color,
-                    ),
+                    Stroke::new(if target.is_some() || selected { 2. } else { 1. }, color),
                     egui::StrokeKind::Inside,
                 );
             }
-            if self.test || (k.action.is_empty() && k.title.is_empty() && k.image.is_empty()) {
-                if self.test {
-                    p.rect_filled(inner, 4., BACKGROUND);
-                }
+            if self.test {
+                p.rect_filled(inner, 4., BACKGROUND);
                 p.text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -255,8 +299,8 @@ impl Editor {
                     } else {
                         (y * 5 + x + 1).to_string()
                     },
-                    FontId::proportional(if self.test { 22. } else { 15. }),
-                    if self.test { color } else { MUTED },
+                    FontId::proportional(22.),
+                    color,
                 );
             }
         }
@@ -382,7 +426,35 @@ impl Editor {
             }
         });
         ui.separator();
-        ui.label("Иконка");
+        if matches!(k.action.as_str(), "toggle" | "mute") {
+            ui.horizontal(|ui| {
+                ui.selectable_value(
+                    &mut self.second,
+                    false,
+                    if k.action == "mute" {
+                        "Звук"
+                    } else {
+                        "Иконка A"
+                    },
+                );
+                ui.selectable_value(
+                    &mut self.second,
+                    true,
+                    if k.action == "mute" {
+                        "Без звука"
+                    } else {
+                        "Иконка B"
+                    },
+                );
+            });
+        } else {
+            ui.label("Иконка");
+        }
+        let icon = if matches!(k.action.as_str(), "toggle" | "mute") && self.second {
+            &mut k.alternate
+        } else {
+            &mut k.image
+        };
         let mut load = false;
         if let Some(path) = ui
             .ctx()
@@ -395,7 +467,13 @@ impl Editor {
             egui::TextEdit::singleline(&mut self.file)
                 .hint_text("Перетащи PNG, JPEG или вставь путь"),
         );
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Обзор…").clicked()
+                && let Some(path) = icons::browse()
+            {
+                self.file = path;
+                load = true;
+            }
             if ui.button("Загрузить").clicked() || load {
                 match render::load(Path::new(self.file.trim_matches('"'))) {
                     Ok(rgb) => {
@@ -405,21 +483,27 @@ impl Editor {
                             id.push('_')
                         }
                         self.book.images.insert(id.clone(), rgb);
-                        k.image = id;
+                        *icon = id;
                         self.file.clear();
                         self.message.clear()
                     }
                     Err(e) => self.message = e,
                 }
             }
-            if !k.image.is_empty() && ui.button("Убрать").clicked() {
-                k.image.clear()
+            if ui.button("Иконки").clicked() {
+                self.icons = true;
+                self.query.clear();
+            }
+            if !icon.is_empty() && ui.button("Убрать").clicked() {
+                icon.clear()
             }
         });
     }
     fn fields(&mut self, ui: &mut Ui) {
         ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
         let side = self.idx % 6 == 5;
+        let profiles = &self.book.profiles;
+        let groups = &self.book.groups;
         let names: Vec<_> = self
             .book
             .profiles
@@ -470,8 +554,14 @@ impl Editor {
             }
         }
         if k.action == "toggle" {
-            if self.outputs.is_empty() {
-                self.outputs = audio::outputs().unwrap_or_default();
+            if self
+                .refreshed
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+            {
+                if let Ok(list) = audio::outputs() {
+                    self.outputs = list
+                }
+                self.refreshed = Some(Instant::now());
             }
             ui.label("Аудиовыходы Windows");
             let mut ids = k
@@ -480,18 +570,37 @@ impl Editor {
                 .map(|(a, b)| [a.to_owned(), b.to_owned()])
                 .unwrap_or_default();
             for n in 0..2 {
+                ui.small(if n == 0 {
+                    "Выход A"
+                } else {
+                    "Выход B"
+                });
+                let resolved = audio::resolve(&self.outputs, &ids[n], &k.outputs[n]);
+                let title = resolved.map(|x| x.1.name.clone()).unwrap_or_else(|| {
+                    if ids[n].is_empty() {
+                        "Выбрать устройство".into()
+                    } else {
+                        format!("Недоступно · {}", k.outputs[n].name)
+                    }
+                });
+                let other = audio::resolve(&self.outputs, &ids[1 - n], &k.outputs[1 - n]);
                 egui::ComboBox::from_id_salt(("audio", n))
                     .width(ui.available_width())
                     .truncate()
-                    .selected_text(
-                        self.outputs
-                            .iter()
-                            .find(|(id, _)| id.eq_ignore_ascii_case(&ids[n]))
-                            .map_or("Выбрать устройство", |x| x.1.as_str()),
-                    )
+                    .selected_text(title)
                     .show_ui(ui, |ui| {
-                        for (id, name) in &self.outputs {
-                            ui.selectable_value(&mut ids[n], id.clone(), name);
+                        for output in &self.outputs {
+                            if Some(output) == other {
+                                continue;
+                            }
+                            if ui
+                                .selectable_label(Some(output) == resolved, &output.1.name)
+                                .on_hover_text(&output.0)
+                                .clicked()
+                            {
+                                ids[n] = output.0.clone();
+                                k.outputs[n] = output.1.clone();
+                            }
                         }
                     });
             }
@@ -518,17 +627,32 @@ impl Editor {
                         }
                     }
                 });
-            if let Some((_, count)) = names.get(k.destination) {
-                ui.horizontal(|ui| {
-                    ui.label("Страница");
-                    let mut n = k.page + 1;
-                    if ui
-                        .add(egui::DragValue::new(&mut n).range(1..=*count))
-                        .changed()
-                    {
-                        k.page = n - 1
+            if let Some(profile) = profiles.get(k.destination) {
+                let mut local = 0;
+                let mut last = None;
+                let mut labels = vec![];
+                for id in &profile.pages {
+                    let group = groups.get(id);
+                    if last != group {
+                        local = 0;
+                        last = group;
                     }
-                });
+                    local += 1;
+                    labels.push(format!(
+                        "{} · {}",
+                        group.map_or("Страница", String::as_str),
+                        local
+                    ));
+                }
+                egui::ComboBox::from_id_salt("target-page")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(labels.get(k.page).map_or("Страница", String::as_str))
+                    .show_ui(ui, |ui| {
+                        for (n, label) in labels.iter().enumerate() {
+                            ui.selectable_value(&mut k.page, n, label);
+                        }
+                    });
             }
         }
         if k.action == "save" || k.action == "record" {
@@ -542,7 +666,31 @@ impl Editor {
     fn appearance(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
         let bg = self.book.backgrounds.entry(id).or_default();
-        ui.heading("Фон страницы");
+        ui.heading("Оформление страницы");
+        let mask = if self.selection == 0 {
+            1 << self.idx
+        } else {
+            self.selection
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("Выбрано {} · Ctrl + щелчок", mask.count_ones()));
+            ui.color_edit_button_srgb(&mut self.paint);
+            if ui.button("Применить цвет").clicked() {
+                let [r, g, b] = self.paint;
+                for i in 0..18 {
+                    if mask & (1 << i) != 0 {
+                        bg.cells.insert(i, format!("color{r:02x}{g:02x}{b:02x}"));
+                    }
+                }
+                self.dirty = true;
+            }
+            if ui.button("Сбросить выбранные").clicked() {
+                bg.cells.retain(|i, _| *i >= 18 || mask & (1 << i) == 0);
+                self.dirty = true;
+            }
+        });
+        ui.small("Непрозрачные иконки закрывают фон.");
+
         ui.horizontal(|ui| {
             ui.label("Цвет свободных ячеек");
             if ui.color_edit_button_srgb(&mut bg.color).changed() {
@@ -560,6 +708,32 @@ impl Editor {
         ui.add(
             egui::TextEdit::singleline(&mut self.file).hint_text("Перетащи файл или укажи путь"),
         );
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Обзор…").clicked()
+                && let Some(path) = icons::browse()
+            {
+                self.file = path
+            }
+            if ui.button("Картинка на выбранные").clicked() {
+                match render::load(Path::new(self.file.trim_matches('"'))) {
+                    Ok(data) => {
+                        let mut id = format!("wall-cell-{}", self.book.images.len());
+                        while self.book.images.contains_key(&id) {
+                            id.push('_')
+                        }
+                        self.book.images.insert(id.clone(), data);
+                        for i in 0..18 {
+                            if mask & (1 << i) != 0 {
+                                bg.cells.insert(i, id.clone());
+                            }
+                        }
+                        self.dirty = true;
+                        self.file.clear();
+                    }
+                    Err(e) => self.message = e,
+                }
+            }
+        });
         ui.label("Боковой экран");
         if ui.button("Вертикальные часы с датой").clicked() {
             bg.strip = "clock".into();
@@ -577,7 +751,10 @@ impl Editor {
         if cols != 0 {
             match render::panorama(Path::new(self.file.trim_matches('"')), cols) {
                 Ok(parts) => {
-                    let prefix = format!("wall-{}", self.book.images.len());
+                    let mut prefix = format!("wall-{}", self.book.images.len());
+                    while self.book.images.contains_key(&format!("{prefix}-0")) {
+                        prefix.push('_')
+                    }
                     for (n, data) in parts.into_iter().enumerate() {
                         self.book.images.insert(format!("{prefix}-{n}"), data);
                     }
@@ -600,6 +777,7 @@ impl Editor {
             self.dirty = true;
         }
         if ui.button("Чёрный фон").clicked() {
+            bg.cells.clear();
             bg.image.clear();
             bg.color = [0; 3];
             self.dirty = true;
@@ -607,15 +785,6 @@ impl Editor {
     }
     fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
-        ui.horizontal(|ui| {
-            for (mode, name) in [(false, "Назначение"), (true, "Оформление")] {
-                if device_tab(ui, name, self.design == mode) && self.design != mode {
-                    self.design = mode;
-                    self.file.clear();
-                }
-            }
-        });
-        ui.add_space(10.);
         if self.design {
             self.appearance(ui);
         } else {
@@ -661,25 +830,58 @@ impl Editor {
         });
         ui.add_space(6.);
         ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (mode, title) in [(false, "Назначение"), (true, "Оформление")] {
+                if device_tab(ui, title, self.design == mode) && self.design != mode {
+                    self.design = mode;
+                    self.selection = 0;
+                    self.file.clear();
+                }
+            }
+        });
         self.tiles(ui, status);
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.label("Страница");
-            for i in 0..self.book.profiles[pos.0].pages.len() {
+            let pages = &self.book.profiles[pos.0].pages;
+            if pages.iter().any(|id| self.book.groups.contains_key(id)) {
+                let mut start = 0;
+                while start < pages.len() {
+                    let range = self.book.group((pos.0, start));
+                    let name = self
+                        .book
+                        .groups
+                        .get(&pages[start])
+                        .map_or("Другие", String::as_str);
+                    if ui.selectable_label(range.contains(&pos.1), name).clicked() {
+                        pos.1 = start;
+                    }
+                    start = range.end;
+                }
+                ui.end_row();
+            }
+            let range = self.book.group(pos);
+            for (local, i) in range.enumerate() {
                 if ui
-                    .selectable_label(pos.1 == i, format!(" {} ", i + 1))
+                    .selectable_label(pos.1 == i, format!(" {} ", local + 1))
                     .clicked()
                 {
                     pos.1 = i;
                 }
             }
             if ui.button("+").on_hover_text("Добавить страницу").clicked() {
-                pos.1 = self.book.profiles[pos.0].pages.len();
-                self.book.add(Some(pos.0));
+                pos.1 = self.book.add_after_group(pos);
+                if let Some(k) = &mut self.clipboard
+                    && k.action == "rotate"
+                    && k.destination == pos.0
+                    && k.page >= pos.1
+                {
+                    k.page = k.page.saturating_add(1);
+                }
                 self.dirty = true;
             }
             if ui.button("На главную").clicked() {
-                pos = (0, 0);
+                pos.1 = 0;
             }
         });
         if pos != self.pos {
@@ -718,6 +920,8 @@ impl Editor {
                 if let Some(id) = ui.memory(|m| m.focused()) {
                     ui.memory_mut(|m| m.surrender_focus(id));
                 }
+                self.selection = 0;
+                self.second = false;
                 self.pos = status.pos;
                 self.file.clear();
             }
@@ -745,7 +949,7 @@ impl Editor {
         ui.add_space(12.);
         let width = ui.available_width();
         ui.spacing_mut().interact_size.y = 26.;
-        let right = (width * 0.30).clamp(170., 330.);
+        let right = (width * 0.32).clamp(170., 375.);
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 12.;
             for (grid, w) in [(true, width - right - 12.), (false, right)] {
@@ -756,7 +960,8 @@ impl Editor {
                         if grid {
                             self.layout(ui, &status);
                         } else {
-                            self.library(ui, 494.);
+                            ui.set_min_height(625.);
+                            self.library(ui, 506.);
                         }
                     });
                     if grid {
@@ -769,14 +974,27 @@ impl Editor {
                 });
             }
         });
+        self.publish();
         back
+    }
+    fn publish(&mut self) {
+        if !self.live || !self.dirty {
+            return;
+        }
+        if self.preview.pages != self.book.pages
+            || self.preview.backgrounds != self.book.backgrounds
+            || self.preview.profiles.len() != self.book.profiles.len()
+        {
+            self.preview = Arc::new(self.book.clone());
+            self.send(Request::Apply(self.preview.clone(), self.pos));
+        }
     }
     fn footer(&mut self, ui: &mut Ui, status: &worker::Status) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Сохранить и применить")
+                        RichText::new("Сохранить профиль")
                             .color(BACKGROUND)
                             .strong(),
                     )
@@ -795,13 +1013,27 @@ impl Editor {
                 self.book = (*self.saved).clone();
                 self.textures = Default::default();
                 self.clipboard = None;
-                self.select(status.pos);
+                self.preview = self.saved.clone();
+                let pos = if self
+                    .book
+                    .profiles
+                    .get(status.pos.0)
+                    .is_some_and(|p| status.pos.1 < p.pages.len())
+                {
+                    status.pos
+                } else {
+                    (0, 0)
+                };
+                self.pos = pos;
+                self.selection = 0;
+                self.file.clear();
+                self.send(Request::Apply(self.saved.clone(), pos));
                 self.dirty = false;
                 self.message.clear();
                 self.send(Request::Light(self.book.brightness));
             }
             if self.dirty {
-                ui.colored_label(SUN, "Есть изменения");
+                ui.colored_label(SUN, "Не сохранено");
             } else if !self.message.is_empty() {
                 ui.label(&self.message);
             }

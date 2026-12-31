@@ -85,7 +85,7 @@ fn send(keys: &[u16]) -> Result<(), String> {
 pub fn run(k: &Key, mic: &microphone::Client) -> Result<(), String> {
     let keys: &[u16] = match k.action.as_str() {
         "mic" => return mic.tx.send(microphone::Action::Toggle).map_err(err),
-        "toggle" => return super::audio::toggle(&k.value),
+        "toggle" => return super::audio::toggle(k),
         "replay" => &[18, 16, 121],
         "settings" => &[18, 90],
         "mute" => &[173],

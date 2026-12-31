@@ -1,5 +1,6 @@
-//! AKP153R v1. Reference: 4ndv/mirajazz examples/akp153r.rs.
-//! Windows includes an extra byte for the unnumbered HID report.
+use super::osd;
+// AKP153R v1. Reference: 4ndv/mirajazz examples/akp153r.rs.
+// Windows includes an extra byte for the unnumbered HID report.
 use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
@@ -40,7 +41,10 @@ fn path() -> io::Result<String> {
         let mut found = buf
             .split(|&c| c == 0)
             .map(|p| String::from_utf16_lossy(p).to_ascii_lowercase())
-            .filter(|s| s.starts_with(r"\\?\hid#vid_0300&pid_1020#"));
+            .filter(|s| {
+                s.starts_with(r"\\?\hid#vid_1209&pid_0001#")
+                    || s.starts_with(r"\\?\hid#vid_0300&pid_1020#")
+            });
         let path = found.next().ok_or(io::ErrorKind::NotFound)?;
         if found.next().is_some() {
             return Err(io::Error::other("Подключено несколько AKP153R"));
@@ -50,6 +54,8 @@ fn path() -> io::Result<String> {
 }
 
 pub(super) struct Pad {
+    pub osd: Option<osd::State>,
+    version: String,
     writer: File,
     reader: File,
     event: HANDLE,
@@ -63,6 +69,9 @@ impl Drop for Pad {
 }
 impl Pad {
     pub fn firmware(&self) -> String {
+        if self.osd.is_some() {
+            return self.version.clone();
+        }
         let mut b = [0u8; 513];
         if unsafe { HidD_GetInputReport(self.writer.as_raw_handle(), b.as_mut_ptr().cast(), 513) }
             == 0
@@ -77,6 +86,7 @@ impl Pad {
     }
     pub fn connect() -> io::Result<Self> {
         let path = path()?;
+        let custom = path.contains("vid_1209&pid_0001");
         let writer = OpenOptions::new()
             .read(true)
             .write(true)
@@ -100,19 +110,43 @@ impl Pad {
                     caps.Usage,
                     caps.InputReportByteLength,
                     caps.OutputReportByteLength,
-                ) != (0xffa0, 1, 513, 513)
+                ) != if custom {
+                    (0xff00, 1, 19, 1024)
+                } else {
+                    (0xffa0, 1, 513, 513)
+                }
             {
                 return Err(io::Error::other("Другая ревизия AKP153R"));
+            }
+            let mut version = String::new();
+            if custom {
+                let mut feature = [0u8; 32];
+                feature[0] = 3;
+                if caps.FeatureReportByteLength != 32
+                    || HidD_GetFeature(reader.as_raw_handle(), feature.as_mut_ptr().cast(), 32) == 0
+                {
+                    return Err(io::Error::other("OSD1 недоступен"));
+                }
+                version = osd::version(&feature)?;
             }
             let event = CreateEventW(null(), 1, 0, null());
             if event.is_null() {
                 return Err(io::Error::last_os_error());
             }
             let mut pad = Self {
+                version,
+                osd: custom.then(osd::State::default),
                 writer,
                 reader,
                 event,
             };
+            if custom {
+                osd::send(
+                    &mut pad.writer,
+                    &[1, 0, 0, 0, 0, 3, 0, 0, 0, 0, 224, 1, 86, 3, 0, 0],
+                )?;
+                return Ok(pad);
+            }
             pad.cmd(b"DIS")?;
             // DIS alone leaves white gaps between slots on V2.293S.
             pad.cmd(b"CLE\0\0\0\xff")?;
@@ -132,9 +166,28 @@ impl Pad {
         Ok(())
     }
     pub fn cmd(&mut self, cmd: &[u8]) -> io::Result<()> {
+        if let Some(state) = &mut self.osd {
+            return match cmd {
+                [b'L', b'I', b'G', 0, 0, n] => osd::send(&mut self.writer, &[8, *n]),
+                b"STP" => {
+                    state.fence = state.fence.wrapping_add(1);
+                    state.deadline.get_or_insert_with(|| {
+                        std::time::Instant::now() + std::time::Duration::from_secs(3)
+                    });
+                    let mut data = vec![9];
+                    data.extend(state.fence.to_le_bytes());
+                    osd::send(&mut self.writer, &data)
+                }
+                b"HAN" | b"CONNECT" => Ok(()),
+                _ => Err(io::ErrorKind::InvalidInput.into()),
+            };
+        }
         self.packet(&[b"CRT\0\0", cmd])
     }
     pub fn draw(&mut self, index: usize, jpg: &[u8]) -> io::Result<()> {
+        if self.osd.is_some() {
+            return osd::send(&mut self.writer, jpg);
+        }
         let len = u16::try_from(jpg.len()).map_err(|_| io::ErrorKind::InvalidData)?;
         self.packet(&[b"CRT\0\0BAT\0\0", &len.to_be_bytes(), &[KEYS[index]]])?;
         for block in jpg.chunks(512) {
@@ -142,14 +195,32 @@ impl Pad {
         }
         Ok(())
     }
-    pub fn read(&self) -> io::Result<Option<usize>> {
+    pub fn read(&mut self) -> io::Result<Option<usize>> {
         unsafe {
+            if self
+                .osd
+                .as_ref()
+                .and_then(|s| s.deadline)
+                .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return Err(io::Error::other("OSD1 не подтвердил вывод кадра"));
+            }
+            if let Some(k) = self.osd.as_mut().and_then(osd::State::take) {
+                return Ok(Some(k));
+            }
             let mut buf = [0; 513];
             let mut op: OVERLAPPED = std::mem::zeroed();
             op.hEvent = self.event;
             let h = self.reader.as_raw_handle();
             let mut n = 0;
-            if ReadFile(h, buf.as_mut_ptr(), 513, &mut n, &mut op) == 0 {
+            if ReadFile(
+                h,
+                buf.as_mut_ptr(),
+                if self.osd.is_some() { 19 } else { 513 },
+                &mut n,
+                &mut op,
+            ) == 0
+            {
                 if GetLastError() != ERROR_IO_PENDING {
                     return Err(io::Error::last_os_error());
                 }
@@ -163,6 +234,9 @@ impl Pad {
                     }
                     return Err(io::Error::last_os_error());
                 }
+            }
+            if let Some(state) = &mut self.osd {
+                return state.process(&buf[..n as usize]);
             }
             Ok(input(&buf[..n as usize]))
         }

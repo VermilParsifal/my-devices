@@ -202,11 +202,17 @@ fn editor_fits_dashboard() {
             let pages = label("Страница");
             let brightness = label("Яркость");
             let settings = label("Назначение");
-            let save = label("Сохранить и применить");
+            let save = label("Сохранить профиль");
             let library = label("Библиотека");
+            if width >= 920. && idx == 5 {
+                let cpu = label("CPU");
+                let network = label("Сеть");
+                assert!(network.y > cpu.y + 110.);
+                assert!(out.shapes.iter().any(|shape|shape.clip_rect.height()>=490. && matches!(&shape.shape,egui::Shape::Text(t) if t.galley.text()=="CPU")));
+            }
             assert!(library.x > width * 0.55 && library.y < pages.y);
             assert!(pages.y > profile.y + 100. && brightness.y > pages.y);
-            assert!(settings.y > save.y && save.y > brightness.y && settings.x < width * 0.5);
+            assert!(settings.y < pages.y && save.y > brightness.y && settings.x < width * 0.5);
         }
     }
 }
@@ -378,4 +384,153 @@ fn clock_and_memory_values() {
     }
     assert!(stats.value("free_ram", &mic, &t).parse::<f64>().is_ok());
     assert!(stats.value("uptime", &mic, &t).contains(':'));
+}
+
+#[test]
+fn osd_native_geometry_and_packet_boundaries() {
+    let mut info = [0; 32];
+    assert!(osd::version(&info).is_err());
+    info[..15].copy_from_slice(&[3, 79, 83, 68, 49, 1, 1, 0, 0, 224, 1, 86, 3, 16, 15]);
+    assert!(osd::version(&info).is_ok());
+    let img = image::RgbImage::from_pixel(85, 85, image::Rgb([255, 0, 0]));
+    let mut edge = 35;
+    for i in 0..18 {
+        let bytes = osd::blit(i, &img, true);
+        let field = |n: usize| u16::from_le_bytes([bytes[n], bytes[n + 1]]);
+        let (x, y, w, h) = (field(1), field(3), field(5), field(7));
+        if i % 6 == 5 {
+            assert_eq!((x, y, h), (edge, 10, 85));
+            edge += w;
+        } else {
+            assert_eq!(
+                (x, y, w, h),
+                (
+                    38 + 149 * (i / 6) as u16,
+                    730 - 148 * (i % 6) as u16,
+                    103,
+                    103
+                )
+            );
+        }
+        assert_eq!(bytes.len(), 9 + w as usize * h as usize * 2);
+        assert_eq!(bytes[9..11], [0, 248]);
+        let mut data = vec![];
+        osd::send(&mut data, &bytes).unwrap();
+        let mut raw = vec![];
+        for (n, r) in data.chunks_exact(1024).enumerate() {
+            assert_eq!(r[0], 2);
+            let len = u16::from_le_bytes([r[1], r[2]]);
+            assert_eq!(len & 0x8000 != 0, n == 0);
+            raw.extend_from_slice(&r[3..3 + (len & 0x7fff) as usize]);
+        }
+        assert_eq!(raw, bytes);
+    }
+    assert_eq!(edge, 441);
+}
+#[test]
+fn osd_edges_chords_and_errors() {
+    let mut state = osd::State::default();
+    let mut r = [0; 19];
+    r[0] = 1;
+    r[1] = 1;
+    r[2] = 64;
+    assert_eq!(state.process(&r).unwrap(), Some(0));
+    assert_eq!(state.take(), Some(16));
+    assert_eq!(state.process(&r).unwrap(), None);
+    r[1] = 0;
+    r[2] = 0;
+    assert_eq!(state.process(&r).unwrap(), None);
+    r[8] = 1;
+    assert!(state.process(&r).is_err());
+}
+
+#[test]
+fn endpoints_restore_without_guessing() {
+    let device = |id: &str, name: &str, c: &str| {
+        (
+            String::from(id),
+            audio::Identity {
+                name: name.into(),
+                container: c.into(),
+            },
+        )
+    };
+    let old = device("old", "Наушники (HATOR)", "usb");
+    let mut list = vec![
+        device("new", "Наушники (2- HATOR)", "usb"),
+        device("other", "Realtek", "pc"),
+    ];
+    let key = Key {
+        action: "toggle".into(),
+        value: "old|other".into(),
+        outputs: [old.1.clone(), list[1].1.clone()],
+        ..Default::default()
+    };
+    assert_eq!(audio::state(&key, &("new".into(), list.clone())), "A");
+    assert_eq!(audio::state(&key, &("other".into(), list.clone())), "B");
+    list.push(device("second", "Наушники (HATOR)", "usb2"));
+    assert_eq!(audio::resolve(&list, "old", &old.1).unwrap().0, "new");
+    let mut no_hint = old.1;
+    no_hint.container.clear();
+    assert!(audio::resolve(&list, "old", &no_hint).is_none());
+    assert_ne!(
+        render::tile(&blank(), &key, "A"),
+        render::tile(&blank(), &key, "B")
+    );
+}
+
+#[test]
+fn imported_pages_and_targets() {
+    let mut b = Book {
+        brightness: 70,
+        ..Default::default()
+    };
+    for name in ["backup", "sound", "stream", "web", "софт", "спотифай"] {
+        let mut pr = Profile {
+            name: name.into(),
+            pages: vec![],
+        };
+        for _ in 0..6 {
+            let id = format!("b{}", b.pages.len());
+            b.pages.insert(id.clone(), Default::default());
+            pr.pages.push(id);
+        }
+        b.profiles.push(pr);
+    }
+    b.add(None);
+    let page = b.pages.get_mut("b0").unwrap();
+    for (i, destination) in [3, 6].into_iter().enumerate() {
+        page[i] = Key {
+            action: "rotate".into(),
+            destination,
+            page: if i == 0 { 1 } else { 0 },
+            ..Default::default()
+        }
+    }
+    b.merge_import();
+    b.merge_import();
+    b.validate().unwrap();
+    assert_eq!(b.profiles.len(), 2);
+    assert_eq!(b.navigate((0, 0), &b.keys((0, 0))[0]), Some((0, 19)));
+    assert_eq!(b.navigate((0, 0), &b.keys((0, 0))[1]), Some((1, 0)));
+    assert_eq!(b.group((0, 19)), 18..24);
+    assert_eq!(b.add_after_group((0, 0)), 6);
+    assert_eq!(b.navigate((0, 0), &b.keys((0, 0))[0]), Some((0, 20)));
+    assert_eq!(b.profiles[0].pages[20], "b19");
+}
+
+#[test]
+fn images_survive_serialization() {
+    let mut b = blank();
+    b.images.insert("wall-cell".into(), vec![42; 85 * 85 * 3]);
+    let bg = b.backgrounds.entry("0".into()).or_default();
+    for n in [1, 3] {
+        bg.cells.insert(n, "wall-cell".into());
+    }
+    b.pages.get_mut("0").unwrap()[3].image = "tabler:camera".into();
+    let b: Book = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+    let tile = |i| render::tile(&b, &b.visual((0, 0), i), "");
+    assert_eq!(tile(3).get_pixel(0, 0).0, [42; 3]);
+    assert_ne!(tile(1), tile(3));
+    assert_ne!(tile(1), tile(2));
 }

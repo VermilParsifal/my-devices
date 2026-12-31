@@ -9,6 +9,8 @@ pub struct Book {
     pub images: BTreeMap<String, Vec<u8>>,
     pub brightness: u8,
     #[serde(default)]
+    pub groups: BTreeMap<String, String>,
+    #[serde(default)]
     pub backgrounds: BTreeMap<String, Backdrop>,
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -16,6 +18,8 @@ pub struct Backdrop {
     pub color: [u8; 3],
     pub image: String,
     pub strip: String,
+    #[serde(default)]
+    pub cells: BTreeMap<usize, String>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Profile {
@@ -25,6 +29,12 @@ pub struct Profile {
 #[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Key {
     pub action: String,
+    #[serde(default)]
+    pub outputs: [audio::Identity; 2],
+    #[serde(default)]
+    pub alternate: String,
+    #[serde(skip)]
+    pub underlay: String,
     pub title: String,
     pub image: String,
     pub value: String,
@@ -113,10 +123,95 @@ impl Book {
         Ok(())
     }
     pub fn load() -> Result<Self, String> {
-        let b: Self = serde_json::from_slice(&fs::read(dir().join("profiles.json")).map_err(err)?)
-            .map_err(err)?;
+        let mut b: Self =
+            serde_json::from_slice(&fs::read(dir().join("profiles.json")).map_err(err)?)
+                .map_err(err)?;
         b.validate()?;
+        b.merge_import();
+        audio::remember(&mut b);
+
         Ok(b)
+    }
+    // Only the six groups produced by the original Stream Dock importer.
+    pub fn merge_import(&mut self) {
+        let expected = ["backup", "sound", "stream", "web", "софт", "спотифай"];
+        if self.profiles.len() < 6
+            || expected.iter().enumerate().any(|(i, name)| {
+                let pr = &self.profiles[i];
+                pr.name != *name
+                    || pr.pages.len() != 6
+                    || pr
+                        .pages
+                        .iter()
+                        .enumerate()
+                        .any(|(j, id)| *id != format!("b{}", i * 6 + j))
+            })
+        {
+            return;
+        }
+        let mut all = vec![];
+        for (i, pr) in self.profiles.drain(..6).enumerate() {
+            for id in pr.pages {
+                self.groups.insert(
+                    id.clone(),
+                    if i == 0 {
+                        "Главная".into()
+                    } else {
+                        pr.name.clone()
+                    },
+                );
+                all.push(id);
+            }
+        }
+        self.profiles.insert(
+            0,
+            Profile {
+                name: "backup".into(),
+                pages: all,
+            },
+        );
+        for k in self
+            .pages
+            .values_mut()
+            .flatten()
+            .filter(|k| k.action == "rotate")
+        {
+            if k.destination < 6 {
+                k.page = k.page.saturating_add(6 * k.destination);
+                k.destination = 0;
+            } else {
+                k.destination -= 5
+            }
+        }
+    }
+    pub fn group(&self, pos: Pos) -> std::ops::Range<usize> {
+        let pages = &self.profiles[pos.0].pages;
+        let name = self.groups.get(&pages[pos.1]);
+        let start = (0..pos.1)
+            .rev()
+            .find(|&i| self.groups.get(&pages[i]) != name)
+            .map_or(0, |i| i + 1);
+        let end = (pos.1 + 1..pages.len())
+            .find(|&i| self.groups.get(&pages[i]) != name)
+            .unwrap_or(pages.len());
+        start..end
+    }
+    pub fn add_after_group(&mut self, pos: Pos) -> usize {
+        let at = self.group(pos).end;
+        let group = self.groups.get(&self.profiles[pos.0].pages[pos.1]).cloned();
+        self.add(Some(pos.0));
+        let pages = &mut self.profiles[pos.0].pages;
+        let id = pages.pop().unwrap();
+        if let Some(name) = group {
+            self.groups.insert(id.clone(), name);
+        }
+        pages.insert(at, id);
+        for key in self.pages.values_mut().flatten() {
+            if key.action == "rotate" && key.destination == pos.0 && key.page >= at {
+                key.page = key.page.saturating_add(1);
+            }
+        }
+        at
     }
     pub fn add(&mut self, profile: Option<usize>) {
         let mut n = self.pages.len();
@@ -154,11 +249,22 @@ impl Book {
                     ..Default::default()
                 };
             }
-            if k.image.is_empty() {
+            if let Some(background) = bg.cells.get(&i) {
+                if k.image.is_empty() {
+                    k.image = background.clone()
+                } else {
+                    k.underlay = background.clone()
+                }
+            } else if k.image.is_empty() || k.image.starts_with("tabler:") {
+                let dest = if k.image.is_empty() {
+                    &mut k.image
+                } else {
+                    &mut k.underlay
+                };
                 if !bg.image.is_empty() {
-                    k.image = format!("{}-{i}", bg.image);
+                    *dest = format!("{}-{i}", bg.image);
                 } else if bg.color != [0; 3] {
-                    k.image = format!(
+                    *dest = format!(
                         "color{:06x}",
                         u32::from_be_bytes([0, bg.color[0], bg.color[1], bg.color[2]])
                     );
@@ -168,10 +274,11 @@ impl Book {
         k
     }
     pub fn navigate(&self, pos: Pos, k: &Key) -> Option<Pos> {
-        let n = self.profiles[pos.0].pages.len();
+        let r = self.group(pos);
+        let n = r.len();
         match k.action.as_str() {
-            "next" => Some((pos.0, (pos.1 + 1) % n)),
-            "previous" => Some((pos.0, (pos.1 + n - 1) % n)),
+            "next" => Some((pos.0, r.start + (pos.1 - r.start + 1) % n)),
+            "previous" => Some((pos.0, r.start + (pos.1 - r.start + n - 1) % n)),
             "rotate" => self
                 .profiles
                 .get(k.destination)

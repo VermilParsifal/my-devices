@@ -123,9 +123,28 @@ impl Editor {
                 .desired_width(ui.available_width() - 10.),
         );
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.widgets, false, "Действия");
-            ui.selectable_value(&mut self.widgets, true, "Виджеты");
+            if ui
+                .selectable_label(!self.icons && !self.widgets, "Действия")
+                .clicked()
+            {
+                self.icons = false;
+                self.widgets = false;
+            }
+            if ui
+                .selectable_label(!self.icons && self.widgets, "Виджеты")
+                .clicked()
+            {
+                self.icons = false;
+                self.widgets = true;
+            }
+            if ui.selectable_label(self.icons, "Иконки").clicked() {
+                self.icons = true;
+            }
         });
+        if self.icons {
+            self.icon_grid(ui, height);
+            return;
+        }
         let query = self.query.trim().to_lowercase();
         let groups: &[(&str, &[&str])] = if self.widgets {
             &[
@@ -175,6 +194,7 @@ impl Editor {
         egui::ScrollArea::vertical()
             .id_salt(("actions", self.widgets))
             .max_height(height)
+            .min_scrolled_height(height)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let mut any = false;

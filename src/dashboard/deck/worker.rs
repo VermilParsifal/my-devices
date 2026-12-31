@@ -92,9 +92,26 @@ impl Runtime {
         match r {
             Request::Apply(b, pos) => {
                 self.light = b.brightness;
+                // Images are immutable by id during editing. Keep unmodified
+                // tiles when a single binding changes, even in a live draft.
+                if let Some(old) = &self.book {
+                    self.cache.retain(|&position, tiles| {
+                        let Some(pr) = b.profiles.get(position.0) else {
+                            return false;
+                        };
+                        if position.1 >= pr.pages.len() {
+                            return false;
+                        }
+                        for (i, tile) in tiles.iter_mut().enumerate() {
+                            if old.visual(position, i) != b.visual(position, i) {
+                                tile.clear();
+                            }
+                        }
+                        true
+                    });
+                }
                 self.book = Some(b);
                 self.pos = pos;
-                self.cache.clear();
             }
             Request::Page(pos) => {
                 if self
@@ -118,6 +135,9 @@ impl Runtime {
     }
     fn connected(&mut self, rx: &Receiver<Request>) -> io::Result<()> {
         let mut pad = hid::Pad::connect()?;
+        let custom = pad.osd.is_some();
+        self.cache.clear();
+        let mut was_joined = false;
         let version = pad.firmware();
         self.out.lock().unwrap().info = format!("Подключён · {version}");
         let mut dirty = true;
@@ -178,30 +198,60 @@ impl Runtime {
                             self.cache.clear()
                         }
                     }
+                    let joined = !self.test
+                        && book
+                            .backgrounds
+                            .get(&book.profiles[self.pos.0].pages[self.pos.1])
+                            .is_some_and(|bg| !bg.strip.is_empty());
+                    if custom && was_joined && !joined {
+                        pad.draw(5, &[3, 35, 0, 10, 0, 150, 1, 85, 0, 0, 0])?;
+                        for n in [5, 11, 17] {
+                            sent[n].clear();
+                        }
+                    }
+                    was_joined = joined;
                     stats.sample();
                     let now = stats::now();
                     let mut values: [String; 18] = Default::default();
+                    let outputs = (!self.test && keys.iter().any(|k| k.action == "toggle"))
+                        .then(audio::snapshot);
+                    let mute =
+                        (!self.test && keys.iter().any(|k| k.action == "mute")).then(audio::muted);
                     let mut count = 0;
                     let cache = self.cache.entry(self.pos).or_default();
                     let prev = self.out.lock().unwrap().values.clone();
                     for i in 0..18 {
                         let k = &book.visual(self.pos, i);
-                        let dynamic = stats::dynamic(&k.action);
+                        let dynamic = stats::dynamic(&k.action)
+                            || matches!(k.action.as_str(), "toggle" | "mute");
                         if !self.test && dynamic {
-                            values[i] = stats.value(&k.action, &self.mic, &now)
+                            values[i] = if k.action == "toggle" {
+                                audio::state(k, outputs.as_ref().unwrap())
+                            } else if k.action == "mute" {
+                                mute.clone().unwrap_or_default()
+                            } else {
+                                stats.value(&k.action, &self.mic, &now)
+                            }
                         }
                         if !dirty && (!dynamic || prev[i] == values[i]) {
                             continue;
                         }
+                        let encode = |img: &image::RgbImage| {
+                            if custom {
+                                osd::blit(i, img, joined)
+                            } else {
+                                render::encode(img)
+                            }
+                        };
                         if self.test {
                             let fake = Key {
                                 title: test_label(i),
                                 ..Default::default()
                             };
-                            sent[i] = render::encode(&render::tile(book, &fake, ""));
+                            sent[i] = encode(&render::tile(book, &fake, ""));
                         } else {
                             if cache[i].is_empty() || dynamic {
-                                cache[i] = render::encode(&render::tile(book, k, &values[i]))
+                                cache[i] = encode(&render::tile(book, k, &values[i]))
                             }
                             if sent[i] == cache[i] {
                                 continue;
@@ -209,7 +259,11 @@ impl Runtime {
                             sent[i].clone_from(&cache[i]);
                         }
                         pad.draw(i, &sent[i])?;
-                        count += 1 + sent[i].len().div_ceil(512) as u64;
+                        count += if custom {
+                            sent[i].len().div_ceil(1021) as u64
+                        } else {
+                            1 + sent[i].len().div_ceil(512) as u64
+                        };
                     }
                     if count != 0 {
                         pad.cmd(b"STP")?;
@@ -262,6 +316,8 @@ impl Runtime {
                     self.light = k.value.parse::<u8>().unwrap_or(70).clamp(1, 100)
                 } else if let Err(e) = actions::run(k, &self.mic) {
                     self.out.lock().unwrap().notice = e;
+                } else if matches!(k.action.as_str(), "toggle" | "mic" | "mute") {
+                    tick = Instant::now() - Duration::from_secs(1);
                 }
             }
         }

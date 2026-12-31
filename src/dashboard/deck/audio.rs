@@ -1,6 +1,6 @@
 use windows::{
     Win32::{
-        Devices::FunctionDiscovery::PKEY_Device_FriendlyName,
+        Devices::FunctionDiscovery::{PKEY_Device_ContainerId, PKEY_Device_FriendlyName},
         Media::Audio::*,
         System::Com::{StructuredStorage::*, *},
     },
@@ -43,33 +43,135 @@ fn owned(ptr: windows::core::PWSTR) -> String {
         text
     }
 }
-pub fn outputs() -> Result<Vec<(String, String)>> {
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Identity {
+    pub name: String,
+    pub container: String,
+}
+pub type Output = (String, Identity);
+fn normalized(s: &str) -> String {
+    // Windows adds "(2- ...)" when reinstalling a USB audio endpoint.
+    let mut s = s.to_lowercase();
+    if let Some(i) = s.find('(') {
+        let suffix = &s[i + 1..];
+        if let Some((prefix, _)) = suffix.split_once("- ")
+            && !prefix.is_empty()
+            && prefix.bytes().all(|b| b.is_ascii_digit())
+        {
+            s.replace_range(i + 1..i + 3 + prefix.len(), "");
+        }
+    }
+    s
+}
+pub fn outputs() -> Result<Vec<Output>> {
     with_audio(|en| unsafe {
         let devices = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
-        let mut list = vec![];
+        let mut list: Vec<Output> = vec![];
         for i in 0..devices.GetCount()? {
             let d = devices.Item(i)?;
             let id = owned(d.GetId()?);
-            let mut value = d
-                .OpenPropertyStore(STGM_READ)?
-                .GetValue(&PKEY_Device_FriendlyName)?;
-            let text = PropVariantToStringAlloc(&value);
-            let _ = PropVariantClear(&mut value);
-            list.push((id, owned(text?)));
+            let Ok(store) = d.OpenPropertyStore(STGM_READ) else {
+                continue;
+            };
+            let get = |key: &windows::Win32::Foundation::PROPERTYKEY| {
+                let Ok(mut value) = store.GetValue(key) else {
+                    return String::new();
+                };
+                let text = PropVariantToStringAlloc(&value);
+                let _ = PropVariantClear(&mut value);
+                text.map(owned).unwrap_or_default()
+            };
+            let name = get(&PKEY_Device_FriendlyName);
+            let container = get(&PKEY_Device_ContainerId);
+            if !name.is_empty() && !list.iter().any(|v| v.0.eq_ignore_ascii_case(&id)) {
+                list.push((id, Identity { name, container }));
+            }
         }
         Ok(list)
     })
 }
-pub fn toggle(pair: &str) -> std::result::Result<(), String> {
-    let (a, b) = pair.split_once('|').ok_or("Выбери два аудиовыхода")?;
-    let list = outputs().map_err(super::err)?;
-    if a.eq_ignore_ascii_case(b)
-        || ![a, b]
-            .iter()
-            .all(|x| list.iter().any(|v| v.0.eq_ignore_ascii_case(x)))
-    {
-        return Err("Выбери два разных подключённых аудиовыхода".into());
+pub fn resolve<'a>(list: &'a [Output], id: &str, hint: &Identity) -> Option<&'a Output> {
+    if let Some(v) = list.iter().find(|v| v.0.eq_ignore_ascii_case(id)) {
+        return Some(v);
     }
+    if id.is_empty() || hint.name.is_empty() {
+        return None;
+    }
+    let name = normalized(&hint.name);
+    if !hint.container.is_empty()
+        && !hint
+            .container
+            .to_lowercase()
+            .contains("00000000-0000-0000-")
+    {
+        let mut same = list
+            .iter()
+            .filter(|v| v.1.container.eq_ignore_ascii_case(&hint.container));
+        if let Some(hit) = same.next()
+            && same.next().is_none()
+        {
+            return Some(hit);
+        }
+    }
+    let mut candidates = list.iter().filter(|v| normalized(&v.1.name) == name);
+    let first = candidates.next()?;
+    if candidates.next().is_none() {
+        return Some(first);
+    }
+    if hint.container.is_empty() {
+        return None;
+    }
+    let mut exact = list.iter().filter(|v| {
+        normalized(&v.1.name) == name && v.1.container.eq_ignore_ascii_case(&hint.container)
+    });
+    let hit = exact.next()?;
+    exact.next().is_none().then_some(hit)
+}
+pub fn remember(b: &mut super::Book) {
+    if !b.pages.values().flatten().any(|k| k.action == "toggle") {
+        return;
+    }
+    let Ok(list) = outputs() else { return };
+    for k in b
+        .pages
+        .values_mut()
+        .flatten()
+        .filter(|k| k.action == "toggle")
+    {
+        for (i, id) in k.value.split('|').take(2).enumerate() {
+            if let Some(v) = resolve(&list, id, &k.outputs[i]) {
+                k.outputs[i] = v.1.clone();
+            }
+        }
+    }
+}
+fn pair<'a>(k: &super::Key, list: &'a [Output]) -> Option<(&'a str, &'a str)> {
+    let (a, b) = k.value.split_once('|')?;
+    let a = resolve(list, a, &k.outputs[0])?;
+    let b = resolve(list, b, &k.outputs[1])?;
+    (a.0 != b.0).then_some((&a.0, &b.0))
+}
+pub fn snapshot() -> (String, Vec<Output>) {
+    let current = with_audio(|en| unsafe {
+        Ok(owned(
+            en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?,
+        ))
+    })
+    .unwrap_or_default();
+    (current, outputs().unwrap_or_default())
+}
+pub fn state(k: &super::Key, (current, list): &(String, Vec<Output>)) -> String {
+    for (i, id) in k.value.split('|').take(2).enumerate() {
+        if resolve(list, id, &k.outputs[i]).is_some_and(|v| current.eq_ignore_ascii_case(&v.0)) {
+            return if i == 0 { "A" } else { "B" }.into();
+        }
+    }
+    "?".into()
+}
+pub fn toggle(k: &super::Key) -> std::result::Result<(), String> {
+    let list = outputs().map_err(super::err)?;
+    let (a, b) = pair(k, &list)
+        .ok_or("Проверь два аудиовыхода. Устройство отключено или выбор неоднозначен")?;
     with_audio(|en| unsafe {
         let now = owned(en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?);
         let target = if now.eq_ignore_ascii_case(a) { b } else { a };
@@ -81,4 +183,13 @@ pub fn toggle(pair: &str) -> std::result::Result<(), String> {
         Ok(())
     })
     .map_err(super::err)
+}
+
+pub fn muted() -> String {
+    with_audio(|en| unsafe {
+        let d = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
+        let vol: Endpoints::IAudioEndpointVolume = d.Activate(CLSCTX_ALL, None)?;
+        Ok(if vol.GetMute()?.as_bool() { "B" } else { "A" }.to_string())
+    })
+    .unwrap_or_else(|_| "?".into())
 }

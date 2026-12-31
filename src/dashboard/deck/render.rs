@@ -109,12 +109,49 @@ fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32) {
     }
 }
 pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
+    if matches!(k.action.as_str(), "toggle" | "mute") {
+        let mute = k.action == "mute";
+        let mut face = k.clone();
+        face.action.clear();
+        if value == "B" {
+            face.image = if k.alternate.is_empty() {
+                if mute {
+                    "tabler:volume-off"
+                } else {
+                    "tabler:headphones"
+                }
+                .into()
+            } else {
+                k.alternate.clone()
+            };
+        } else if face.image.is_empty() {
+            face.image = "tabler:volume".into();
+        }
+        let mut img = tile(book, &face, "");
+        let color = match value {
+            "A" => [81, 222, 182],
+            "B" if mute => [255, 86, 99],
+            "B" => [111, 181, 255],
+            _ => [255, 178, 67],
+        };
+        for y in 80..85 {
+            for x in 8..77 {
+                img.put_pixel(x, y, image::Rgb(color));
+            }
+        }
+        return img;
+    }
+    let source = if k.image.starts_with("tabler:") {
+        &k.underlay
+    } else {
+        &k.image
+    };
     let bg = book
         .images
-        .get(&k.image)
+        .get(source)
         .and_then(|b| RgbImage::from_raw(85, 85, b.clone()));
     let bg = bg.or_else(|| {
-        let color = u32::from_str_radix(k.image.strip_prefix("color")?, 16)
+        let color = u32::from_str_radix(source.strip_prefix("color")?, 16)
             .ok()?
             .to_be_bytes();
         Some(RgbImage::from_pixel(
@@ -162,6 +199,7 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         }
         return img;
     }
+    let has = icons::paint(&k.image, &mut img) || has;
     let text = if has { k.title.clone() } else { k.text() };
     if k.image.starts_with("vendor")
         && !value.is_empty()
