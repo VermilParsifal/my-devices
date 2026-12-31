@@ -8,6 +8,7 @@ type Tiles = [Vec<u8>; 18];
 #[derive(Default, Clone)]
 pub struct Status {
     pub info: String,
+    pub continuous: bool,
     pub notice: String,
     pub pos: Pos,
     pub navigation: u64,
@@ -141,7 +142,11 @@ impl Runtime {
         self.cache.clear();
         let mut was_joined = false;
         let version = pad.firmware();
-        self.out.lock().unwrap().info = format!("Подключён · {version}");
+        {
+            let mut status = self.out.lock().unwrap();
+            status.info = format!("Подключён · {version}");
+            status.continuous = custom;
+        }
         let mut dirty = true;
         let mut sent: Tiles = Default::default();
         let mut prev_light = 0;
@@ -280,7 +285,7 @@ impl Runtime {
                             sent[i] = encode(&render::tile(book, &fake, ""));
                         } else {
                             if cache[i].is_empty() || dynamic {
-                                cache[i] = encode(&render::tile(book, k, &values[i]))
+                                cache[i] = encode(&render::display(book, k, &values[i], custom))
                             }
                             if sent[i] == cache[i] {
                                 continue;

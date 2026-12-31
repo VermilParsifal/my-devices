@@ -3,6 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, sync::Arc};
 mod actions;
+mod argus;
 mod assets;
 mod audio;
 mod edit;
@@ -60,6 +61,7 @@ pub struct Editor {
     query: String,
     widgets: bool,
     clipboard: Option<Key>,
+    continuous: bool,
     textures: [Option<(Key, String, egui::TextureHandle)>; 18],
 }
 fn blank() -> Book {
@@ -118,6 +120,7 @@ impl Editor {
             query: String::new(),
             widgets: false,
             clipboard: None,
+            continuous: false,
             textures: Default::default(),
         }
     }
@@ -164,6 +167,10 @@ impl Editor {
         }
     }
     fn tiles(&mut self, ui: &mut Ui, status: &worker::Status) {
+        if self.continuous != status.continuous {
+            self.continuous = status.continuous;
+            self.textures = Default::default();
+        }
         let size = ((ui.available_width() - 59.) / 6.).clamp(30., 80.).floor();
         let offset = ((ui.available_width() - size * 6. - 58.) * 0.5)
             .max(0.)
@@ -192,7 +199,7 @@ impl Editor {
                     },
                     y as f32 * (size + 8.),
                 );
-            let rect = if self.covered(i) && !self.test {
+            let rect = if self.continuous && self.covered(i) && !self.test {
                 let h = size * 3. + 16.;
                 Rect::from_min_max(
                     strip + vec2(0., (h * y as f32 / 3.).round()),
@@ -254,7 +261,7 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|(prev, v, _)| prev == k && v == value)
             {
-                let img = render::tile(&self.book, k, value);
+                let img = render::display(&self.book, k, value, self.continuous);
                 let texture = ui.ctx().load_texture(
                     format!("akp{i}"),
                     egui::ColorImage::from_rgb([85, 85], img.as_raw()),
@@ -372,7 +379,12 @@ impl Editor {
     }
     fn settings(&mut self, ui: &mut Ui) {
         if self.covered(self.idx) {
-            ui.heading("Единый экран");
+            ui.heading("Боковой экран");
+            if !self.continuous {
+                ui.label(
+                    "На штатной прошивке между тремя частями картинки остаются чёрные промежутки.",
+                );
+            }
             ui.label("Исходные виджеты сохранены.");
             if ui.button("Вернуть виджеты").clicked() {
                 self.book
@@ -764,7 +776,7 @@ impl Editor {
                 }
             }
             "temperature" | "Cpu_Package_Power" => {
-                ui.label("Нужны датчики HWiNFO с включённой общей памятью.");
+                ui.label("Источник — Argus (доступ для ИИ и датчики ядра). Резерв — общая память HWiNFO.");
             }
             "PhysicalDisk" => {
                 ui.label("Занято на диске · буква или * для смены по таймеру");

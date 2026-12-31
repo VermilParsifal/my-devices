@@ -333,6 +333,9 @@ fn single_clock_strip_preserves_three_underlying_slots() {
         let key = b.visual(e.pos, i);
         assert_eq!(key.action, a);
         assert!(stats::dynamic(a));
+        let stock = render::display(&b, &key, "12", false);
+        assert_eq!(stock.get_pixel(0, 0).0, [0; 3]);
+        assert!(stock.pixels().any(|p| p.0 != [0; 3]));
         assert_ne!(render::tile(&b, &key, "12").get_pixel(0, 0).0, [0; 3]);
     }
     assert_eq!(b.keys(e.pos)[5].action, "cpu");

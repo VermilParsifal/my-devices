@@ -109,6 +109,9 @@ fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32) {
     }
 }
 pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
+    display(book, k, value, true)
+}
+pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage {
     if matches!(k.action.as_str(), "toggle" | "mute") {
         let mute = k.action == "mute";
         let mut face = k.clone();
@@ -127,7 +130,7 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         } else if face.image.is_empty() {
             face.image = "tabler:volume".into();
         }
-        return tile(book, &face, "");
+        return display(book, &face, "", continuous);
     }
     let source = if k.image.starts_with("tabler:") || k.image.starts_with("neon:") {
         &k.underlay
@@ -166,14 +169,19 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         .and_then(|n| n.parse::<u32>().ok())
         .filter(|n| *n < 3)
     {
-        // Render a single vertical gradient in the strip's shared coordinates.
-        for (x, y, px) in img.enumerate_pixels_mut() {
-            let v = (85 * row + y) as u8;
-            *px = image::Rgb(if x < 3 || x > 81 {
-                [220 - v / 2, 68 + v / 2, 230]
-            } else {
-                [34 - v / 10, 14 + v / 12, 55 + v / 8]
-            });
+        if !continuous {
+            // Match the fixed black gutters of the stock 293S.
+            img.as_mut().fill(0);
+        } else {
+            // Render a single vertical gradient in the strip's shared coordinates.
+            for (x, y, px) in img.enumerate_pixels_mut() {
+                let v = (85 * row + y) as u8;
+                *px = image::Rgb(if x < 3 || x > 81 {
+                    [220 - v / 2, 68 + v / 2, 230]
+                } else {
+                    [34 - v / 10, 14 + v / 12, 55 + v / 8]
+                });
+            }
         }
         let text = if value.is_empty() {
             ["HH", "MM", "ДД.ММ"][row as usize]

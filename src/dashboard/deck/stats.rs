@@ -47,6 +47,7 @@ pub fn dynamic(a: &str) -> bool {
 pub struct Stats {
     gpu: Option<sensors::Gpu>,
     cpu: Option<[Option<f64>; 2]>,
+    feed: Option<argus::Feed>,
     query: isize,
     counters: [isize; COUNTERS.len()],
 }
@@ -69,6 +70,7 @@ impl Stats {
             .iter()
             .any(|k| matches!(k.action.as_str(), "temperature" | "Cpu_Package_Power"))
         {
+            s.feed = Some(argus::Feed::new());
             s.cpu = Some(Default::default())
         }
         for (i, (name, path)) in COUNTERS.into_iter().enumerate() {
@@ -85,8 +87,8 @@ impl Stats {
         s
     }
     pub fn sample(&mut self) {
-        if self.cpu.is_some() {
-            self.cpu = Some(sensors::cpu());
+        if let Some(feed) = &self.feed {
+            self.cpu = Some(feed.read());
         }
         if self.query != 0 {
             unsafe {
