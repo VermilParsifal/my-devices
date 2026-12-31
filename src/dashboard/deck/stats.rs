@@ -9,7 +9,8 @@ pub fn now() -> SYSTEMTIME {
     }
 }
 use windows_sys::Win32::System::{Performance::*, SystemInformation::*};
-const COUNTERS: [(&str, &str); 6] = [
+const PDH_FMT_NOCAP100: u32 = 0x8000; // pdh.h
+const COUNTERS: [(&str, &str); 7] = [
     ("cpu", r"\Processor(_Total)\% Processor Time"),
     (
         "Cpu_Clock",
@@ -22,6 +23,10 @@ const COUNTERS: [(&str, &str); 6] = [
     ),
     ("rx", r"\Network Interface(*)\Bytes Received/sec"),
     ("tx", r"\Network Interface(*)\Bytes Sent/sec"),
+    (
+        "Cpu_Clock",
+        r"\Processor Information(_Total)\% Processor Performance",
+    ),
 ];
 pub fn dynamic(a: &str) -> bool {
     matches!(
@@ -102,9 +107,14 @@ impl Stats {
             return None;
         }
         unsafe {
-            if i < 2 {
+            if i < 2 || i == 6 {
                 let mut value = std::mem::zeroed();
-                if PdhGetFormattedCounterValue(h, PDH_FMT_DOUBLE, null_mut(), &mut value) != 0
+                if PdhGetFormattedCounterValue(
+                    h,
+                    PDH_FMT_DOUBLE | if i == 6 { PDH_FMT_NOCAP100 } else { 0 },
+                    null_mut(),
+                    &mut value,
+                ) != 0
                     || value.CStatus > 1
                 {
                     return None;
@@ -131,6 +141,11 @@ impl Stats {
             values.peek()?;
             Some(values.sum())
         }
+    }
+    fn clock_mhz(&self) -> Option<f64> {
+        // Processor Frequency alone stays at nominal speed on Ryzen.
+        // The performance ratio includes boost and may exceed 100%.
+        scaled_mhz(self.read(1)?, self.read(6)?)
     }
     pub fn value(&self, a: &str, mic: &microphone::Client, t: &SYSTEMTIME) -> String {
         if a.starts_with("Gpu_")
@@ -166,7 +181,7 @@ impl Stats {
                 })
             },
             "cpu" => self.read(0).map(|n| format!("{n:.0}%")),
-            "Cpu_Clock" => self.read(1).map(|n| format!("{:.2}", n / 1000.)),
+            "Cpu_Clock" => self.clock_mhz().map(|n| format!("{:.3}", n / 1000.)),
             "NetWork" => self.read(2).map(|n| format!("{:.1}", n / 1e6)),
             "Gpu_Core_Utility" => self.read(3).map(|n| format!("{:.0}%", n.min(100.))),
             "mic" => match mic.status() {
@@ -177,4 +192,17 @@ impl Stats {
         };
         value.unwrap_or_else(|| "—".into())
     }
+}
+
+fn scaled_mhz(nominal: f64, performance: f64) -> Option<f64> {
+    let mhz = nominal * performance / 100.;
+    (mhz.is_finite() && mhz > 0.).then_some(mhz)
+}
+
+#[test]
+fn clock_includes_boost_and_idle() {
+    assert_eq!(scaled_mhz(3800., 130.), Some(4940.));
+    assert_eq!(scaled_mhz(3800., 75.), Some(2850.));
+    assert_eq!(scaled_mhz(3800., 0.), None);
+    assert_eq!(scaled_mhz(3800., f64::NAN), None);
 }
