@@ -108,13 +108,12 @@ fn clock_only_updates_changed_segments() {
     assert_eq!(strip.next(), None);
     values[11] = "13".into();
     strip.target = render::strip(&book, (0, 0), &values);
-    let mut changes = 0;
+    let mut changes = vec![];
     while let Some(i) = strip.next() {
-        assert_eq!(i, 1);
+        changes.push(i);
         strip.sent[i].clone_from(&strip.target[i]);
-        changes += 1;
     }
-    assert_eq!(changes, 1);
+    assert_eq!(changes, [1, 2]);
 }
 
 fn update_region(

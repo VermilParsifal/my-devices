@@ -325,11 +325,14 @@ fn stock_strip_covers_all_406_pixels_in_row_order() {
             .insert(format!("picture-{row}"), vec![gray; 85 * 85 * 3]);
     }
     let data = strip(&book, (0, 0), &Default::default());
-    assert_eq!(data.len(), 3);
+    assert_eq!(data.len(), 4);
     let mut img = RgbImage::new(406, 85);
     let mut x = 0;
     for (i, piece) in data.iter().enumerate() {
-        assert_eq!(piece.dimensions(), (if i == 2 { 136 } else { 135 }, 85));
+        assert_eq!(
+            piece.dimensions(),
+            (u32::from(hid::STRIP_EDGES[i + 1] - hid::STRIP_EDGES[i]), 85)
+        );
         imageops::replace(&mut img, piece, x, 0);
         x += i64::from(piece.width());
     }
@@ -374,13 +377,14 @@ pub fn damage(old: &RgbImage, new: &RgbImage) -> Option<(u32, u32, u32, u32)> {
         right = right.max(x);
         bottom = bottom.max(y);
     }
-    left &= !7;
-    top &= !7;
+    // Avoid sending a sliver at the non-aligned edge of a tile.
+    left = (left & !7).min(w.saturating_sub(16) & !7);
+    top = (top & !7).min(h.saturating_sub(16) & !7);
     Some((
         left,
         top,
-        ((right | 7) + 1).min(w) - left,
-        ((bottom | 7) + 1).min(h) - top,
+        ((right | 7) + 1).max(left + 16).min(w) - left,
+        ((bottom | 7) + 1).max(top + 16).min(h) - top,
     ))
 }
 #[test]
@@ -389,7 +393,7 @@ fn changes_stay_inside_tile() {
     assert_eq!(damage(&a, &a), None);
     let mut b = a.clone();
     b.put_pixel(84, 29, image::Rgb([1, 2, 3]));
-    assert_eq!(damage(&a, &b), Some((80, 24, 5, 8)));
+    assert_eq!(damage(&a, &b), Some((64, 24, 21, 16)));
     b.put_pixel(7, 0, image::Rgb([3, 1, 2]));
     assert_eq!(damage(&a, &b), Some((0, 0, 85, 32)));
 }

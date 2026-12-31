@@ -14,7 +14,7 @@ use windows_sys::Win32::{
     System::{IO::*, Threading::*},
 };
 
-pub(super) const STRIP_EDGES: [u16; 4] = [0, 135, 270, 406];
+pub(super) const STRIP_EDGES: [u16; 5] = [0, 101, 203, 304, 406];
 const KEYS: [u8; 18] = [
     13, 10, 7, 4, 1, 16, 14, 11, 8, 5, 2, 17, 15, 12, 9, 6, 3, 18,
 ];
@@ -60,6 +60,19 @@ fn path() -> io::Result<String> {
     }
 }
 
+// 293S decodes after the final JPEG report. The USB write itself can
+// finish before the panel is ready. Keep the 512-byte payload contiguous.
+fn draw_interval(width: u16, height: u16) -> std::time::Duration {
+    std::time::Duration::from_micros(8500 + u64::from(width) * u64::from(height) * 4)
+}
+
+#[test]
+fn draw_budget_tracks_area() {
+    assert_eq!(draw_interval(102, 85).as_micros(), 43180);
+    assert_eq!(draw_interval(85, 85).as_micros(), 37400);
+    assert!(draw_interval(8, 8) < draw_interval(85, 85));
+}
+
 pub(super) struct Pad {
     pub osd: Option<osd::State>,
     version: String,
@@ -67,11 +80,16 @@ pub(super) struct Pad {
     writer: File,
     reader: File,
     event: HANDLE,
+    timer: HANDLE,
+    next_write: Option<std::time::Instant>,
 }
 impl Drop for Pad {
     fn drop(&mut self) {
         unsafe {
             CloseHandle(self.event);
+            if !self.timer.is_null() {
+                CloseHandle(self.timer);
+            }
         }
     }
 }
@@ -148,6 +166,8 @@ impl Pad {
                 writer,
                 reader,
                 event,
+                timer: std::ptr::null_mut(),
+                next_write: None,
             };
             if custom {
                 osd::send(
@@ -164,6 +184,14 @@ impl Pad {
         }
     }
     fn packet(&mut self, parts: &[&[u8]]) -> io::Result<()> {
+        // A key can wake the reader early. Dispatch it immediately, but keep
+        // the remaining decoder interval before the next output report.
+        if let Some(deadline) = self.next_write.take() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if !remaining.is_zero() {
+                std::thread::sleep(remaining);
+            }
+        }
         let mut buf = [0; 513];
         let mut dst = &mut buf[1..];
         for p in parts {
@@ -205,7 +233,7 @@ impl Pad {
         if self.osd.is_some()
             || jpg.is_empty()
             || width == 0
-            || width > 136
+            || width > 102
             || height == 0
             || height > 85
             || x > 480 - width
@@ -226,6 +254,7 @@ impl Pad {
         for block in jpg.chunks(512) {
             self.packet(&[block])?;
         }
+        self.next_write = Some(std::time::Instant::now() + draw_interval(width, height));
         Ok(1 + jpg.len().div_ceil(512) as u64)
     }
     pub fn draw(&mut self, index: usize, jpg: &[u8]) -> io::Result<()> {
@@ -274,17 +303,45 @@ impl Pad {
                 if GetLastError() != ERROR_IO_PENDING {
                     return Err(io::Error::last_os_error());
                 }
-                if WaitForSingleObject(
-                    self.event,
-                    if drawing {
-                        0
-                    } else if animated {
-                        4
-                    } else {
-                        80
-                    },
-                ) != WAIT_OBJECT_0
+                let timeout = if drawing {
+                    0
+                } else if animated {
+                    4
+                } else {
+                    80
+                };
+                let wait = match self.next_write {
+                    Some(deadline) => {
+                        let left = deadline.saturating_duration_since(std::time::Instant::now());
+                        if self.timer.is_null() {
+                            self.timer = CreateWaitableTimerExW(
+                                null(),
+                                null(),
+                                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                TIMER_ALL_ACCESS,
+                            );
+                        }
+                        let due = -((left.as_nanos() / 100).max(1) as i64);
+                        if left.is_zero() {
+                            WaitForSingleObject(self.event, 0)
+                        } else if !self.timer.is_null()
+                            && SetWaitableTimer(self.timer, &due, 0, None, null(), 0) != 0
+                        {
+                            WaitForMultipleObjects(2, [self.event, self.timer].as_ptr(), 0, 100)
+                        } else {
+                            WaitForSingleObject(self.event, left.as_millis() as u32 + 1)
+                        }
+                    }
+                    None => WaitForSingleObject(self.event, timeout),
+                };
+                // A completed wait no longer constrains idle polling.
+                if self
+                    .next_write
+                    .is_some_and(|t| std::time::Instant::now() >= t)
                 {
+                    self.next_write = None;
+                }
+                if wait != WAIT_OBJECT_0 {
                     CancelIoEx(h, &op);
                 }
                 // Always drain cancellation before dropping op and buf.
