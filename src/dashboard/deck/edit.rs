@@ -58,6 +58,8 @@ impl Editor {
                 }
                 page[to].action = action.into();
                 page[to].value.clear();
+                page[to].options = Default::default();
+                page[to].outputs = Default::default();
                 page[to].destination = 0;
                 page[to].page = 0;
             }
@@ -154,11 +156,18 @@ impl Editor {
         let groups: &[(&str, &[&str])] = if self.widgets {
             &[
                 (
-                    "Система",
+                    "System Monitor",
                     &[
                         "cpu",
                         "memory",
                         "free_ram",
+                        "temperature",
+                        "Cpu_Package_Power",
+                        "PhysicalDisk",
+                        "Gpu_Temperature",
+                        "Gpu_Core_Clock",
+                        "Gpu_Memory_Clock",
+                        "Gpu_Memory_Utility",
                         "Cpu_Clock",
                         "Gpu_Core_Utility",
                         "uptime",
@@ -172,12 +181,22 @@ impl Editor {
             &[
                 ("Управление", &["hotkey", "website", "open", "brightness"]),
                 ("Навигация", &["rotate", "next", "previous"]),
-                (
-                    "Звук",
-                    &["mic", "mute", "toggle", "up", "down", "soundpadplay"],
-                ),
+                ("Звук", &["mic", "mute", "up", "down"]),
                 ("Плеер", &["play", "prev", "skip"]),
-                ("NVIDIA", &["record", "save", "replay", "settings"]),
+                ("Audio Switcher", &["toggle", "set"]),
+                (
+                    "Soundpad",
+                    &[
+                        "soundpadplay",
+                        "soundpadplayrand",
+                        "soundpadpause",
+                        "soundpadstop",
+                        "soundpadrecordptt",
+                        "soundpadloadsoundlist",
+                        "soundpadremove",
+                    ],
+                ),
+                ("NVIDIA ShadowPlay", shadow::IDS),
             ]
         };
         if self.widgets && (query.is_empty() || "вертикальные часы с датой".contains(&query))
@@ -204,37 +223,43 @@ impl Editor {
             .show(ui, |ui| {
                 let mut any = false;
                 for &(category, ids) in groups {
-                    let mut header = false;
-                    for &action in ids {
-                        let Some(&(_, name)) = ACTIONS.iter().find(|v| v.0 == action) else {
-                            continue;
-                        };
-                        if !format!("{category} {name} {action}")
-                            .to_lowercase()
-                            .contains(&query)
-                        {
-                            continue;
-                        }
-                        if !header {
-                            ui.add_space(5.);
-                            ui.colored_label(SUN, RichText::new(category).strong());
-                            header = true;
-                            any = true;
-                        }
-                        let active = self.book.keys(self.pos)[self.idx].action == action;
-                        let item = ui.add(
-                            egui::Button::new(name)
-                                .selected(active)
-                                .sense(Sense::click_and_drag())
-                                .min_size(vec2(ui.available_width(), 28.)),
-                        );
-                        item.dnd_set_drag_payload(Drag::Action(action));
-                        if item.clicked() {
-                            pick = Some(action);
-                        }
-                        item.on_hover_cursor(egui::CursorIcon::Grab)
-                            .on_hover_text("Перетащи на ячейку или нажми для выбранной");
+                    let matches: Vec<_> = ids
+                        .iter()
+                        .filter_map(|&action| {
+                            let &(_, name) = ACTIONS.iter().find(|v| v.0 == action)?;
+                            format!("{category} {name} {action}")
+                                .to_lowercase()
+                                .contains(&query)
+                                .then_some((action, name))
+                        })
+                        .collect();
+                    if matches.is_empty() {
+                        continue;
                     }
+                    any = true;
+                    ui.add_space(3.);
+                    egui::CollapsingHeader::new(RichText::new(category).strong().color(SUN))
+                        .id_salt((category, self.widgets))
+                        .default_open(matches!(category, "System Monitor" | "Сеть" | "Управление"))
+                        .open((!query.is_empty()).then_some(true))
+                        .show(ui, |ui| {
+                            for (action, name) in matches {
+                                let active = self.book.keys(self.pos)[self.idx].action == action;
+                                let item = ui.add(
+                                    egui::Button::new(name)
+                                        .selected(active)
+                                        .sense(Sense::click_and_drag())
+                                        .min_size(vec2(ui.available_width(), 28.)),
+                                );
+                                item.dnd_set_drag_payload(Drag::Action(action));
+                                if item.clicked() {
+                                    pick = Some(action);
+                                }
+                                item.on_hover_cursor(egui::CursorIcon::Grab)
+                                    .on_hover_text("Перетащи на ячейку или нажми для выбранной");
+                            }
+                        });
+                    ui.separator();
                 }
                 if !any {
                     ui.colored_label(MUTED, "Нет совпадений");

@@ -54,6 +54,7 @@ pub fn blit(i: usize, img: &RgbImage, joined: bool) -> Vec<u8> {
 #[derive(Default)]
 pub struct State {
     held: u16,
+    pub released: u32,
     pending: u16,
     errors: Option<u8>,
     pub deadline: Option<std::time::Instant>,
@@ -79,6 +80,11 @@ impl State {
             return Err(io::Error::other("Ошибка потока OSD1"));
         }
         let keys = u16::from_le_bytes([r[1], r[2]]) & 0x7fff;
+        for i in 0..15 {
+            if (self.held & !keys) & (1 << i) != 0 {
+                self.released |= 1 << (i + i / 5);
+            }
+        }
         self.pending |= keys & !self.held;
         self.held = keys;
         Ok(self.take())

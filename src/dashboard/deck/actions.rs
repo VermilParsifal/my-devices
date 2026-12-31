@@ -48,7 +48,7 @@ pub fn sequence(s: &str) -> Result<Vec<Vec<u16>>, String> {
     }
     Ok(seq)
 }
-fn send(keys: &[u16]) -> Result<(), String> {
+fn events(keys: &[u16]) -> Vec<INPUT> {
     let mut events = Vec::new();
     for &key in keys {
         let extended = matches!(key,33..=40|44..=46|91..=93|166..=183);
@@ -65,6 +65,10 @@ fn send(keys: &[u16]) -> Result<(), String> {
         unsafe { ev.Anonymous.ki.dwFlags |= KEYEVENTF_KEYUP };
         events.push(ev)
     }
+    events
+}
+fn send(keys: &[u16]) -> Result<(), String> {
+    let events = events(keys);
     let size = std::mem::size_of::<INPUT>() as i32;
     let n = unsafe { SendInput(events.len() as u32, events.as_ptr(), size) } as usize;
     if n != events.len() {
@@ -85,37 +89,21 @@ fn send(keys: &[u16]) -> Result<(), String> {
 pub fn run(k: &Key, mic: &microphone::Client) -> Result<(), String> {
     let keys: &[u16] = match k.action.as_str() {
         "mic" => return mic.tx.send(microphone::Action::Toggle).map_err(err),
-        "toggle" => return super::audio::toggle(k),
-        "replay" => &[18, 16, 121],
-        "settings" => &[18, 90],
+        "toggle" | "set" => return super::audio::toggle(k),
+        a if shadow::IDS.contains(&a) => return send(&shadow::keys(k, &shadow::config())?),
         "mute" => &[173],
         "play" => &[179],
         "prev" => &[177],
         "skip" => &[176],
         "up" => &[175],
         "down" => &[174],
-        "save" => &[18, 121],
-        "record" => &[18, 120],
         "hotkey" => {
             for key in sequence(&k.value)? {
                 send(&key)?
             }
             return Ok(());
         }
-        "soundpadplay" => {
-            let i = match k.value.trim().parse::<u32>() {
-                Ok(n) if n > 0 => n,
-                _ => sound_index(k.value.trim())?,
-            };
-            let exe =
-                PathBuf::from(std::env::var_os("ProgramFiles(x86)").ok_or("Нет Program Files")?)
-                    .join("Steam/steamapps/common/Soundpad/Soundpad.exe");
-            std::process::Command::new(exe)
-                .args(["-rc", &format!("DoPlaySound({i})")])
-                .spawn()
-                .map_err(err)?;
-            return Ok(());
-        }
+        a if a.starts_with("soundpad") => return sound(k),
         "open" | "website" => {
             let target = k.value.trim();
             if k.action == "website" {
@@ -166,14 +154,12 @@ fn parse() {
 }
 
 // Resolve old Soundpad titles against the current list, never guess an index.
-fn sound_index(title: &str) -> Result<u32, String> {
+fn request(command: String) -> Result<String, String> {
     use std::{
         io::{Read, Write},
         os::windows::fs::OpenOptionsExt,
     };
-    if title.is_empty() {
-        return Err("В исходной кнопке Soundpad не выбран звук".into());
-    }
+
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let list = (|| -> std::io::Result<String> {
@@ -182,7 +168,7 @@ fn sound_index(title: &str) -> Result<u32, String> {
                 .write(true)
                 .security_qos_flags(0x100000)
                 .open(r"\\.\pipe\sp_remote_control")?;
-            pipe.write_all(b"GetSoundlist()")?;
+            pipe.write_all(command.as_bytes())?;
             let mut data = Vec::new();
             let mut chunk = [0; 8192];
             while data.len() < 8 * 1024 * 1024 {
@@ -192,9 +178,15 @@ fn sound_index(title: &str) -> Result<u32, String> {
                 }
                 let offset = data.len().saturating_sub(12);
                 data.extend_from_slice(&chunk[..n]);
-                if data[offset..].windows(12).any(|w| w == b"</Soundlist>") {
+                if data.starts_with(b"R-")
+                    || data.ends_with(b"/>") && !data.windows(7).any(|w| w == b"<Sound ")
+                    || data[offset..].windows(12).any(|w| w == b"</Soundlist>")
+                {
                     break;
                 }
+            }
+            if data.len() >= 8 * 1024 * 1024 {
+                return Err(std::io::Error::other("Список Soundpad слишком велик"));
             }
             Ok(String::from_utf8_lossy(&data).into_owned())
         })();
@@ -203,26 +195,117 @@ fn sound_index(title: &str) -> Result<u32, String> {
     let xml = rx
         .recv_timeout(Duration::from_millis(600))
         .map_err(|_| "Soundpad не ответил")?
-        .map_err(|_| "Запусти Soundpad и открой список звуков")?;
-    lookup(&xml, title)
+        .map_err(|e| format!("Проверь подключение Soundpad · {e}"))?;
+    Ok(xml)
+}
+fn rc(s: &str) -> Result<(), String> {
+    let r = request(s.into())?;
+    if !r.starts_with("R-200") {
+        return Err(format!(
+            "Soundpad отклонил команду · {}",
+            r.chars().take(60).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+pub fn titles() -> Result<Vec<(u32, String)>, String> {
+    let xml = request("GetSoundlist()".into())?;
+    if !xml.contains("<Soundlist")
+        || !(xml.contains("</Soundlist>") || xml.trim().ends_with("/>") && !xml.contains("<Sound "))
+    {
+        return Err("Не удалось получить список".into());
+    }
+    Ok(sounds(&xml).collect())
+}
+fn sounds(xml: &str) -> impl Iterator<Item = (u32, String)> + '_ {
+    xml.split("<Sound ").skip(1).filter_map(|item| {
+        let tag = item.split('>').next()?;
+        let attr = |name: &str| tag.split_once(name).and_then(|(_, v)| v.split('"').next());
+        let i = attr("index=\"")?.parse::<u32>().ok().filter(|i| *i > 0)?;
+        let title = attr("title=\"")?
+            .replace("&quot;", "\"")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+        Some((i, title))
+    })
+}
+fn sound(k: &Key) -> Result<(), String> {
+    let v = k.value.trim().trim_matches('"');
+    match k.action.as_str() {
+        "soundpadloadsoundlist" => {
+            let file = Path::new(v);
+            if !file.is_absolute()
+                || !file
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("spl"))
+                || !file.is_file()
+            {
+                return Err("Выбери существующий список .spl".into());
+            }
+            let exe = ["ProgramFiles(x86)", "ProgramFiles"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .flat_map(|p| {
+                    [
+                        PathBuf::from(&p).join("Steam/steamapps/common/Soundpad/Soundpad.exe"),
+                        PathBuf::from(&p).join("Soundpad/Soundpad.exe"),
+                    ]
+                })
+                .find(|p| p.is_file())
+                .ok_or("Soundpad.exe не найден")?;
+            std::process::Command::new(exe)
+                .arg(file)
+                .spawn()
+                .map_err(err)?;
+            Ok(())
+        }
+        "soundpadplay" => {
+            if v.is_empty() {
+                return Err("Укажи звук".into());
+            }
+            let i = match v.parse::<u32>() {
+                Ok(n) if n > 0 => n,
+                _ => lookup(&request("GetSoundlist()".into())?, v)?,
+            };
+            if !k.options.sound_title.is_empty()
+                && !titles()?
+                    .iter()
+                    .any(|(n, name)| *n == i && name == &k.options.sound_title)
+            {
+                return Err("Список звуков изменился. Обнови выбор".into());
+            }
+            rc(&format!("DoPlaySound({i})"))
+        }
+        "soundpadremove" => {
+            let index = v
+                .parse::<u32>()
+                .ok()
+                .filter(|i| *i > 0)
+                .ok_or("Укажи номер звука")?;
+            if !titles()?.iter().any(|v| {
+                v.0 == index && (k.options.sound_title.is_empty() || k.options.sound_title == v.1)
+            }) {
+                return Err("Нет такого номера".into());
+            }
+            rc(&format!("DoSelectIndex({index})"))?;
+            rc("DoRemoveSelectedEntries(false)")
+        }
+        "soundpadpause" => rc("DoTogglePause()"),
+        "soundpadplayrand" => rc("DoPlayRandomSound(true, true)"),
+        "soundpadstop" => rc("DoStopSound()"),
+        "soundpadrecordptt" => rc("DoStartRecording()"),
+        _ => Err("Нет такой команды Soundpad".into()),
+    }
 }
 fn lookup(xml: &str, title: &str) -> Result<u32, String> {
-    let mut found = None;
-    for item in xml.split("<Sound ").skip(1) {
-        let tag = item.split('>').next().unwrap_or("");
-        let attr = |name: &str| tag.split_once(name).and_then(|(_, v)| v.split('"').next());
-        if let Some(name) = attr("title=\"")
-            && name.replace("&quot;", "\"").replace("&amp;", "&") == title
-        {
-            if found.is_some() {
-                return Err("В Soundpad несколько совпадений. Укажи номер".into());
-            }
-            found = attr("index=\"")
-                .and_then(|n| n.parse::<u32>().ok())
-                .filter(|n| *n > 0);
-        }
+    let mut found = sounds(xml).filter(|(_, name)| name == title);
+    let (idx, _) = found.next().ok_or("Звук не найден в Soundpad")?;
+    if found.next().is_some() {
+        return Err("Есть совпадения. Укажи номер".into());
     }
-    found.ok_or_else(|| "Звук не найден в Soundpad. Укажи номер".into())
+    Ok(idx)
 }
 #[test]
 fn sound_titles() {
@@ -230,4 +313,64 @@ fn sound_titles() {
     assert_eq!(lookup(s, "Тест").unwrap(), 4);
     assert!(lookup(&s.repeat(2), "Тест").is_err());
     assert!(lookup(s, "Тес").is_err());
+}
+
+enum Release {
+    Keys(Vec<INPUT>),
+    Sound(&'static str),
+}
+pub struct Hold {
+    pub index: usize,
+    start: Instant,
+    release: Release,
+}
+impl Hold {
+    pub fn begin(index: usize, k: &Key) -> Result<Self, String> {
+        let release = if k.action == "ptt" {
+            let keys = shadow::keys(k, &shadow::config())?;
+            let mut events = events(&keys);
+            let size = std::mem::size_of::<INPUT>() as i32;
+            let n = unsafe { SendInput(keys.len() as u32, events.as_ptr(), size) } as usize;
+            if n != keys.len() {
+                if n > 0 {
+                    unsafe {
+                        SendInput(n as u32, events[events.len() - n..].as_ptr(), size);
+                    }
+                }
+                return Err("Windows заблокировала ввод".into());
+            }
+            Release::Keys(events.split_off(n))
+        } else {
+            sound(k)?;
+            Release::Sound(if k.action == "soundpadrecordptt" {
+                "DoStopRecording()"
+            } else {
+                "DoStopSound()"
+            })
+        };
+        Ok(Self {
+            index,
+            start: Instant::now(),
+            release,
+        })
+    }
+    pub fn expired(&self) -> bool {
+        self.start.elapsed() >= Duration::from_secs(60)
+    }
+}
+impl Drop for Hold {
+    fn drop(&mut self) {
+        match &self.release {
+            Release::Keys(v) => unsafe {
+                SendInput(
+                    v.len() as u32,
+                    v.as_ptr(),
+                    std::mem::size_of::<INPUT>() as i32,
+                );
+            },
+            Release::Sound(s) => {
+                let _ = rc(s);
+            }
+        }
+    }
 }

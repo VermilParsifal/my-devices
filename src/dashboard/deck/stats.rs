@@ -26,11 +26,27 @@ const COUNTERS: [(&str, &str); 6] = [
 pub fn dynamic(a: &str) -> bool {
     matches!(
         a,
-        "clock_h" | "clock_m" | "uptime" | "date" | "free_ram" | "time" | "memory" | "mic"
+        "temperature"
+            | "Cpu_Package_Power"
+            | "PhysicalDisk"
+            | "Gpu_Temperature"
+            | "Gpu_Core_Clock"
+            | "Gpu_Memory_Clock"
+            | "Gpu_Memory_Utility"
+            | "clock_h"
+            | "clock_m"
+            | "uptime"
+            | "date"
+            | "free_ram"
+            | "time"
+            | "memory"
+            | "mic"
     ) || COUNTERS.iter().any(|v| v.0 == a)
 }
 #[derive(Default)]
 pub struct Stats {
+    gpu: Option<sensors::Gpu>,
+    cpu: Option<[Option<f64>; 2]>,
     query: isize,
     counters: [isize; COUNTERS.len()],
 }
@@ -46,8 +62,17 @@ impl Drop for Stats {
 impl Stats {
     pub fn new(keys: &[Key; 18]) -> Self {
         let mut s = Self::default();
+        if keys.iter().any(|k| k.action.starts_with("Gpu_")) {
+            s.gpu = sensors::Gpu::new()
+        }
+        if keys
+            .iter()
+            .any(|k| matches!(k.action.as_str(), "temperature" | "Cpu_Package_Power"))
+        {
+            s.cpu = Some(Default::default())
+        }
         for (i, (name, path)) in COUNTERS.into_iter().enumerate() {
-            if keys.iter().any(|k| k.action == name) {
+            if !(i == 3 && s.gpu.is_some()) && keys.iter().any(|k| k.action == name) {
                 let w: Vec<_> = path.encode_utf16().chain([0]).collect();
                 unsafe {
                     if s.query == 0 && PdhOpenQueryW(null(), 0, &mut s.query) != 0 {
@@ -59,7 +84,10 @@ impl Stats {
         }
         s
     }
-    pub fn sample(&self) {
+    pub fn sample(&mut self) {
+        if self.cpu.is_some() {
+            self.cpu = Some(sensors::cpu());
+        }
         if self.query != 0 {
             unsafe {
                 PdhCollectQueryData(self.query);
@@ -103,7 +131,17 @@ impl Stats {
         }
     }
     pub fn value(&self, a: &str, mic: &microphone::Client, t: &SYSTEMTIME) -> String {
+        if a.starts_with("Gpu_")
+            && let Some(v) = self.gpu.as_ref().and_then(|gpu| gpu.value(a))
+        {
+            return v;
+        }
         let value = match a {
+            "temperature" => self.cpu.and_then(|v| v[0]).map(|v| format!("{v:.0}°")),
+            "Cpu_Package_Power" => self.cpu.and_then(|v| v[1]).map(|v| format!("{v:.0} W")),
+            "Gpu_Temperature" | "Gpu_Core_Clock" | "Gpu_Memory_Clock" | "Gpu_Memory_Utility" => {
+                None
+            }
             "time" => Some(format!("{:02}:{:02}", t.wHour, t.wMinute)),
             "clock_h" => Some(format!("{:02}", t.wHour)),
             "clock_m" => Some(format!("{:02}", t.wMinute)),

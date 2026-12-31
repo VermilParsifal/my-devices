@@ -2,9 +2,18 @@ use super::*;
 use std::sync::OnceLock;
 
 pub fn browse() -> Option<String> {
+    browse_file(false)
+}
+pub fn browse_file(spl: bool) -> Option<String> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut path = vec![0u16; 32768];
-    let filter: Vec<_> = "PNG, JPEG\0*.png;*.jpg;*.jpeg\0\0".encode_utf16().collect();
+    let filter: Vec<_> = if spl {
+        "Soundpad\0*.spl\0\0"
+    } else {
+        "PNG, JPEG\0*.png;*.jpg;*.jpeg\0\0"
+    }
+    .encode_utf16()
+    .collect();
     unsafe {
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of_val(&dialog) as _;
@@ -22,7 +31,7 @@ pub fn browse() -> Option<String> {
     ))
 }
 
-fn atlas() -> &'static image::RgbaImage {
+pub(super) fn atlas() -> &'static image::RgbaImage {
     static DATA: OnceLock<image::RgbaImage> = OnceLock::new();
     DATA.get_or_init(|| {
         image::load_from_memory(include_bytes!("tabler.png"))
@@ -57,20 +66,10 @@ impl Editor {
             self.neon_grid(ui, height);
             return;
         }
-        let tex = self
-            .atlas
-            .get_or_insert_with(|| {
-                let a = atlas();
-                ui.ctx().load_texture(
-                    "Tabler",
-                    egui::ColorImage::from_rgba_unmultiplied(
-                        [a.width() as usize, a.height() as usize],
-                        a.as_raw(),
-                    ),
-                    Default::default(),
-                )
-            })
-            .id();
+        let Some(tex) = self.atlas.as_ref().map(|t| t.id()) else {
+            ui.spinner();
+            return;
+        };
         let query = self.query.trim().to_lowercase();
 
         egui::ScrollArea::vertical()

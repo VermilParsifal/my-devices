@@ -3,11 +3,15 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, sync::Arc};
 mod actions;
+mod assets;
 mod audio;
 mod edit;
+mod sensors;
+mod shadow;
 use edit::Drag;
 mod hid;
 mod icons;
+mod monitor;
 mod neon;
 mod osd;
 mod profiles;
@@ -33,8 +37,11 @@ pub struct Editor {
     pos: Pos,
     idx: usize,
     outputs: Vec<audio::Output>,
+    nv: serde_json::Value,
+    endpoint_input: bool,
     refreshed: Option<Instant>,
     neon: bool,
+    assets: assets::Jobs,
     pack: Option<Vec<neon::Icon>>,
     atlas: Option<egui::TextureHandle>,
     icons: bool,
@@ -88,8 +95,11 @@ impl Editor {
             pos: (0, 0),
             idx: 0,
             outputs: vec![],
+            nv: shadow::config(),
+            endpoint_input: false,
             refreshed: None,
             neon: false,
+            assets: Default::default(),
             pack: None,
             atlas: None,
             icons: false,
@@ -457,11 +467,9 @@ impl Editor {
         } else {
             ui.label("Иконка");
         }
-        let icon = if matches!(k.action.as_str(), "toggle" | "mute") && self.second {
-            &mut k.alternate
-        } else {
-            &mut k.image
-        };
+        let alt = matches!(k.action.as_str(), "toggle" | "mute") && self.second;
+        let original = k.clone();
+        let icon = if alt { &mut k.alternate } else { &mut k.image };
         let mut load = false;
         if (!self.icons || ui.rect_contains_pointer(ui.max_rect()))
             && let Some(path) = ui
@@ -487,20 +495,13 @@ impl Editor {
                 .clicked()
                 || load
             {
-                match render::load(Path::new(self.file.trim().trim_matches('"'))) {
-                    Ok(rgb) => {
-                        let name = format!("image{}", self.book.images.len());
-                        let mut id = name;
-                        while self.book.images.contains_key(&id) {
-                            id.push('_')
-                        }
-                        self.book.images.insert(id.clone(), rgb);
-                        *icon = id;
-                        self.file.clear();
-                        self.message.clear()
-                    }
-                    Err(e) => self.message = e,
-                }
+                self.assets.start(
+                    ui,
+                    id.clone(),
+                    assets::Target::Icon(self.idx, alt, original.clone()),
+                    self.file.clone(),
+                );
+                self.file.clear();
             }
             if ui.button("Иконки").clicked() {
                 self.icons = true;
@@ -541,8 +542,12 @@ impl Editor {
                         continue;
                     }
                     if ui.selectable_label(k.action == id, title).clicked() {
-                        k.action = id.into();
-                        k.value.clear()
+                        if k.action != id {
+                            k.action = id.into();
+                            k.value.clear();
+                            k.options = Default::default();
+                            k.outputs = Default::default();
+                        }
                     }
                 }
             });
@@ -559,36 +564,55 @@ impl Editor {
         };
         if !hint.is_empty() {
             ui.label(hint);
-            ui.text_edit_singleline(&mut k.value);
+            if ui.text_edit_singleline(&mut k.value).changed() {
+                k.options.sound_title.clear();
+            }
             if k.action == "hotkey"
                 && let Err(e) = actions::sequence(&k.value)
             {
                 ui.colored_label(SUN, e);
             }
         }
-        if k.action == "toggle" {
+        if matches!(k.action.as_str(), "toggle" | "set") {
+            let input = k.options.input;
+            ui.horizontal_wrapped(|ui| {
+                ui.selectable_value(&mut k.options.input, false, "Выход");
+                ui.selectable_value(&mut k.options.input, true, "Вход");
+            });
+            if input != k.options.input {
+                k.value.clear();
+                k.outputs = Default::default();
+            }
+            if self.endpoint_input != k.options.input {
+                self.outputs.clear();
+                self.refreshed = None;
+                self.endpoint_input = k.options.input;
+            }
+            ui.checkbox(&mut k.options.communications, "Устройство для связи");
+            ui.checkbox(&mut k.options.exact, "Только точный ID")
+                .on_hover_text("Отключает поиск по контейнеру и имени при смене ID");
             if self
                 .refreshed
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
             {
-                if let Ok(list) = audio::outputs() {
+                if let Ok(list) = audio::endpoints(k.options.input) {
                     self.outputs = list
                 }
                 self.refreshed = Some(Instant::now());
             }
-            ui.label("Аудиовыходы Windows");
+
             let mut ids = k
                 .value
                 .split_once('|')
                 .map(|(a, b)| [a.to_owned(), b.to_owned()])
                 .unwrap_or_default();
-            for n in 0..2 {
+            for n in 0..if k.action == "set" { 1 } else { 2 } {
                 ui.small(if n == 0 {
-                    "Выход A"
+                    "Устройство A"
                 } else {
-                    "Выход B"
+                    "Устройство B"
                 });
-                let resolved = audio::resolve(&self.outputs, &ids[n], &k.outputs[n]);
+                let resolved = audio::chosen(&self.outputs, &ids[n], k, n);
                 let title = resolved.map(|x| x.1.name.clone()).unwrap_or_else(|| {
                     if ids[n].is_empty() {
                         "Выбрать устройство".into()
@@ -596,7 +620,7 @@ impl Editor {
                         format!("Недоступно · {}", k.outputs[n].name)
                     }
                 });
-                let other = audio::resolve(&self.outputs, &ids[1 - n], &k.outputs[1 - n]);
+                let other = audio::chosen(&self.outputs, &ids[1 - n], k, 1 - n);
                 egui::ComboBox::from_id_salt(("audio", n))
                     .width(ui.available_width())
                     .truncate()
@@ -618,7 +642,7 @@ impl Editor {
                     });
             }
             if ui.button("Обновить список").clicked() {
-                self.outputs = audio::outputs().unwrap_or_default();
+                self.outputs = audio::endpoints(k.options.input).unwrap_or_default();
             }
             if ids.iter().any(|v| !v.is_empty()) {
                 k.value = ids.join("|");
@@ -668,17 +692,97 @@ impl Editor {
                     });
             }
         }
-        if k.action == "save" || k.action == "record" {
-            ui.label(if k.action == "save" {
-                "Alt + F10"
-            } else {
-                "Alt + F9"
-            });
+        if matches!(k.action.as_str(), "soundpadplay" | "soundpadremove") {
+            if ui
+                .add_enabled(
+                    self.assets.sound_job.is_none(),
+                    egui::Button::new("Обновить звуки Soundpad"),
+                )
+                .clicked()
+            {
+                self.assets.refresh_sounds(ui);
+            }
+            if !self.assets.sounds.is_empty() {
+                egui::ComboBox::from_id_salt("sp-sound")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(if k.options.sound_title.is_empty() {
+                        "Выбрать звук"
+                    } else {
+                        &k.options.sound_title
+                    })
+                    .show_ui(ui, |ui| {
+                        for (i, name) in &self.assets.sounds {
+                            if ui
+                                .selectable_label(k.value == i.to_string(), format!("{i} · {name}"))
+                                .clicked()
+                            {
+                                k.value = i.to_string();
+                                k.options.sound_title = name.clone();
+                            }
+                        }
+                    });
+            }
+        }
+        if monitor::supports(&k.action) {
+            monitor::fields(ui, k);
+        }
+        if shadow::IDS.contains(&k.action.as_str()) {
+            ui.label("Сочетание NVIDIA · пусто для авто");
+            ui.text_edit_singleline(&mut k.value);
+            match shadow::keys(k, &self.nv) {
+                Ok(keys) => {
+                    ui.colored_label(READY, shadow::label(&keys));
+                }
+                Err(e) => {
+                    ui.colored_label(SUN, e);
+                }
+            }
+            if ui.button("Обновить из NVIDIA App").clicked() {
+                self.nv = shadow::config();
+            }
+        }
+        match k.action.as_str() {
+            "soundpadplay" => {
+                ui.checkbox(&mut k.options.hold, "Остановка при отпускании или повторе");
+                ui.checkbox(&mut k.options.show_name, "Показывать название");
+            }
+            "soundpadremove" => {
+                ui.label("Номер звука в текущем списке");
+                if ui.text_edit_singleline(&mut k.value).changed() {
+                    k.options.sound_title.clear();
+                }
+                ui.colored_label(SUN, "Удаляет запись из списка. Файл остаётся на диске.");
+            }
+            "soundpadloadsoundlist" => {
+                ui.label("Путь к списку .spl");
+                ui.text_edit_singleline(&mut k.value);
+                if ui.button("Выбрать список…").clicked()
+                    && let Some(v) = icons::browse_file(true)
+                {
+                    k.value = v;
+                }
+            }
+            "temperature" | "Cpu_Package_Power" => {
+                ui.label("Нужны датчики HWiNFO с включённой общей памятью.");
+            }
+            "PhysicalDisk" => {
+                ui.label("Занято на диске · буква или * для смены по таймеру");
+                ui.text_edit_singleline(&mut k.value);
+            }
+            _ => {}
+        }
+        if matches!(k.action.as_str(), "soundpadrecordptt" | "ptt")
+            || (k.action == "soundpadplay" && k.options.hold)
+        {
+            ui.small(
+                "AKP153R 00.003 · нажми для старта, нажми ещё раз для остановки. На OSD1 отпусти кнопку. Лимит 60 с.",
+            );
         }
     }
     fn cell_background(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
-        let bg = self.book.backgrounds.entry(id).or_default();
+        let bg = self.book.backgrounds.entry(id.clone()).or_default();
         ui.separator();
         ui.label("Фон ячейки");
         let mask = if self.selection == 0 {
@@ -706,23 +810,8 @@ impl Editor {
             if ui.button("Картинка…").clicked()
                 && let Some(path) = icons::browse()
             {
-                match render::load(Path::new(&path)) {
-                    Ok(data) => {
-                        let mut id = format!("wall-cell-{}", self.book.images.len());
-                        while self.book.images.contains_key(&id) {
-                            id.push('_')
-                        }
-                        self.book.images.insert(id.clone(), data);
-                        for i in 0..18 {
-                            if mask & (1 << i) != 0 {
-                                bg.cells.insert(i, id.clone());
-                            }
-                        }
-                        self.dirty = true;
-                        self.message.clear();
-                    }
-                    Err(e) => self.message = e,
-                }
+                self.assets
+                    .start(ui, id.clone(), assets::Target::Cells(mask), path);
             }
         });
         ui.small(format!(
@@ -733,7 +822,7 @@ impl Editor {
     }
     fn appearance(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
-        let bg = self.book.backgrounds.entry(id).or_default();
+        let bg = self.book.backgrounds.entry(id.clone()).or_default();
         ui.horizontal_wrapped(|ui| {
             ui.label("Общий цвет");
             if ui.color_edit_button_srgb(&mut bg.color).changed() {
@@ -773,26 +862,12 @@ impl Editor {
             });
         });
         if cols != 0 {
-            match render::panorama(Path::new(self.page_file.trim().trim_matches('"')), cols) {
-                Ok(parts) => {
-                    let mut prefix = format!("wall-{}", self.book.images.len());
-                    while self.book.images.contains_key(&format!("{prefix}-0")) {
-                        prefix.push('_')
-                    }
-                    for (n, data) in parts.into_iter().enumerate() {
-                        self.book.images.insert(format!("{prefix}-{n}"), data);
-                    }
-                    if cols == 1 {
-                        bg.strip = prefix;
-                    } else {
-                        bg.image = prefix;
-                    }
-                    self.dirty = true;
-                    self.page_file.clear();
-                    self.message.clear();
-                }
-                Err(e) => self.message = e,
-            }
+            self.assets.start(
+                ui,
+                id,
+                assets::Target::Page(cols),
+                std::mem::take(&mut self.page_file),
+            );
         }
         if !bg.strip.is_empty() && ui.button("Вернуть виджеты").clicked() {
             bg.strip.clear();
@@ -927,6 +1002,8 @@ impl Editor {
         });
     }
     pub fn show(&mut self, ui: &mut Ui) -> bool {
+        self.poll_assets(ui);
+
         let status = self.client.status.lock().unwrap().clone();
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         if status.navigation != self.navigation {
@@ -1011,25 +1088,32 @@ impl Editor {
     }
     fn footer(&mut self, ui: &mut Ui, status: &worker::Status) {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Сохранить профиль")
-                            .color(BACKGROUND)
-                            .strong(),
+            let loading = self.assets.image.is_some();
+            if loading {
+                ui.spinner();
+                ui.label("Загрузка изображения…");
+            }
+            if !loading
+                && (ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Сохранить профиль")
+                                .color(BACKGROUND)
+                                .strong(),
+                        )
+                        .fill(SUN)
+                        .min_size(vec2(175., 34.)),
                     )
-                    .fill(SUN)
-                    .min_size(vec2(175., 34.)),
-                )
-                .clicked()
-                || ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+                    .clicked()
+                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S)))
             {
                 self.message = self.save().err().unwrap_or_else(|| "Сохранено".into());
             }
             if ui
-                .add_enabled(self.dirty, egui::Button::new("Отменить правки"))
+                .add_enabled(self.dirty || loading, egui::Button::new("Отменить правки"))
                 .clicked()
             {
+                self.assets.image = None;
                 self.book = (*self.saved).clone();
                 self.textures = Default::default();
                 self.clipboard = None;
@@ -1056,6 +1140,12 @@ impl Editor {
                 ui.colored_label(SUN, "Не сохранено");
             } else if !self.message.is_empty() {
                 ui.label(&self.message);
+            }
+            if let Some(i) = status.holding {
+                ui.colored_label(
+                    SUN,
+                    format!("Активна кнопка {} · повтор для остановки", test_label(i)),
+                );
             }
             if let Some(i) = status.pressed {
                 ui.colored_label(MUTED, format!("Последняя кнопка  {}", test_label(i)));

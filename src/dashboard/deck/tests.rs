@@ -551,3 +551,106 @@ fn transparent_toggle_keeps_background_to_bottom_edge() {
     assert_eq!(tile[(42, 84)].0, [12, 34, 56]);
     assert_ne!(tile, render::tile(&b, &k, "A"));
 }
+
+#[test]
+fn addon_catalog_and_shortcuts() {
+    let unique: std::collections::BTreeSet<_> = ACTIONS.iter().map(|v| v.0).collect();
+    assert_eq!(unique.len(), ACTIONS.len());
+    assert_eq!(shadow::IDS.len(), 19);
+    assert_eq!(
+        shadow::IDS
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        19
+    );
+    assert_eq!(unique.iter().filter(|v| monitor::supports(v)).count(), 12);
+    assert_eq!(
+        unique.iter().filter(|v| v.starts_with("soundpad")).count(),
+        7
+    );
+    for &a in shadow::IDS {
+        assert!(unique.contains(a));
+        let k = Key {
+            action: a.into(),
+            value: "Ctrl+F15".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            shadow::keys(&k, &Default::default()).unwrap(),
+            vec![17, 126]
+        );
+    }
+    let k = Key {
+        action: "record".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        shadow::keys(&k, &serde_json::json!({"RecordToggle":[125]})).unwrap(),
+        vec![125]
+    );
+    assert!(shadow::keys(&k, &serde_json::json!({"RecordToggle":[]})).is_err());
+    assert!(shadow::keys(&k, &serde_json::json!({"RecordToggle":[0,1000]})).is_err());
+    for a in unique.iter().filter(|a| monitor::supports(a)) {
+        assert!(stats::dynamic(a));
+    }
+}
+#[test]
+fn icons_async_keep_original_page() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let client = worker::Client::start(microphone::Client::new(tx));
+    let mut b = blank();
+    b.add(Some(0));
+    let mut ed = Editor::with_book(client, b, "offline".into());
+    let ctx = Context::default();
+    let mut started = false;
+    let file = PathBuf::from("src/dashboard/deck/tabler.png");
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(8) {
+        let _ = ctx
+            .run_ui(Default::default(), |ui| {
+                if !started {
+                    started = true;
+                    ed.assets.start(
+                        ui,
+                        "0".into(),
+                        assets::Target::Icon(0, false, Key::default()),
+                        file.display().to_string(),
+                    );
+                    ed.pos = (0, 1);
+                }
+                ed.poll_assets(ui);
+            })
+            .textures_delta
+            .clear();
+        if ed.assets.image.is_none() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    assert!(!ed.book.keys((0, 0))[0].image.is_empty(), "{}", ed.message);
+    assert!(ed.book.keys((0, 1))[0].image.is_empty());
+}
+
+#[test]
+fn audio_and_sound_options_persist() {
+    let mut b = blank();
+    let k = &mut b.pages.get_mut("0").unwrap()[0];
+    k.action = "set".into();
+    k.options.input = true;
+    k.options.exact = true;
+    k.options.communications = true;
+    k.value = "old|".into();
+    k.outputs[0].name = "USB".into();
+    let list = vec![("new".to_owned(), k.outputs[0].clone())];
+    assert!(audio::chosen(&list, "old", k, 0).is_none());
+    k.options.exact = false;
+    assert!(audio::chosen(&list, "old", k, 0).is_some());
+    let sp = &mut b.pages.get_mut("0").unwrap()[1];
+    sp.action = "soundpadplay".into();
+    sp.options.hold = true;
+    sp.options.show_name = true;
+    sp.options.sound_title = "Test".into();
+    let clone: Book = serde_json::from_slice(&serde_json::to_vec(&b).unwrap()).unwrap();
+    assert!(clone.pages == b.pages);
+}

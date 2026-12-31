@@ -80,7 +80,7 @@ pub(super) fn paint(book: &Book, id: &str, img: &mut RgbImage) -> bool {
     }
     true
 }
-fn load(ctx: &Context) -> Vec<Icon> {
+pub(super) fn load(ctx: &Context) -> Vec<Icon> {
     let mut icons = vec![];
     for entry in fs::read_dir(dir().join("Neon"))
         .into_iter()
@@ -116,16 +116,15 @@ fn load(ctx: &Context) -> Vec<Icon> {
 impl Editor {
     pub(super) fn neon_grid(&mut self, ui: &mut Ui, height: f32) {
         let covered = self.covered(self.idx);
-        let pack = self.pack.get_or_insert_with(|| load(ui.ctx()));
+        let Some(pack) = &self.pack else {
+            ui.spinner();
+            ui.label("Загрузка значков…");
+            return;
+        };
         if pack.is_empty() {
             if ui.button("Импорт из Stream Dock").clicked() {
-                match import() {
-                    Ok(n) => {
-                        self.message = format!("Импортировано {n}");
-                        self.pack = None;
-                    }
-                    Err(e) => self.message = format!("Не удалось загрузить Grids Neon. {e}"),
-                }
+                self.assets.neon(ui, true);
+                self.pack = None;
             }
             return;
         }

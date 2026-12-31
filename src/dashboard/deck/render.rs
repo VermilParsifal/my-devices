@@ -188,8 +188,20 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         return img;
     }
     let has = neon::paint(book, &k.image, &mut img) || icons::paint(&k.image, &mut img) || has;
-    let text = if has { k.title.clone() } else { k.text() };
-    if k.image.starts_with("vendor")
+    let text = if k.action == "soundpadplay" && k.options.show_name && k.title.is_empty() {
+        if k.options.sound_title.is_empty() {
+            k.value.clone()
+        } else {
+            k.options.sound_title.clone()
+        }
+    } else if has {
+        k.title.clone()
+    } else {
+        k.text()
+    };
+    let styled = k.options.gauge.is_some() && monitor::supports(&k.action);
+    if !styled
+        && k.image.starts_with("vendor")
         && !value.is_empty()
         && k.title.is_empty()
         && matches!(k.action.as_str(), "cpu" | "memory" | "Cpu_Clock")
@@ -208,6 +220,13 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         let tag = if k.title.is_empty() {
             match k.action.as_str() {
                 "Cpu_Clock" => "ГГц",
+                "temperature" => "CPU °C",
+                "Cpu_Package_Power" => "CPU",
+                "PhysicalDisk" => "Занято",
+                "Gpu_Temperature" => "GPU °C",
+                "Gpu_Core_Clock" => "GPU МГц",
+                "Gpu_Memory_Clock" => "VRAM МГц",
+                "Gpu_Memory_Utility" => "VRAM",
                 "NetWork" => "МБ/с",
                 "free_ram" => "ГиБ своб.",
                 "uptime" => "ПК · ч:м",
@@ -224,6 +243,9 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
                     *c /= 3
                 }
             }
+        }
+        if styled {
+            monitor::paint(&mut img, k, value);
         }
         caption(&mut img, tag, 4, 34, 16);
         caption(&mut img, value, 33, 78, 23)

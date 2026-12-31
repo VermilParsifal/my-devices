@@ -63,9 +63,10 @@ fn normalized(s: &str) -> String {
     }
     s
 }
-pub fn outputs() -> Result<Vec<Output>> {
+pub fn endpoints(input: bool) -> Result<Vec<Output>> {
     with_audio(|en| unsafe {
-        let devices = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let devices =
+            en.EnumAudioEndpoints(if input { eCapture } else { eRender }, DEVICE_STATE_ACTIVE)?;
         let mut list: Vec<Output> = vec![];
         for i in 0..devices.GetCount()? {
             let d = devices.Item(i)?;
@@ -127,57 +128,92 @@ pub fn resolve<'a>(list: &'a [Output], id: &str, hint: &Identity) -> Option<&'a 
     let hit = exact.next()?;
     exact.next().is_none().then_some(hit)
 }
-pub fn remember(b: &mut super::Book) {
-    if !b.pages.values().flatten().any(|k| k.action == "toggle") {
-        return;
+pub fn chosen<'a>(list: &'a [Output], id: &str, k: &super::Key, n: usize) -> Option<&'a Output> {
+    if k.options.exact {
+        list.iter().find(|v| v.0.eq_ignore_ascii_case(id))
+    } else {
+        resolve(list, id, &k.outputs[n])
     }
-    let Ok(list) = outputs() else { return };
-    for k in b
-        .pages
-        .values_mut()
-        .flatten()
-        .filter(|k| k.action == "toggle")
-    {
-        for (i, id) in k.value.split('|').take(2).enumerate() {
-            if let Some(v) = resolve(&list, id, &k.outputs[i]) {
-                k.outputs[i] = v.1.clone();
+}
+pub fn remember(b: &mut super::Book) {
+    for input in [false, true] {
+        let mut keys = b
+            .pages
+            .values_mut()
+            .flatten()
+            .filter(|k| matches!(k.action.as_str(), "toggle" | "set") && k.options.input == input)
+            .peekable();
+        if keys.peek().is_none() {
+            continue;
+        }
+        let Ok(list) = endpoints(input) else { continue };
+        for k in keys {
+            for (i, id) in k.value.split('|').take(2).enumerate() {
+                if let Some(v) = chosen(&list, id, k, i) {
+                    k.outputs[i] = v.1.clone();
+                }
             }
         }
     }
 }
-fn pair<'a>(k: &super::Key, list: &'a [Output]) -> Option<(&'a str, &'a str)> {
-    let (a, b) = k.value.split_once('|')?;
-    let a = resolve(list, a, &k.outputs[0])?;
-    let b = resolve(list, b, &k.outputs[1])?;
-    (a.0 != b.0).then_some((&a.0, &b.0))
-}
-pub fn snapshot() -> (String, Vec<Output>) {
+pub fn snapshot(input: bool, comm: bool) -> (String, Vec<Output>) {
     let current = with_audio(|en| unsafe {
         Ok(owned(
-            en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?,
+            en.GetDefaultAudioEndpoint(
+                if input { eCapture } else { eRender },
+                if comm { eCommunications } else { eMultimedia },
+            )?
+            .GetId()?,
         ))
     })
     .unwrap_or_default();
-    (current, outputs().unwrap_or_default())
+    (current, endpoints(input).unwrap_or_default())
 }
 pub fn state(k: &super::Key, (current, list): &(String, Vec<Output>)) -> String {
     for (i, id) in k.value.split('|').take(2).enumerate() {
-        if resolve(list, id, &k.outputs[i]).is_some_and(|v| current.eq_ignore_ascii_case(&v.0)) {
+        if chosen(list, id, k, i).is_some_and(|v| current.eq_ignore_ascii_case(&v.0)) {
             return if i == 0 { "A" } else { "B" }.into();
         }
     }
     "?".into()
 }
 pub fn toggle(k: &super::Key) -> std::result::Result<(), String> {
-    let list = outputs().map_err(super::err)?;
-    let (a, b) = pair(k, &list)
-        .ok_or("Проверь два аудиовыхода. Устройство отключено или выбор неоднозначен")?;
+    let list = endpoints(k.options.input).map_err(super::err)?;
+    let (first, second) = k.value.split_once('|').unwrap_or((&k.value, ""));
+    let a = &chosen(&list, first, k, 0)
+        .ok_or("Первое устройство недоступно")?
+        .0;
+    let b = if k.action == "toggle" {
+        Some(
+            &chosen(&list, second, k, 1)
+                .filter(|v| v.0 != *a)
+                .ok_or("Выбери второе доступное устройство")?
+                .0,
+        )
+    } else {
+        None
+    };
     with_audio(|en| unsafe {
-        let now = owned(en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?);
-        let target = if now.eq_ignore_ascii_case(a) { b } else { a };
+        let flow = if k.options.input { eCapture } else { eRender };
+        let role = if k.options.communications {
+            eCommunications
+        } else {
+            eMultimedia
+        };
+        let target = if let Some(b) = b
+            && owned(en.GetDefaultAudioEndpoint(flow, role)?.GetId()?).eq_ignore_ascii_case(a)
+        {
+            b
+        } else {
+            a
+        };
         let id: Vec<u16> = target.encode_utf16().chain([0]).collect();
         let policy: Policy = CoCreateInstance(&POLICY, None, CLSCTX_ALL)?;
-        for role in [eConsole, eMultimedia] {
+        for &role in if k.options.communications {
+            &[eCommunications][..]
+        } else {
+            &[eConsole, eMultimedia][..]
+        } {
             (policy.vtable().set_default)(policy.as_raw(), PCWSTR(id.as_ptr()), role).ok()?;
         }
         Ok(())

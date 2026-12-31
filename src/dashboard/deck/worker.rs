@@ -12,6 +12,7 @@ pub struct Status {
     pub pos: Pos,
     pub navigation: u64,
     pub pressed: Option<usize>,
+    pub holding: Option<usize>,
     pub tested: u16,
     pub values: [String; 18],
     pub packets: u64,
@@ -33,7 +34,7 @@ pub struct Client {
 impl Drop for Client {
     fn drop(&mut self) {
         let _ = self.tx.send(Request::Shutdown);
-        let _ = self.done.recv_timeout(Duration::from_millis(150));
+        let _ = self.done.recv_timeout(Duration::from_millis(1200));
     }
 }
 impl Client {
@@ -66,6 +67,7 @@ impl Client {
                     Ok(()) => return,
                     Err(e) => e,
                 };
+                w.out.lock().unwrap().holding = None;
                 w.out.lock().unwrap().info = format!("Ожидание AKP153R · {err}");
                 match rx.recv_timeout(Duration::from_secs(2)) {
                     Ok(Request::Shutdown) => return,
@@ -147,6 +149,7 @@ impl Runtime {
         let mut alive = Instant::now();
         let mut tick = Instant::now();
         let mut pending = None;
+        let mut hold: Option<actions::Hold> = None;
         loop {
             loop {
                 match pending.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
@@ -166,6 +169,9 @@ impl Runtime {
                             }
                             _ => {}
                         }
+                        if matches!(&r, Request::Apply(..) | Request::Page(_) | Request::Test(_)) {
+                            hold = None;
+                        }
                         self.apply(r);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => {
@@ -175,6 +181,7 @@ impl Runtime {
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
+            self.out.lock().unwrap().holding = hold.as_ref().map(|v| v.index);
             let book = self.book.as_ref().unwrap();
             let keys = book.keys(self.pos);
             {
@@ -213,8 +220,7 @@ impl Runtime {
                     stats.sample();
                     let now = stats::now();
                     let mut values: [String; 18] = Default::default();
-                    let outputs = (!self.test && keys.iter().any(|k| k.action == "toggle"))
-                        .then(audio::snapshot);
+                    let mut outputs = std::collections::HashMap::new();
                     let mute =
                         (!self.test && keys.iter().any(|k| k.action == "mute")).then(audio::muted);
                     let mut count = 0;
@@ -223,14 +229,37 @@ impl Runtime {
                     for i in 0..18 {
                         let k = &book.visual(self.pos, i);
                         let dynamic = stats::dynamic(&k.action)
-                            || matches!(k.action.as_str(), "toggle" | "mute");
+                            || matches!(
+                                k.action.as_str(),
+                                "toggle" | "mute" | "ptt" | "soundpadrecordptt"
+                            )
+                            || k.options.hold;
                         if !self.test && dynamic {
-                            values[i] = if k.action == "toggle" {
-                                audio::state(k, outputs.as_ref().unwrap())
+                            values[i] = if hold.as_ref().is_some_and(|v| v.index == i) {
+                                "СТОП".into()
+                            } else if k.action == "toggle" {
+                                audio::state(
+                                    k,
+                                    outputs
+                                        .entry((k.options.input, k.options.communications))
+                                        .or_insert_with(|| {
+                                            audio::snapshot(
+                                                k.options.input,
+                                                k.options.communications,
+                                            )
+                                        }),
+                                )
                             } else if k.action == "mute" {
                                 mute.clone().unwrap_or_default()
                             } else {
-                                stats.value(&k.action, &self.mic, &now)
+                                if k.action == "PhysicalDisk" {
+                                    sensors::disk(
+                                        &k.value,
+                                        k.options.gauge.as_ref().map_or(5, |g| g.interval),
+                                    )
+                                } else {
+                                    stats.value(&k.action, &self.mic, &now)
+                                }
                             }
                         }
                         if !dirty && (!dynamic || prev[i] == values[i]) {
@@ -279,7 +308,16 @@ impl Runtime {
                     dirty = false;
                 }
             }
-            if let Some(i) = pad.read()? {
+            let pressed = pad.read()?;
+            let up = pad.releases();
+            if hold
+                .as_ref()
+                .is_some_and(|h| h.expired() || up & (1 << h.index) != 0)
+            {
+                hold = None;
+                tick = Instant::now() - Duration::from_secs(1);
+            }
+            if let Some(i) = pressed {
                 // Do not dispatch a stale binding while entering test mode or stopping.
                 if let Ok(r) = rx.try_recv() {
                     let invalidate = matches!(
@@ -306,7 +344,26 @@ impl Runtime {
                     continue;
                 }
                 let k = &keys[i];
+                if hold.as_ref().is_some_and(|h| h.index == i) {
+                    hold = None;
+                    tick = Instant::now() - Duration::from_secs(1);
+                    continue;
+                }
+                if matches!(k.action.as_str(), "ptt" | "soundpadrecordptt")
+                    || k.action == "soundpadplay" && k.options.hold
+                {
+                    drop(hold.take());
+                    match actions::Hold::begin(i, k) {
+                        Ok(v) => {
+                            hold = Some(v);
+                            tick = Instant::now() - Duration::from_secs(1);
+                        }
+                        Err(e) => self.out.lock().unwrap().notice = e,
+                    }
+                    continue;
+                }
                 if let Some(pos) = book.navigate(self.pos, k) {
+                    hold = None;
                     self.pos = pos;
                     let mut status = self.out.lock().unwrap();
                     status.pos = pos;

@@ -56,6 +56,7 @@ fn path() -> io::Result<String> {
 pub(super) struct Pad {
     pub osd: Option<osd::State>,
     version: String,
+    edges: Edges,
     writer: File,
     reader: File,
     event: HANDLE,
@@ -135,6 +136,7 @@ impl Pad {
             }
             let mut pad = Self {
                 version,
+                edges: Default::default(),
                 osd: custom.then(osd::State::default),
                 writer,
                 reader,
@@ -195,6 +197,12 @@ impl Pad {
         }
         Ok(())
     }
+    pub fn releases(&mut self) -> u32 {
+        self.osd.as_mut().map_or_else(
+            || std::mem::take(&mut self.edges.up),
+            |o| std::mem::take(&mut o.released),
+        )
+    }
     pub fn read(&mut self) -> io::Result<Option<usize>> {
         unsafe {
             if self
@@ -238,7 +246,7 @@ impl Pad {
             if let Some(state) = &mut self.osd {
                 return state.process(&buf[..n as usize]);
             }
-            Ok(input(&buf[..n as usize]))
+            Ok(self.edges.process(&buf[..n as usize]))
         }
     }
 }
@@ -267,4 +275,47 @@ fn stream_dock_ordinals_match_physical_keys() {
         }
         assert_eq!(KEYS[row * 6 + 5], 16 + row as u8);
     }
+}
+
+#[derive(Default)]
+struct Edges {
+    held: u32,
+    up: u32,
+    dual: bool,
+}
+impl Edges {
+    fn process(&mut self, packet: &[u8]) -> Option<usize> {
+        let i = input(packet)?;
+        let mask = 1 << i;
+        // Older reports only identify the key. Dual-edge 293S adds a state byte.
+        match packet.get(11) {
+            Some(1) => {
+                self.dual = true;
+                if self.held & mask != 0 {
+                    return None;
+                }
+                self.held |= mask;
+                Some(i)
+            }
+            Some(0) if self.dual => {
+                self.held &= !mask;
+                self.up |= mask;
+                None
+            }
+            _ => Some(i),
+        }
+    }
+}
+#[test]
+fn native_edges() {
+    let mut e = Edges::default();
+    let mut p = [0; 12];
+    p[..8].copy_from_slice(b"\0ACK\0\0OK");
+    p[10] = 13;
+    assert_eq!(e.process(&p), Some(0));
+    p[11] = 1;
+    assert_eq!(e.process(&p), Some(0));
+    p[11] = 0;
+    assert_eq!(e.process(&p), None);
+    assert_eq!(e.up, 1);
 }

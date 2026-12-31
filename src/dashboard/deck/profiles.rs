@@ -30,6 +30,8 @@ pub struct Profile {
 pub struct Key {
     pub action: String,
     #[serde(default)]
+    pub options: Options,
+    #[serde(default)]
     pub outputs: [audio::Identity; 2],
     #[serde(default)]
     pub alternate: String,
@@ -40,6 +42,17 @@ pub struct Key {
     pub value: String,
     pub destination: usize,
     pub page: usize,
+}
+#[derive(Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Options {
+    pub input: bool,
+    pub communications: bool,
+    pub exact: bool,
+    pub hold: bool,
+    pub show_name: bool,
+    pub sound_title: String,
+    pub gauge: Option<monitor::Gauge>,
 }
 pub const ACTIONS: &[(&str, &str)] = &[
     ("", "Пусто"),
@@ -52,7 +65,36 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("settings", "Оверлей NVIDIA"),
     ("website", "Сайт"),
     ("open", "Программа"),
-    ("soundpadplay", "Soundpad"),
+    ("soundpadplay", "Проиграть звук"),
+    ("soundpadplayrand", "Случайный звук"),
+    ("soundpadpause", "Пауза / продолжить"),
+    ("soundpadremove", "Удалить из списка"),
+    ("soundpadstop", "Остановить звук"),
+    ("soundpadrecordptt", "Записать звук"),
+    ("soundpadloadsoundlist", "Загрузить список"),
+    ("set", "Выбрать аудиоустройство"),
+    ("broadcast", "Начать / завершить эфир"),
+    ("pausebroadcast", "Пауза эфира"),
+    ("camera", "Камера в оверлее"),
+    ("overlay", "Показать оверлей"),
+    ("overlay1", "Оверлей 1"),
+    ("overlay2", "Оверлей 2"),
+    ("overlay3", "Оверлей 3"),
+    ("gamefilter", "Вкл. / выкл. фильтры"),
+    ("gamefilteredit", "Настроить фильтры"),
+    ("gamefilternext", "Следующий фильтр"),
+    ("fps", "Счётчик FPS"),
+    ("fbcomments", "Комментарии Facebook"),
+    ("ptt", "Говорить в микрофон"),
+    ("nvmic", "Микрофон NVIDIA"),
+    ("screenshot", "Снимок экрана"),
+    ("temperature", "Температура CPU"),
+    ("Cpu_Package_Power", "Мощность CPU"),
+    ("PhysicalDisk", "Место на диске"),
+    ("Gpu_Temperature", "Температура GPU"),
+    ("Gpu_Core_Clock", "Частота GPU"),
+    ("Gpu_Memory_Clock", "Частота видеопамяти"),
+    ("Gpu_Memory_Utility", "Загрузка видеопамяти"),
     ("save", "ShadowPlay · сохранить"),
     ("record", "ShadowPlay · запись"),
     ("rotate", "Открыть профиль"),
