@@ -15,7 +15,12 @@ const PACKED_BANKS: [(u32, u32); 3] = [
     (0x730000, 0x1000000),
 ];
 
-const CHUNK_ROWS: u32 = 16;
+// Yield to HID input after at most four output reports.
+const BATCH_BYTES: usize = 4 * 1021;
+const PAGE_SLOTS: usize = 6;
+const STRIP_FRAMES: usize = 44;
+const MAX_FRAMES: usize = 240; // Movie::decode
+
 #[derive(Clone, Copy)]
 struct Slot {
     addr: u32,
@@ -37,6 +42,12 @@ pub(super) struct Cache {
     entries: Vec<Entry>,
     uploads: VecDeque<Vec<u8>>,
     copies: Vec<u8>,
+    touched: Vec<usize>,
+    pages: Vec<super::Pos>,
+    page_slot: usize,
+    replace: usize,
+    side_budget: usize,
+    hidden: bool,
 }
 fn u16s(out: &mut Vec<u8>, words: &[u16]) {
     for word in words {
@@ -140,16 +151,85 @@ impl Cache {
         self.lookup[frame][tile] = Some(i);
         i
     }
+    // A completed COPY leaves all sources intact. Never trust a partially
+    // uploaded entry, even if navigation interrupted only the last chunk.
+    pub fn cancel(&mut self) {
+        for i in self.touched.drain(..) {
+            self.entries[i].pixels = RgbImage::default();
+        }
+        self.uploads.clear();
+        self.copies.clear();
+        self.hidden = false;
+    }
+
+    pub fn select(&mut self, pos: super::Pos, side_frames: usize, key_frames: usize) {
+        self.cancel();
+        if key_frames > 0 && !self.dense {
+            *self = Self::packed(1, MAX_FRAMES + PAGE_SLOTS);
+            self.entries
+                .resize_with(self.side.len() + self.keys.len(), Entry::default);
+        } else if !self.dense && (self.side.is_empty() || side_frames > self.side_budget) {
+            // Leave room for a static strip per page on common short loops.
+            // Longer strips can still use the original staging fallback.
+            let budget = side_frames.max(STRIP_FRAMES + PAGE_SLOTS);
+            *self = Self::new(
+                budget,
+                if budget == STRIP_FRAMES + PAGE_SLOTS {
+                    PAGE_SLOTS
+                } else {
+                    1
+                },
+            );
+            self.side_budget = budget;
+        }
+        let capacity = if self.dense {
+            PAGE_SLOTS
+        } else {
+            (self.keys.len() / SIDE).clamp(1, PAGE_SLOTS)
+        };
+        self.page_slot = if let Some(i) = self.pages.iter().position(|&p| p == pos) {
+            i
+        } else if self.pages.len() < capacity {
+            self.pages.push(pos);
+            self.pages.len() - 1
+        } else {
+            let i = self.replace;
+            self.pages[i] = pos;
+            self.replace = (i + 1) % capacity;
+            i
+        };
+    }
+    pub fn page_key(&mut self, index: usize, frame: Option<usize>, img: &RgbImage) {
+        let n = frame.unwrap_or(self.page_slot + if self.dense { MAX_FRAMES } else { 0 });
+        self.key(index, n, img);
+    }
+    pub fn page_strip(&mut self, frame: Option<usize>, img: &RgbImage) {
+        self.strip(frame.unwrap_or(STRIP_FRAMES + self.page_slot), img);
+    }
+    // Upload just one off-screen key. The last CANVAS 0 is followed by
+    // FENCE, never COPY or VSYNC. Navigation can interrupt between batches.
+    pub fn preload(&mut self, index: usize, frame: usize, img: &RgbImage) {
+        debug_assert!(self.dense && !self.pending());
+        self.key(index, frame, img);
+        self.copies.clear();
+        self.hidden = !self.uploads.is_empty();
+    }
     pub fn pending(&self) -> bool {
         !self.uploads.is_empty() || !self.copies.is_empty()
     }
     pub fn take(&mut self) -> Option<(Vec<u8>, bool)> {
         if let Some(data) = self.uploads.pop_front() {
-            return Some((data, false));
+            let fence = self.hidden && self.uploads.is_empty();
+            if fence {
+                self.hidden = false;
+                self.touched.clear();
+            }
+            return Some((data, fence));
         }
         if self.copies.is_empty() {
             return None;
         }
+        self.touched.clear();
         Some((std::mem::take(&mut self.copies), true))
     }
     pub fn key(&mut self, index: usize, frame: usize, display: &RgbImage) {
@@ -196,6 +276,9 @@ impl Cache {
             return;
         };
         let prev = &self.entries[index].pixels;
+        if prev != &img {
+            self.touched.push(index);
+        }
         if self.dense && tile != SIDE && slot.x == 412 {
             for (offset, width) in [(0, 52), (52, 51)] {
                 let part = Slot {
@@ -249,8 +332,22 @@ impl Cache {
         img: &RgbImage,
         (x, y, w, h): (u32, u32, u32, u32),
     ) {
-        for row in (y..y + h).step_by(CHUNK_ROWS as usize) {
-            let rows = (y + h - row).min(CHUNK_ROWS);
+        // Blank slots need one off-screen FILL, not thousands of black pixels.
+        if img.as_raw().iter().all(|&v| v == 0) {
+            let mut out = vec![1];
+            out.extend(slot.addr.to_le_bytes());
+            out.push(3);
+            u16s(
+                &mut out,
+                &[slot.x + x as u16, y as u16, w as u16, h as u16, 0],
+            );
+            out.extend([1, 0, 0, 0, 0]);
+            uploads.push_back(out);
+            return;
+        }
+        let limit = (BATCH_BYTES as u32 - 19) / (2 * w);
+        for row in (y..y + h).step_by(limit as usize) {
+            let rows = (y + h - row).min(limit);
             let mut out = Vec::with_capacity((w * rows * 2) as usize + 19);
             out.push(1);
             out.extend(slot.addr.to_le_bytes());
@@ -266,7 +363,14 @@ impl Cache {
                 }
             }
             out.extend([1, 0, 0, 0, 0]);
-            uploads.push_back(out);
+            if let Some(last) = uploads
+                .back_mut()
+                .filter(|b| b.len() + out.len() <= BATCH_BYTES)
+            {
+                last.extend(out);
+            } else {
+                uploads.push_back(out);
+            }
         }
     }
     fn queue_copy(copies: &mut Vec<u8>, slot: Slot, x: u16, y: u16, w: u32, h: u32) {
@@ -285,9 +389,9 @@ mod tests {
     #[test]
     fn strip_replay_and_widget_patch() {
         let mut cache = Cache::new(44, 0);
-        let mut img = RgbImage::new(85, 406);
+        let mut img = RgbImage::from_pixel(85, 406, image::Rgb([16; 3]));
         cache.strip(0, &img);
-        for _ in 0..6 {
+        for _ in 0..17 {
             let (data, present) = cache.take().unwrap();
             assert!(!present);
             assert!(data.ends_with(&[1, 0, 0, 0, 0]));
@@ -391,7 +495,7 @@ mod tests {
             u32::from_le_bytes(patch[1..5].try_into().unwrap()),
             c.keys[8].addr + 103 * PITCH
         );
-        // Damage at the bottom edge can span two upload chunks.
+        // The edge can intersect more than one upload chunk.
         let (copies, present) = c.take().unwrap();
         let (copies, present) = if present {
             (copies, present)
@@ -400,6 +504,71 @@ mod tests {
             c.take().unwrap()
         };
         assert!(present && copies.len() == 43);
+    }
+    #[test]
+    fn page_return_and_cancel() {
+        for frames in [0, 44] {
+            let mut c = Cache::default();
+            let img = RgbImage::from_pixel(85, 85, image::Rgb([120, 12, 45]));
+            let draw = |c: &mut Cache| {
+                c.select((0, 0), 44, frames);
+                c.page_key(0, (frames > 0).then_some(3), &img);
+            };
+            draw(&mut c);
+            assert!(!c.take().unwrap().1);
+            draw(&mut c);
+            assert!(!c.take().unwrap().1);
+            while let Some((bytes, _)) = c.take() {
+                assert!(bytes.len() <= BATCH_BYTES);
+            }
+            c.select((0, 1), 0, 0);
+            c.page_key(0, None, &RgbImage::new(85, 85));
+            assert!(!c.take().unwrap().1);
+            draw(&mut c);
+            assert!(c.take().unwrap().1);
+            c.select((0, 1), 0, 0);
+            c.page_key(0, None, &RgbImage::new(85, 85));
+            assert!(!c.take().unwrap().1);
+            while c.take().is_some() {}
+            draw(&mut c);
+            assert!(c.take().unwrap().1);
+        }
+    }
+    #[test]
+    fn preloading_never_presents_and_can_be_interrupted() {
+        let mut c = Cache::default();
+        c.select((0, 1), 0, 44);
+        let img = RgbImage::from_pixel(85, 85, image::Rgb([16; 3]));
+        c.preload(0, 3, &img);
+        assert!(!c.take().unwrap().1);
+        c.cancel();
+        c.preload(0, 3, &img);
+        let mut fences = 0;
+        while let Some((data, fence)) = c.take() {
+            assert_eq!(data[0], 1);
+            assert!(data.ends_with(&[1, 0, 0, 0, 0]));
+            assert!(data.len() <= BATCH_BYTES);
+            fences += usize::from(fence);
+        }
+        assert_eq!(fences, 1);
+        c.select((0, 0), 44, 44);
+        c.page_key(0, Some(3), &img);
+        let (copy, present) = c.take().unwrap();
+        assert!(present && copy.starts_with(&[12, 7]));
+    }
+    #[test]
+    fn blank_tile_uses_one_offscreen_fill() {
+        let mut c = Cache::default();
+        c.select((0, 0), 0, 0);
+        c.page_key(0, None, &RgbImage::new(85, 85));
+        let (data, present) = c.take().unwrap();
+        assert!(!present);
+        assert_ne!(&data[1..5], &[0; 4]);
+        assert_eq!(
+            &data[5..],
+            &[3, 0, 0, 0, 0, 103, 0, 103, 0, 0, 0, 1, 0, 0, 0, 0]
+        );
+        assert!(c.take().unwrap().1);
     }
     #[test]
     fn only_known_layout_uses_cache() {

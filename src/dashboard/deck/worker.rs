@@ -134,6 +134,44 @@ fn update_region(
     old.clone_from(new);
     Ok(n)
 }
+// Only the nearest animated button page is prefetched. No action is
+// executed and no audio or sensor state is queried for a hidden page.
+struct Preload {
+    pos: Pos,
+    cursor: usize,
+    frames: usize,
+}
+impl Preload {
+    fn next(book: &Book, pos: Pos) -> Option<Self> {
+        let pages = &book.profiles[pos.0].pages;
+        (1..pages.len()).find_map(|d| {
+            let page = (pos.1 + d) % pages.len();
+            let bg = book.backgrounds.get(&pages[page])?;
+            let movie = book.movies.get(&bg.image)?;
+            movie.animated().then_some(Self {
+                pos: (pos.0, page),
+                cursor: 0,
+                frames: movie.len(),
+            })
+        })
+    }
+    fn step(&mut self, book: &Book, cache: &mut vram::Cache) -> bool {
+        while self.cursor < self.frames * 15 {
+            let n = self.cursor % 15;
+            let i = n + n / 5;
+            let frame = self.cursor / 15;
+            self.cursor += 1;
+            let mut k = book.visual(self.pos, i);
+            if let Some((_, _, f)) = &mut k.layer {
+                *f = frame;
+                let img = render::display(book, &k, "", true);
+                cache.preload(i, frame, &img);
+                return self.cursor < self.frames * 15;
+            }
+        }
+        false
+    }
+}
 struct Runtime {
     out: Arc<Mutex<Status>>,
     book: Option<Arc<Book>>,
@@ -195,6 +233,7 @@ impl Runtime {
         let capable = pad.osd.as_ref().is_some_and(|s| s.cache_supported);
         let mut vram = vram::Cache::default();
         let mut was_cached = false;
+        let mut preload: Option<Preload> = None;
         self.cache.clear();
         let mut was_joined = false;
         let version = pad.firmware();
@@ -213,6 +252,9 @@ impl Runtime {
         let mut sent: Tiles = Default::default();
         let mut prev_light = 0;
         let mut stats = stats::Stats::default();
+        // Keep the previous Windows counter query on this same worker.
+        let mut stats_page = None;
+        let mut previous_stats = None;
         let mut alive = Instant::now();
         let mut tick = Instant::now();
         let mut pending = None;
@@ -227,6 +269,9 @@ impl Runtime {
                     Ok(r) => {
                         match r {
                             Request::Refresh => {
+                                stats_page = None;
+                                previous_stats = None;
+                                vram = Default::default();
                                 sent = Default::default();
                                 strip = Strip::default();
                                 pixels = Default::default();
@@ -234,6 +279,10 @@ impl Runtime {
                                 prev_light = 0;
                             }
                             Request::Apply(..) | Request::Page(..) | Request::Test(_) => {
+                                if !matches!(&r, Request::Page(_)) {
+                                    stats_page = None;
+                                    previous_stats = None;
+                                }
                                 dirty = true;
                             }
                             _ => {}
@@ -268,12 +317,12 @@ impl Runtime {
                 let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
                 // Each upload ends with CANVAS 0. Navigation can safely discard the rest.
                 if dirty && vram.pending() {
-                    vram = Default::default();
+                    vram.cancel();
                 }
                 let available = !vram.pending()
                     && (!capable || pad.osd.as_ref().is_none_or(|s| s.deadline.is_none()));
                 if available && (sample || animated && current != frames && ready) {
-                    let cached = capable && animated;
+                    let cached = capable && !self.test;
                     let side = book
                         .movie(self.pos)
                         .filter(|m| m.animated())
@@ -284,13 +333,20 @@ impl Runtime {
                         .and_then(|bg| book.movies.get(&bg.image))
                         .filter(|m| m.animated())
                         .map_or(0, |m| m.len());
-                    let cached_strip = cached && side > 0;
+
                     if dirty && (cached || was_cached) {
-                        vram = if cached {
-                            vram::Cache::new(side, key_frames)
+                        preload = if cached && !animated {
+                            Preload::next(book, self.pos)
                         } else {
-                            Default::default()
+                            None
                         };
+                        if cached {
+                            vram.select(
+                                self.pos,
+                                side,
+                                preload.as_ref().map_or(key_frames, |p| p.frames),
+                            );
+                        }
                         sent = Default::default();
                         self.cache.remove(&self.pos);
                         was_cached = cached;
@@ -300,11 +356,21 @@ impl Runtime {
                     frames = current;
                     let start = Instant::now();
                     if dirty {
-                        stats = if self.test {
-                            Default::default()
-                        } else {
-                            stats::Stats::new(&std::array::from_fn(|i| book.visual(self.pos, i)))
-                        };
+                        if self.test {
+                            stats = Default::default();
+                        } else if stats_page != Some(self.pos) {
+                            let next = previous_stats
+                                .take()
+                                .filter(|(pos, _)| *pos == self.pos)
+                                .map(|(_, query)| query)
+                                .unwrap_or_else(|| {
+                                    stats::Stats::new(&std::array::from_fn(|i| {
+                                        book.visual(self.pos, i)
+                                    }))
+                                });
+                            let old = std::mem::replace(&mut stats, next);
+                            previous_stats = stats_page.replace(self.pos).map(|pos| (pos, old));
+                        }
                         if self.cache.len() > 32 {
                             self.cache.clear()
                         }
@@ -334,7 +400,7 @@ impl Runtime {
                         buttons.clear();
                     }
                     if (custom || dra) && was_joined && !joined {
-                        if custom {
+                        if custom && !cached {
                             pad.draw(5, &[3, 35, 0, 10, 0, 150, 1, 85, 0, 0, 0])?;
                         }
                         strip = Strip::default();
@@ -403,7 +469,7 @@ impl Runtime {
                                 }
                             }
                         }
-                        if (direct || cached_strip) && i % 6 == 5 {
+                        if (direct || cached) && i % 6 == 5 {
                             strip_dirty |= prev[i] != values[i];
                             continue;
                         }
@@ -442,8 +508,14 @@ impl Runtime {
                                 }
                                 continue;
                             }
-                            if cached && key_frames > 0 && i % 6 != 5 && k.layer.is_some() {
-                                vram.key(i, frames[0], &render::display(book, k, &values[i], true));
+                            if cached && i % 6 != 5 {
+                                let frame =
+                                    (key_frames > 0 && k.layer.is_some()).then_some(frames[0]);
+                                vram.page_key(
+                                    i,
+                                    frame,
+                                    &render::display(book, k, &values[i], true),
+                                );
                                 continue;
                             }
                             if side_media {
@@ -464,11 +536,38 @@ impl Runtime {
                             1 + sent[i].len().div_ceil(512) as u64
                         };
                     }
-                    if cached_strip && strip_dirty {
-                        vram.strip(
-                            frames[1],
-                            &media::canvas(book, self.pos, &values, frames[1]),
-                        );
+                    if cached && strip_dirty {
+                        let full = if book.movie(self.pos).is_some() {
+                            media::canvas(book, self.pos, &values, frames[1])
+                        } else {
+                            // Preserve the original OSD1 rectangles, including
+                            // black gaps on unjoined pages, in one staged strip.
+                            let mut full = image::RgbImage::new(85, 406);
+                            for row in 0..3 {
+                                let i = row * 6 + 5;
+                                let (y, h) = if joined {
+                                    let start = 406 * row / 3;
+                                    (start, 406 * (row + 1) / 3 - start)
+                                } else {
+                                    (3 + 149 * row, 103)
+                                };
+                                let tile = render::display(
+                                    book,
+                                    &book.visual(self.pos, i),
+                                    &values[i],
+                                    true,
+                                );
+                                let scaled = image::imageops::resize(
+                                    &tile,
+                                    85,
+                                    h as u32,
+                                    image::imageops::FilterType::Triangle,
+                                );
+                                image::imageops::replace(&mut full, &scaled, 0, y as i64);
+                            }
+                            full
+                        };
+                        vram.page_strip((side > 0).then_some(frames[1]), &full);
                     }
                     if count != 0 && !vram.pending() {
                         pad.cmd(b"STP")?;
@@ -489,6 +588,14 @@ impl Runtime {
                     }
                     dirty = false;
                 }
+            }
+            if !dirty
+                && !vram.pending()
+                && pad.osd.as_ref().is_some_and(|s| s.deadline.is_none())
+                && let Some(p) = preload.as_mut()
+                && !p.step(book, &mut vram)
+            {
+                preload = None;
             }
             // Between complete JPEG transfers give input and navigation priority.
             let start = Instant::now();
@@ -519,8 +626,15 @@ impl Runtime {
                 s.last_ms = start.elapsed().as_secs_f32() * 1000.;
             }
             let pressed = pad.read(
-                vram.pending() || !buttons.is_empty() || strip.next().is_some(),
-                !self.test && book.animated(self.pos),
+                vram.pending()
+                    || (preload.is_some()
+                        && pad.osd.as_ref().is_some_and(|s| s.deadline.is_none()))
+                    || !buttons.is_empty()
+                    || strip.next().is_some(),
+                !self.test
+                    && (book.animated(self.pos)
+                        || preload.is_some()
+                        || pad.osd.as_ref().is_some_and(|s| s.deadline.is_some())),
             )?;
             let up = pad.releases();
             if hold
