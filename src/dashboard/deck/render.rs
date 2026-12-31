@@ -5,7 +5,7 @@ use windows_sys::{
     Win32::{Foundation::RECT, Graphics::Gdi::*},
     core::w,
 };
-fn decode(file: &Path) -> Result<image::DynamicImage, String> {
+pub(super) fn decode(file: &Path) -> Result<image::DynamicImage, String> {
     if fs::metadata(file).map_err(err)?.len() > 16 * 1024 * 1024 {
         return Err("Файл больше 16 МБ".into());
     }
@@ -127,21 +127,9 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         } else if face.image.is_empty() {
             face.image = "tabler:volume".into();
         }
-        let mut img = tile(book, &face, "");
-        let color = match value {
-            "A" => [81, 222, 182],
-            "B" if mute => [255, 86, 99],
-            "B" => [111, 181, 255],
-            _ => [255, 178, 67],
-        };
-        for y in 80..85 {
-            for x in 8..77 {
-                img.put_pixel(x, y, image::Rgb(color));
-            }
-        }
-        return img;
+        return tile(book, &face, "");
     }
-    let source = if k.image.starts_with("tabler:") {
+    let source = if k.image.starts_with("tabler:") || k.image.starts_with("neon:") {
         &k.underlay
     } else {
         &k.image
@@ -199,7 +187,7 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
         }
         return img;
     }
-    let has = icons::paint(&k.image, &mut img) || has;
+    let has = neon::paint(book, &k.image, &mut img) || icons::paint(&k.image, &mut img) || has;
     let text = if has { k.title.clone() } else { k.text() };
     if k.image.starts_with("vendor")
         && !value.is_empty()

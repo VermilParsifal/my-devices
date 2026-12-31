@@ -8,6 +8,7 @@ mod edit;
 use edit::Drag;
 mod hid;
 mod icons;
+mod neon;
 mod osd;
 mod profiles;
 mod render;
@@ -33,6 +34,8 @@ pub struct Editor {
     idx: usize,
     outputs: Vec<audio::Output>,
     refreshed: Option<Instant>,
+    neon: bool,
+    pack: Option<Vec<neon::Icon>>,
     atlas: Option<egui::TextureHandle>,
     icons: bool,
     second: bool,
@@ -43,7 +46,7 @@ pub struct Editor {
     saved: Arc<Book>,
     navigation: u64,
     dirty: bool,
-    design: bool,
+    page_file: String,
     test: bool,
     message: String,
     file: String,
@@ -86,6 +89,8 @@ impl Editor {
             idx: 0,
             outputs: vec![],
             refreshed: None,
+            neon: false,
+            pack: None,
             atlas: None,
             icons: false,
             second: false,
@@ -96,7 +101,7 @@ impl Editor {
             saved,
             navigation: 0,
             dirty: false,
-            design: false,
+            page_file: String::new(),
             test: false,
             message,
             file: String::new(),
@@ -137,6 +142,7 @@ impl Editor {
         self.selection = 0;
         self.second = false;
         self.pos = pos;
+        self.page_file.clear();
         self.file.clear();
         if self
             .preview
@@ -197,7 +203,7 @@ impl Editor {
                 } else {
                     format!("{}  ·  {}", test_label(i), k.label())
                 });
-            if !self.design && !self.covered(i) && self.book.keys(self.pos)[i] != Key::default() {
+            if !self.covered(i) && self.book.keys(self.pos)[i] != Key::default() {
                 r.dnd_set_drag_payload(Drag::Slot(self.pos, i));
             }
             let target = r.dnd_hover_payload::<Drag>().map(|d| self.can_drop(*d, i));
@@ -205,21 +211,22 @@ impl Editor {
                 swap = Some((*src, i));
             }
             if r.clicked() {
-                if self.design {
-                    if ui.input(|input| input.modifiers.ctrl) {
-                        if self.selection == 0 {
-                            self.selection = 1 << self.idx;
-                        }
-                        self.selection ^= 1 << i;
-                    } else {
-                        self.selection = 1 << i
+                if ui.input(|input| input.modifiers.ctrl) {
+                    if self.selection == 0 {
+                        self.selection = 1 << self.idx;
                     }
+                    self.selection ^= 1 << i;
                 } else {
-                    self.selection = 0
+                    self.selection = 1 << i
                 }
+
                 self.second = false;
-                self.widgets = side;
-                self.idx = i;
+                self.idx = if self.selection != 0 && self.selection & (1 << i) == 0 {
+                    self.selection.trailing_zeros() as usize
+                } else {
+                    i
+                };
+                self.widgets = self.idx % 6 == 5;
                 self.file.clear()
             }
             let value = if self.pos == status.pos
@@ -245,7 +252,7 @@ impl Editor {
                 );
                 *slot = Some((k.clone(), value.to_owned(), texture));
             }
-            let selected = if self.design && self.selection != 0 {
+            let selected = if self.selection != 0 {
                 self.selection & (1 << i) != 0
             } else {
                 i == self.idx
@@ -456,9 +463,10 @@ impl Editor {
             &mut k.image
         };
         let mut load = false;
-        if let Some(path) = ui
-            .ctx()
-            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        if (!self.icons || ui.rect_contains_pointer(ui.max_rect()))
+            && let Some(path) = ui
+                .ctx()
+                .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
         {
             self.file = path.display().to_string();
             load = true;
@@ -474,8 +482,12 @@ impl Editor {
                 self.file = path;
                 load = true;
             }
-            if ui.button("Загрузить").clicked() || load {
-                match render::load(Path::new(self.file.trim_matches('"'))) {
+            if ui
+                .add_enabled(!self.file.trim().is_empty(), egui::Button::new("Загрузить"))
+                .clicked()
+                || load
+            {
+                match render::load(Path::new(self.file.trim().trim_matches('"'))) {
                     Ok(rgb) => {
                         let name = format!("image{}", self.book.images.len());
                         let mut id = name;
@@ -498,6 +510,7 @@ impl Editor {
                 icon.clear()
             }
         });
+        self.cell_background(ui);
     }
     fn fields(&mut self, ui: &mut Ui) {
         ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
@@ -663,19 +676,19 @@ impl Editor {
             });
         }
     }
-    fn appearance(&mut self, ui: &mut Ui) {
+    fn cell_background(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
         let bg = self.book.backgrounds.entry(id).or_default();
-        ui.heading("Оформление страницы");
+        ui.separator();
+        ui.label("Фон ячейки");
         let mask = if self.selection == 0 {
             1 << self.idx
         } else {
             self.selection
         };
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("Выбрано {} · Ctrl + щелчок", mask.count_ones()));
             ui.color_edit_button_srgb(&mut self.paint);
-            if ui.button("Применить цвет").clicked() {
+            if ui.button("Цвет").clicked() {
                 let [r, g, b] = self.paint;
                 for i in 0..18 {
                     if mask & (1 << i) != 0 {
@@ -684,38 +697,16 @@ impl Editor {
                 }
                 self.dirty = true;
             }
-            if ui.button("Сбросить выбранные").clicked() {
+            if ui.button("Сбросить").clicked() {
                 bg.cells.retain(|i, _| *i >= 18 || mask & (1 << i) == 0);
                 self.dirty = true;
             }
         });
-        ui.small("Непрозрачные иконки закрывают фон.");
-
-        ui.horizontal(|ui| {
-            ui.label("Цвет свободных ячеек");
-            if ui.color_edit_button_srgb(&mut bg.color).changed() {
-                bg.image.clear();
-                self.dirty = true;
-            }
-        });
-        ui.label("Картинка PNG или JPEG");
-        if let Some(path) = ui
-            .ctx()
-            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
-        {
-            self.file = path.display().to_string();
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.file).hint_text("Перетащи файл или укажи путь"),
-        );
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Обзор…").clicked()
+            if ui.button("Картинка…").clicked()
                 && let Some(path) = icons::browse()
             {
-                self.file = path
-            }
-            if ui.button("Картинка на выбранные").clicked() {
-                match render::load(Path::new(self.file.trim_matches('"'))) {
+                match render::load(Path::new(&path)) {
                     Ok(data) => {
                         let mut id = format!("wall-cell-{}", self.book.images.len());
                         while self.book.images.contains_key(&id) {
@@ -728,28 +719,61 @@ impl Editor {
                             }
                         }
                         self.dirty = true;
-                        self.file.clear();
+                        self.message.clear();
                     }
                     Err(e) => self.message = e,
                 }
             }
         });
-        ui.label("Боковой экран");
-        if ui.button("Вертикальные часы с датой").clicked() {
+        ui.small(format!(
+            "Выбрано {} · Ctrl + щелчок для группы",
+            mask.count_ones()
+        ))
+        .on_hover_text("Непрозрачная иконка закрывает фон.");
+    }
+    fn appearance(&mut self, ui: &mut Ui) {
+        let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
+        let bg = self.book.backgrounds.entry(id).or_default();
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Общий цвет");
+            if ui.color_edit_button_srgb(&mut bg.color).changed() {
+                bg.image.clear();
+                self.dirty = true;
+            }
+        });
+        if ui
+            .add(egui::TextEdit::singleline(&mut self.page_file).hint_text("Путь к PNG или JPEG"))
+            .contains_pointer()
+            && let Some(path) =
+                ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        {
+            self.page_file = path.display().to_string();
+        }
+        ui.horizontal_wrapped(|ui| {
+            if ui.button("Обзор…").clicked()
+                && let Some(path) = icons::browse()
+            {
+                self.page_file = path
+            }
+        });
+
+        if ui.button("Часы с датой").clicked() {
             bg.strip = "clock".into();
             self.dirty = true;
         }
         let mut cols = 0;
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Панорама").clicked() {
-                cols = 6;
-            }
-            if ui.button("Единый экран справа").clicked() {
-                cols = 1;
-            }
+            ui.add_enabled_ui(!self.page_file.trim().is_empty(), |ui| {
+                if ui.button("Панорама").clicked() {
+                    cols = 6;
+                }
+                if ui.button("На полосу").clicked() {
+                    cols = 1;
+                }
+            });
         });
         if cols != 0 {
-            match render::panorama(Path::new(self.file.trim_matches('"')), cols) {
+            match render::panorama(Path::new(self.page_file.trim().trim_matches('"')), cols) {
                 Ok(parts) => {
                     let mut prefix = format!("wall-{}", self.book.images.len());
                     while self.book.images.contains_key(&format!("{prefix}-0")) {
@@ -764,20 +788,17 @@ impl Editor {
                         bg.image = prefix;
                     }
                     self.dirty = true;
-                    self.file.clear();
+                    self.page_file.clear();
                     self.message.clear();
                 }
                 Err(e) => self.message = e,
             }
         }
-        ui.add_space(8.);
-        ui.label("Панорама заполняет ячейки без иконок. Картинка справа закрывает три виджета, сохраняя их настройки. На устройстве могут быть видны границы трёх частей.");
         if !bg.strip.is_empty() && ui.button("Вернуть виджеты").clicked() {
             bg.strip.clear();
             self.dirty = true;
         }
         if ui.button("Чёрный фон").clicked() {
-            bg.cells.clear();
             bg.image.clear();
             bg.color = [0; 3];
             self.dirty = true;
@@ -785,9 +806,7 @@ impl Editor {
     }
     fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
-        if self.design {
-            self.appearance(ui);
-        } else {
+        {
             let old = self.book.keys(self.pos)[self.idx].clone();
             ui.push_id((self.pos, self.idx), |ui| self.settings(ui));
             if old != self.book.keys(self.pos)[self.idx] {
@@ -830,21 +849,21 @@ impl Editor {
         });
         ui.add_space(6.);
         ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            for (mode, title) in [(false, "Назначение"), (true, "Оформление")] {
-                if device_tab(ui, title, self.design == mode) && self.design != mode {
-                    self.design = mode;
-                    self.selection = 0;
-                    self.file.clear();
-                }
-            }
-        });
         self.tiles(ui, status);
         ui.add_space(6.);
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Страница");
-            let pages = &self.book.profiles[pos.0].pages;
-            if pages.iter().any(|id| self.book.groups.contains_key(id)) {
+        let row = |ui: &mut Ui, title: &str, draw: &mut dyn FnMut(&mut Ui)| {
+            ui.horizontal_top(|ui| {
+                ui.add_sized(vec2(66., 26.), egui::Label::new(title));
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width(), 0.),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                    draw,
+                );
+            });
+        };
+        let pages = &self.book.profiles[pos.0].pages;
+        if pages.iter().any(|id| self.book.groups.contains_key(id)) {
+            row(ui, "Раздел", &mut |ui| {
                 let mut start = 0;
                 while start < pages.len() {
                     let range = self.book.group((pos.0, start));
@@ -858,8 +877,9 @@ impl Editor {
                     }
                     start = range.end;
                 }
-                ui.end_row();
-            }
+            });
+        }
+        row(ui, "Страница", &mut |ui| {
             let range = self.book.group(pos);
             for (local, i) in range.enumerate() {
                 if ui

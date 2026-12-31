@@ -63,7 +63,7 @@ impl Editor {
             }
         }
         self.idx = to;
-        self.design = false;
+        self.selection = 0;
         self.file.clear();
         self.dirty = true;
         self.message.clear();
@@ -111,7 +111,7 @@ impl Editor {
         self.file.clear();
         self.message.clear();
         self.dirty = true;
-        self.design = false;
+        self.selection = 0;
     }
 
     pub(super) fn library(&mut self, ui: &mut Ui, height: f32) {
@@ -142,7 +142,12 @@ impl Editor {
             }
         });
         if self.icons {
-            self.icon_grid(ui, height);
+            let y = ui.cursor().top();
+            ui.collapsing("Фон страницы", |ui| {
+                ui.spacing_mut().text_edit_width = ui.available_width() - 12.;
+                self.appearance(ui);
+            });
+            self.icon_grid(ui, (height - ui.cursor().top() + y - 32.).max(150.));
             return;
         }
         let query = self.query.trim().to_lowercase();
@@ -185,7 +190,7 @@ impl Editor {
                 let page = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
                 self.book.backgrounds.entry(page).or_default().strip = "clock".into();
                 self.idx = 5;
-                self.design = false;
+                self.selection = 0;
                 self.dirty = true;
                 self.file.clear();
             }

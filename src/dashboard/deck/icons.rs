@@ -49,6 +49,14 @@ pub fn paint(id: &str, img: &mut image::RgbImage) -> bool {
 }
 impl Editor {
     pub(super) fn icon_grid(&mut self, ui: &mut Ui, height: f32) {
+        ui.horizontal_wrapped(|ui| {
+            ui.selectable_value(&mut self.neon, false, "Tabler");
+            ui.selectable_value(&mut self.neon, true, "Неон");
+        });
+        if self.neon {
+            self.neon_grid(ui, height);
+            return;
+        }
         let tex = self
             .atlas
             .get_or_insert_with(|| {
@@ -64,7 +72,7 @@ impl Editor {
             })
             .id();
         let query = self.query.trim().to_lowercase();
-        ui.small("Tabler Icons · выбери иконку");
+
         egui::ScrollArea::vertical()
             .id_salt("icon_grid")
             .max_height(height)
@@ -99,7 +107,7 @@ impl Editor {
                                 k.image = image
                             }
                             self.dirty = true;
-                            self.design = false;
+                            self.selection = 0;
                         }
                     }
                 });

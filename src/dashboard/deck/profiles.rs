@@ -249,18 +249,15 @@ impl Book {
                     ..Default::default()
                 };
             }
+            let plain = k.image.is_empty() && !matches!(k.action.as_str(), "toggle" | "mute");
             if let Some(background) = bg.cells.get(&i) {
-                if k.image.is_empty() {
+                if plain {
                     k.image = background.clone()
                 } else {
                     k.underlay = background.clone()
                 }
-            } else if k.image.is_empty() || k.image.starts_with("tabler:") {
-                let dest = if k.image.is_empty() {
-                    &mut k.image
-                } else {
-                    &mut k.underlay
-                };
+            } else {
+                let dest = if plain { &mut k.image } else { &mut k.underlay };
                 if !bg.image.is_empty() {
                     *dest = format!("{}-{i}", bg.image);
                 } else if bg.color != [0; 3] {

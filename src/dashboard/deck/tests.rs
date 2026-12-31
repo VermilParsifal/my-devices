@@ -161,10 +161,10 @@ fn editor_fits_dashboard() {
     let ctx = Context::default();
     configure_theme(&ctx);
     for width in [600., 896., 920., 1104., 1440.] {
-        for (idx, design) in [(0, false), (1, false), (5, false), (5, true)] {
+        for (idx, icons) in [(0, false), (1, false), (5, false), (5, true)] {
             editor.idx = idx;
             editor.widgets = idx % 6 == 5;
-            editor.design = design;
+            editor.icons = icons;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
                 ..Default::default()
@@ -201,10 +201,10 @@ fn editor_fits_dashboard() {
             let profile = label("Профиль");
             let pages = label("Страница");
             let brightness = label("Яркость");
-            let settings = label("Назначение");
+            let settings = label("Фон ячейки");
             let save = label("Сохранить профиль");
             let library = label("Библиотека");
-            if width >= 920. && idx == 5 {
+            if width >= 920. && idx == 5 && !icons {
                 let cpu = label("CPU");
                 let network = label("Сеть");
                 assert!(network.y > cpu.y + 110.);
@@ -212,7 +212,7 @@ fn editor_fits_dashboard() {
             }
             assert!(library.x > width * 0.55 && library.y < pages.y);
             assert!(pages.y > profile.y + 100. && brightness.y > pages.y);
-            assert!(settings.y < pages.y && save.y > brightness.y && settings.x < width * 0.5);
+            assert!(settings.y > save.y && save.y > brightness.y && settings.x < width * 0.5);
         }
     }
 }
@@ -533,4 +533,21 @@ fn images_survive_serialization() {
     assert_eq!(tile(3).get_pixel(0, 0).0, [42; 3]);
     assert_ne!(tile(1), tile(3));
     assert_ne!(tile(1), tile(2));
+}
+
+#[test]
+fn transparent_toggle_keeps_background_to_bottom_edge() {
+    let mut b = blank();
+    let k = &mut b.pages.get_mut("0").unwrap()[0];
+    k.action = "toggle".into();
+    k.alternate = "neon:preview".into();
+    let mut pixels = vec![0; 85 * 85 * 4];
+    pixels[..4].copy_from_slice(&[255, 255, 255, 255]);
+    b.images.insert(k.alternate.clone(), pixels);
+    b.backgrounds.entry("0".into()).or_default().color = [12, 34, 56];
+    let k = b.visual((0, 0), 0);
+    let tile = render::tile(&b, &k, "B");
+    assert_eq!(tile[(0, 0)].0, [255; 3]);
+    assert_eq!(tile[(42, 84)].0, [12, 34, 56]);
+    assert_ne!(tile, render::tile(&b, &k, "A"));
 }
