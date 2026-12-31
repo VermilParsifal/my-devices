@@ -180,6 +180,7 @@ impl Runtime {
         let version = pad.firmware();
         let dra = !custom && version == "V2.293S.00.003";
         let mut strip = Strip::default();
+        let mut frames = [usize::MAX; 2];
         let mut buttons = std::collections::VecDeque::<(usize, Vec<u8>)>::new();
         {
             let mut status = self.out.lock().unwrap();
@@ -238,7 +239,13 @@ impl Runtime {
                     pad.cmd(&[b'L', b'I', b'G', 0, 0, self.light])?;
                     prev_light = self.light;
                 }
-                if dirty || tick.elapsed() >= Duration::from_secs(1) {
+                let animated = !self.test && book.animated(self.pos);
+                let current = book.frames(self.pos);
+                let ready = buttons.is_empty() && strip.next().is_none();
+                let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
+                if dirty || ready && (sample || animated && current != frames) {
+                    let changed = [current[0] != frames[0], current[1] != frames[1]];
+                    frames = current;
                     let start = Instant::now();
                     if dirty {
                         stats = if self.test {
@@ -254,7 +261,11 @@ impl Runtime {
                         && book
                             .backgrounds
                             .get(&book.profiles[self.pos.0].pages[self.pos.1])
-                            .is_some_and(|bg| !bg.strip.is_empty());
+                            .is_some_and(|bg| {
+                                !bg.strip.is_empty()
+                                    || !bg.side.is_empty()
+                                    || dra && book.movies.contains_key(&bg.image)
+                            });
                     let direct = dra && joined;
                     let incremental = direct && was_joined;
                     if dirty {
@@ -275,25 +286,35 @@ impl Runtime {
                         }
                     }
                     was_joined = joined;
-                    stats.sample();
+                    if sample {
+                        stats.sample();
+                    }
                     let now = stats::now();
                     let mut values: [String; 18] = Default::default();
                     let mut outputs = std::collections::HashMap::new();
-                    let mute =
-                        (!self.test && keys.iter().any(|k| k.action == "mute")).then(audio::muted);
+                    let mute = (sample && !self.test && keys.iter().any(|k| k.action == "mute"))
+                        .then(audio::muted);
                     let mut count = 0;
                     let cache = self.cache.entry(self.pos).or_default();
                     let prev = self.out.lock().unwrap().values.clone();
-                    let mut strip_dirty = dirty;
+                    let mut strip_dirty = dirty || changed[1];
                     for i in 0..18 {
-                        let k = &book.visual(self.pos, i);
+                        let mut key = book.visual(self.pos, i);
+                        if let Some((_, _, n)) = &mut key.layer {
+                            *n = frames[0];
+                        }
+                        let k = &key;
+                        let film = k.layer.is_some() && (changed[0] || dirty);
+                        let side_media = i % 6 == 5 && !self.test && book.movie(self.pos).is_some();
                         let dynamic = stats::dynamic(&k.action)
                             || matches!(
                                 k.action.as_str(),
                                 "toggle" | "mute" | "ptt" | "soundpadrecordptt"
                             )
                             || k.options.hold;
-                        if !self.test && dynamic {
+                        if !sample {
+                            values[i].clone_from(&prev[i]);
+                        } else if !self.test && dynamic {
                             values[i] = if hold.as_ref().is_some_and(|v| v.index == i) {
                                 "СТОП".into()
                             } else if k.action == "toggle" {
@@ -325,7 +346,11 @@ impl Runtime {
                             strip_dirty |= prev[i] != values[i];
                             continue;
                         }
-                        if !dirty && (!dynamic || prev[i] == values[i]) {
+                        if !dirty
+                            && !film
+                            && !(side_media && changed[1])
+                            && (!dynamic || prev[i] == values[i])
+                        {
                             continue;
                         }
                         let encode = |img: &image::RgbImage| {
@@ -342,7 +367,10 @@ impl Runtime {
                             };
                             sent[i] = encode(&render::tile(book, &fake, ""));
                         } else {
-                            if cache[i].is_empty() || dynamic {
+                            if side_media {
+                                let full = media::canvas(book, self.pos, &values, frames[1]);
+                                cache[i] = encode(&media::preview(&full, i / 6));
+                            } else if cache[i].is_empty() || dynamic || film {
                                 cache[i] = encode(&render::display(book, k, &values[i], custom))
                             }
                             if sent[i] == cache[i] {
@@ -366,7 +394,7 @@ impl Runtime {
                         count += 1;
                     }
                     if direct && strip_dirty {
-                        strip.target = render::strip(book, self.pos, &values);
+                        strip.target = render::strip_frame(book, self.pos, &values, frames[1]);
                     }
                     let mut s = self.out.lock().unwrap();
                     s.pos = self.pos;
@@ -375,7 +403,9 @@ impl Runtime {
                         s.packets += count;
                         s.last_ms = start.elapsed().as_secs_f32() * 1000.;
                     }
-                    tick = Instant::now();
+                    if sample {
+                        tick = Instant::now();
+                    }
                     dirty = false;
                 }
             }
@@ -398,7 +428,10 @@ impl Runtime {
                 s.packets += packets;
                 s.last_ms = start.elapsed().as_secs_f32() * 1000.;
             }
-            let pressed = pad.read(!buttons.is_empty() || strip.next().is_some())?;
+            let pressed = pad.read(
+                !buttons.is_empty() || strip.next().is_some(),
+                !self.test && book.animated(self.pos),
+            )?;
             let up = pad.releases();
             if hold
                 .as_ref()

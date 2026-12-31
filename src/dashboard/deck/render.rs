@@ -20,32 +20,6 @@ pub(super) fn decode(file: &Path) -> Result<image::DynamicImage, String> {
     r.limits(limits);
     r.decode().map_err(err)
 }
-pub fn panorama(file: &Path, columns: u32) -> Result<Vec<Vec<u8>>, String> {
-    let img = decode(file)?
-        .resize_to_fill(columns * 85, 255, imageops::FilterType::Triangle)
-        .to_rgb8();
-    Ok((0..columns * 3)
-        .map(|i| {
-            imageops::crop_imm(&img, i % columns * 85, i / columns * 85, 85, 85)
-                .to_image()
-                .into_raw()
-        })
-        .collect())
-}
-pub fn load(file: &Path) -> Result<Vec<u8>, String> {
-    let rgba = decode(file)?
-        .resize(85, 85, imageops::FilterType::Lanczos3)
-        .into_rgba8();
-    let mut out = image::RgbaImage::from_pixel(85, 85, image::Rgba([0, 0, 0, 255]));
-    imageops::overlay(
-        &mut out,
-        &rgba,
-        ((85 - rgba.width()) / 2).into(),
-        ((85 - rgba.height()) / 2).into(),
-    );
-    Ok(image::DynamicImage::ImageRgba8(out).into_rgb8().into_raw())
-}
-
 fn caption(img: &mut RgbImage, label: &str, top: i32, bottom: i32, size: i32) {
     if label.is_empty() {
         return;
@@ -112,6 +86,19 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
     display(book, k, value, true)
 }
 pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage {
+    let base = k
+        .layer
+        .as_ref()
+        .and_then(|(id, i, n)| book.movies.get(id).map(|m| m.button(*n, *i)));
+    display_on(book, k, value, continuous, base)
+}
+pub(super) fn display_on(
+    book: &Book,
+    k: &Key,
+    value: &str,
+    continuous: bool,
+    base: Option<RgbImage>,
+) -> RgbImage {
     if matches!(k.action.as_str(), "toggle" | "mute") {
         let mute = k.action == "mute";
         let mut face = k.clone();
@@ -130,9 +117,15 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
         } else if face.image.is_empty() {
             face.image = "tabler:volume".into();
         }
-        return display(book, &face, "", continuous);
+        return display_on(book, &face, "", continuous, base);
     }
-    let source = if k.image.starts_with("tabler:") || k.image.starts_with("neon:") {
+    let source = if k.image.starts_with("tabler:")
+        || k.image.starts_with("clear:")
+        || book
+            .images
+            .get(&k.image)
+            .is_some_and(|v| v.len() == 85 * 85 * 4)
+    {
         &k.underlay
     } else {
         &k.image
@@ -151,16 +144,26 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
             image::Rgb([color[1], color[2], color[3]]),
         ))
     });
-    let has = bg.is_some() && !k.image.starts_with("wall-") && !k.image.starts_with("color");
+    let has = bg.is_some()
+        && source == &k.image
+        && !k.image.starts_with("wall-")
+        && !k.image.starts_with("color");
+    let overlay = base.is_some();
+    let bg = bg.or(base);
     let mut img = bg.unwrap_or_else(|| {
         RgbImage::from_pixel(
             85,
             85,
-            image::Rgb(if k.action.is_empty() && k.title.is_empty() {
-                [0, 0, 0]
-            } else {
-                [20, 53, 71]
-            }),
+            image::Rgb(
+                if k.action.is_empty() && k.title.is_empty()
+                    || k.image.starts_with("clear:")
+                    || stats::dynamic(&k.action)
+                {
+                    [0, 0, 0]
+                } else {
+                    [20, 53, 71]
+                },
+            ),
         )
     });
     if let Some(row) = k
@@ -169,10 +172,10 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
         .and_then(|n| n.parse::<u32>().ok())
         .filter(|n| *n < 3)
     {
-        if !continuous {
+        if !overlay && !continuous {
             // Match the black gutters in BAT-only mode.
             img.as_mut().fill(0);
-        } else {
+        } else if !overlay {
             // Render a single vertical gradient in the strip's shared coordinates.
             for (x, y, px) in img.enumerate_pixels_mut() {
                 let v = (85 * row + y) as u8;
@@ -258,9 +261,11 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
         caption(&mut img, tag, 4, 34, 16);
         caption(&mut img, value, 33, 78, 23)
     } else if has && !text.is_empty() {
-        for p in img.pixels_mut().skip(85 * 63) {
-            for c in &mut p.0 {
-                *c /= 3
+        if !overlay && k.underlay.is_empty() && !k.image.starts_with("clear:") {
+            for p in img.pixels_mut().skip(85 * 63) {
+                for c in &mut p.0 {
+                    *c /= 3
+                }
             }
         }
         caption(&mut img, &text, 63, 85, 14)
@@ -275,13 +280,26 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
     }
     img
 }
+#[cfg(test)]
 pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<Vec<u8>> {
-    let mut img = RgbImage::new(85, 255);
-    for i in [5, 11, 17] {
-        let tile = display(book, &book.visual(pos, i), &values[i], true);
-        imageops::replace(&mut img, &tile, 0, (i / 6 * 85) as i64);
-    }
-    let full = imageops::resize(&img, 85, 406, imageops::FilterType::Triangle);
+    strip_frame(book, pos, values, 0)
+}
+pub fn strip_frame(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -> Vec<Vec<u8>> {
+    let full = if book.movie(pos).is_some()
+        || !book
+            .backgrounds
+            .get(&book.profiles[pos.0].pages[pos.1])
+            .is_some_and(|b| !b.strip.is_empty())
+    {
+        media::canvas(book, pos, values, frame)
+    } else {
+        let mut img = RgbImage::new(85, 255);
+        for i in [5, 11, 17] {
+            let tile = display(book, &book.visual(pos, i), &values[i], true);
+            imageops::replace(&mut img, &tile, 0, (i / 6 * 85) as i64);
+        }
+        imageops::resize(&img, 85, 406, imageops::FilterType::Triangle)
+    };
     // Resize once across all seams. After rotation each row becomes native X.
     hid::STRIP_EDGES
         .windows(2)

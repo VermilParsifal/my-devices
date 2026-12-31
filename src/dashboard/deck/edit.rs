@@ -119,37 +119,56 @@ impl Editor {
     pub(super) fn library(&mut self, ui: &mut Ui, height: f32) {
         ui.heading("Библиотека");
         ui.add_space(4.);
-        ui.add(
-            egui::TextEdit::singleline(&mut self.query)
-                .hint_text("Поиск")
-                .desired_width(ui.available_width() - 10.),
-        );
+        if !self.backgrounds {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.query)
+                    .hint_text("Поиск")
+                    .desired_width(ui.available_width() - 10.),
+            );
+        }
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(!self.icons && !self.widgets, "Действия")
+                .selectable_label(
+                    !self.backgrounds && !self.icons && !self.widgets,
+                    "Действия",
+                )
                 .clicked()
             {
+                self.backgrounds = false;
                 self.icons = false;
                 self.widgets = false;
             }
             if ui
-                .selectable_label(!self.icons && self.widgets, "Виджеты")
+                .selectable_label(!self.backgrounds && !self.icons && self.widgets, "Виджеты")
                 .clicked()
             {
+                self.backgrounds = false;
                 self.icons = false;
                 self.widgets = true;
             }
-            if ui.selectable_label(self.icons, "Иконки").clicked() {
+            if ui
+                .selectable_label(!self.backgrounds && self.icons, "Иконки")
+                .clicked()
+            {
+                self.backgrounds = false;
                 self.icons = true;
             }
+            if ui.selectable_label(self.backgrounds, "Фон").clicked() {
+                self.backgrounds = true;
+            }
         });
+        if self.backgrounds {
+            egui::ScrollArea::vertical()
+                .id_salt("backgrounds")
+                .max_height((height - 48.).max(180.))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width().max(120.));
+                    self.appearance(ui);
+                });
+            return;
+        }
         if self.icons {
-            let y = ui.cursor().top();
-            ui.collapsing("Фон страницы", |ui| {
-                ui.spacing_mut().text_edit_width = ui.available_width() - 12.;
-                self.appearance(ui);
-            });
-            self.icon_grid(ui, (height - ui.cursor().top() + y - 32.).max(150.));
+            self.icon_grid(ui, (height - 32.).max(150.));
             return;
         }
         let query = self.query.trim().to_lowercase();

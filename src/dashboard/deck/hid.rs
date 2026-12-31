@@ -240,7 +240,7 @@ impl Pad {
             |o| std::mem::take(&mut o.released),
         )
     }
-    pub fn read(&mut self, drawing: bool) -> io::Result<Option<usize>> {
+    pub fn read(&mut self, drawing: bool, animated: bool) -> io::Result<Option<usize>> {
         unsafe {
             if self
                 .osd
@@ -269,7 +269,17 @@ impl Pad {
                 if GetLastError() != ERROR_IO_PENDING {
                     return Err(io::Error::last_os_error());
                 }
-                if WaitForSingleObject(self.event, if drawing { 0 } else { 80 }) != WAIT_OBJECT_0 {
+                if WaitForSingleObject(
+                    self.event,
+                    if drawing {
+                        0
+                    } else if animated {
+                        16
+                    } else {
+                        80
+                    },
+                ) != WAIT_OBJECT_0
+                {
                     CancelIoEx(h, &op);
                 }
                 // Always drain cancellation before dropping op and buf.

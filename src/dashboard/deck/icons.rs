@@ -10,7 +10,7 @@ pub fn browse_file(spl: bool) -> Option<String> {
     let filter: Vec<_> = if spl {
         "Soundpad\0*.spl\0\0"
     } else {
-        "PNG, JPEG\0*.png;*.jpg;*.jpeg\0\0"
+        "PNG, JPEG, GIF\0*.png;*.jpg;*.jpeg;*.gif\0\0"
     }
     .encode_utf16()
     .collect();

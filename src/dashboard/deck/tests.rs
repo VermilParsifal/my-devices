@@ -161,7 +161,8 @@ fn editor_fits_dashboard() {
     let ctx = Context::default();
     configure_theme(&ctx);
     for width in [600., 896., 920., 1104., 1440.] {
-        for (idx, icons) in [(0, false), (1, false), (5, false), (5, true)] {
+        for (idx, icons) in [(0, false), (1, false), (5, false), (5, true), (2, false)] {
+            editor.backgrounds = idx == 2;
             editor.idx = idx;
             editor.widgets = idx % 6 == 5;
             editor.icons = icons;
@@ -198,10 +199,14 @@ fn editor_fits_dashboard() {
                     })
                     .unwrap_or_else(|| panic!("missing {name} at {width}"))
             };
+            if idx == 2 && width >= 920. {
+                label("Боковой экран…");
+                label("Вся панель…");
+            }
             let profile = label("Профиль");
             let pages = label("Страница");
             let brightness = label("Яркость");
-            let settings = label("Фон ячейки");
+            let settings = label("Фон ячейки · 85 × 85 · 1∶1");
             let save = label("Сохранить профиль");
             let library = label("Библиотека");
             if width >= 920. && idx == 5 && !icons {
@@ -614,11 +619,12 @@ fn icons_async_keep_original_page() {
             .run_ui(Default::default(), |ui| {
                 if !started {
                     started = true;
-                    ed.assets.start(
+                    ed.assets.apply(
                         ui,
                         "0".into(),
                         assets::Target::Icon(0, false, Key::default()),
-                        file.display().to_string(),
+                        fs::read(&file).unwrap(),
+                        [50, 50, 0],
                     );
                     ed.pos = (0, 1);
                 }

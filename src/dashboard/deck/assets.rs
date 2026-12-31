@@ -4,11 +4,14 @@ pub(super) enum Target {
     Icon(usize, bool, Key),
     Cells(u32),
     Page(u32),
+    Side,
 }
-type ImageJob = (String, Target, Receiver<Result<Vec<Vec<u8>>, String>>);
+type Loaded = (Vec<Vec<u8>>, Option<Arc<media::Movie>>);
+type ImageJob = (String, Target, Receiver<Result<Loaded, String>>);
 #[derive(Default)]
 pub(super) struct Jobs {
     pub image: Option<ImageJob>,
+    crop: Option<Crop>,
     pub sounds: Vec<(u32, String)>,
     pub sound_job: Option<Receiver<Result<Vec<(u32, String)>, String>>>,
     pack: Option<Receiver<Result<Vec<neon::Icon>, String>>>,
@@ -27,6 +30,13 @@ fn spawn<T: Send + 'static>(
     rx
 }
 impl Jobs {
+    pub fn busy(&self) -> bool {
+        self.image.is_some() || self.crop.is_some()
+    }
+    pub fn cancel(&mut self) {
+        self.image = None;
+        self.crop = None;
+    }
     pub fn refresh_sounds(&mut self, ui: &Ui) {
         self.sound_job = Some(spawn(ui, |_| actions::titles()));
     }
@@ -38,24 +48,185 @@ impl Jobs {
             Ok(neon::load(ctx))
         }));
     }
-    pub fn start(&mut self, ui: &Ui, page: String, target: Target, path: String) {
-        let columns = match target {
-            Target::Page(n) => n,
-            _ => 0,
-        };
-        let rx = spawn(ui, move |_| {
+    pub fn choose(&mut self, ui: &Ui, page: String, target: Target, path: String) {
+        let rx = spawn(ui, move |ctx| {
             let file = Path::new(path.trim().trim_matches('"'));
-            if columns == 0 {
-                render::load(file).map(|v| vec![v])
-            } else {
-                render::panorama(file, columns)
+            if fs::metadata(file).map_err(err)?.len() > 16 * 1024 * 1024 {
+                return Err("Файл больше 16 МБ".into());
             }
+            let data = fs::read(file).map_err(err)?;
+            let img = first(&data)?;
+            let dims = (img.width(), img.height());
+            let thumb = img.thumbnail(760, 600).into_rgba8();
+            let tex = ctx.load_texture(
+                "crop",
+                egui::ColorImage::from_rgba_unmultiplied(
+                    [thumb.width() as usize, thumb.height() as usize],
+                    thumb.as_raw(),
+                ),
+                Default::default(),
+            );
+            Ok((data, dims, tex))
+        });
+        self.crop = Some(Crop {
+            page,
+            target,
+            rx,
+            preview: None,
+            params: [50, 50, 0],
+        });
+    }
+    pub(super) fn apply(
+        &mut self,
+        ui: &Ui,
+        page: String,
+        target: Target,
+        mut data: Vec<u8>,
+        params: [u8; 3],
+    ) {
+        let kind = target.kind();
+        let icon = matches!(target, Target::Icon(..));
+        let rx = spawn(ui, move |_| {
+            if kind != 0 {
+                data.splice(0..0, [kind, params[0], params[1], params[2]]);
+                let movie = media::Movie::decode(&data)?;
+                return Ok((vec![data], Some(Arc::new(movie))));
+            }
+            let img = media::crop(first(&data)?, 0, params);
+            Ok((
+                vec![if icon {
+                    img.into_rgba8().into_raw()
+                } else {
+                    img.into_rgb8().into_raw()
+                }],
+                None,
+            ))
         });
         self.image = Some((page, target, rx));
     }
 }
+fn first(data: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(data))
+        .with_guessed_format()
+        .map_err(err)?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    reader.decode().map_err(err)
+}
+impl Target {
+    fn kind(&self) -> u8 {
+        match self {
+            Self::Side => 1,
+            Self::Page(n) => *n as u8,
+            _ => 0,
+        }
+    }
+}
+type Preview = (Vec<u8>, (u32, u32), egui::TextureHandle);
+struct Crop {
+    page: String,
+    target: Target,
+    rx: Receiver<Result<Preview, String>>,
+    preview: Option<Preview>,
+    params: [u8; 3],
+}
 impl Editor {
+    fn crop_dialog(&mut self, ui: &Ui) {
+        let Some(mut job) = self.assets.crop.take() else {
+            return;
+        };
+        if job.preview.is_none() {
+            match job.rx.try_recv() {
+                Ok(Ok(p)) => job.preview = Some(p),
+                Ok(Err(e)) => {
+                    self.message = e;
+                    return;
+                }
+                Err(TryRecvError::Empty) => {
+                    self.assets.crop = Some(job);
+                    ui.ctx().request_repaint();
+                    return;
+                }
+                Err(_) => {
+                    self.message = "Не удалось открыть файл".into();
+                    return;
+                }
+            }
+        }
+        let (bytes, dims, tex) = job.preview.as_ref().unwrap();
+        let kind = job.target.kind();
+        let (w, h) = media::size(kind);
+        let mut open = true;
+        let mut apply = false;
+        let mut cancel = false;
+        egui::Window::new("Кадрирование")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(360.);
+                ui.label(format!("{} × {}  →  {w} × {h} пикс.", dims.0, dims.1));
+                if bytes.starts_with(b"GIF") {
+                    ui.small(if kind == 0 {
+                        "Для отдельной ячейки используется первый кадр."
+                    } else {
+                        "Область первого кадра применяется ко всей анимации."
+                    });
+                }
+                let (x, y, cw, ch) = media::rect(*dims, kind, job.params);
+                let ratio = vec2(1. / dims.0 as f32, 1. / dims.1 as f32);
+                let uv = Rect::from_min_max(
+                    pos2(x as f32 * ratio.x, y as f32 * ratio.y),
+                    pos2((x + cw) as f32 * ratio.x, (y + ch) as f32 * ratio.y),
+                );
+                let scale = (354. / w as f32).min(288. / h as f32);
+                ui.vertical_centered(|ui| {
+                    let r = ui.add(
+                        egui::Image::new((tex.id(), vec2(w as f32, h as f32) * scale))
+                            .uv(uv)
+                            .sense(Sense::drag()),
+                    );
+                    if r.dragged() {
+                        let delta = ui.input(|i| i.pointer.delta());
+                        for (axis, d, full, cropped, length) in [
+                            (0, delta.x, dims.0, cw, r.rect.width()),
+                            (1, delta.y, dims.1, ch, r.rect.height()),
+                        ] {
+                            if full > cropped {
+                                job.params[axis] = (job.params[axis] as f32
+                                    - 100. * d * cropped as f32
+                                        / (length * (full - cropped) as f32))
+                                    .round()
+                                    .clamp(0., 100.)
+                                    as u8;
+                            }
+                        }
+                    }
+                });
+                ui.add(egui::Slider::new(&mut job.params[2], 0..=250).text("Приближение"));
+                ui.add(egui::Slider::new(&mut job.params[0], 0..=100).text("По горизонтали"));
+                ui.add(egui::Slider::new(&mut job.params[1], 0..=100).text("По вертикали"));
+                ui.horizontal(|ui| {
+                    apply = ui.button("Применить").clicked();
+                    if ui.button("По центру").clicked() {
+                        job.params = [50, 50, 0];
+                    }
+                    cancel = ui.button("Отмена").clicked();
+                });
+            });
+        if apply {
+            self.assets
+                .apply(ui, job.page, job.target, job.preview.unwrap().0, job.params)
+        } else if open && !cancel {
+            self.assets.crop = Some(job)
+        }
+    }
     pub(super) fn poll_assets(&mut self, ui: &Ui) {
+        self.crop_dialog(ui);
         if let Some(rx) = &self.assets.sound_job
             && let Ok(result) = rx.try_recv()
         {
@@ -105,7 +276,7 @@ impl Editor {
         let Some((page, target, rx)) = self.assets.image.take() else {
             return;
         };
-        let mut data = match rx.try_recv() {
+        let (mut data, movie) = match rx.try_recv() {
             Err(TryRecvError::Empty) => {
                 self.assets.image = Some((page, target, rx));
                 return;
@@ -150,24 +321,51 @@ impl Editor {
             Target::Cells(mask) => {
                 self.book.images.insert(id.clone(), data.remove(0));
                 let bg = self.book.backgrounds.entry(page).or_default();
+                bg.hide_cells = false;
                 for i in 0..18 {
                     if mask & (1 << i) != 0 {
                         bg.cells.insert(i, id.clone());
                     }
                 }
             }
-            Target::Page(cols) => {
-                for (i, v) in data.into_iter().enumerate() {
-                    self.book.images.insert(format!("{id}-{i}"), v);
+            Target::Side | Target::Page(_) => {
+                let kind = target.kind();
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                id = format!(
+                    "media-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                );
+                while self.book.images.contains_key(&id) {
+                    id.push('_')
                 }
+                self.book.images.insert(id.clone(), data.remove(0));
+                self.book.movies.insert(id.clone(), movie.unwrap());
                 let bg = self.book.backgrounds.entry(page).or_default();
-                if cols == 1 {
-                    bg.strip = id
-                } else {
-                    bg.image = id
+                if kind != 1 {
+                    bg.hide_cells = !bg.cells.is_empty();
+                    bg.buttons_only = true;
+                    bg.image = id.clone();
+                }
+                if kind != 5 {
+                    if bg.strip.starts_with("wall-") {
+                        bg.strip.clear();
+                    }
+                    bg.side = id;
                 }
             }
         }
+        // Release superseded decoded animations as soon as a replacement is ready.
+        self.book.movies.retain(|id, _| {
+            self.book
+                .backgrounds
+                .values()
+                .any(|b| &b.image == id || &b.side == id)
+        });
+        self.book
+            .images
+            .retain(|id, _| !id.starts_with("media-") || self.book.movies.contains_key(id));
+        self.textures = Default::default();
         self.message.clear();
         self.dirty = true;
     }

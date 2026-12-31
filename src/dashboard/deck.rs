@@ -12,6 +12,7 @@ mod shadow;
 use edit::Drag;
 mod hid;
 mod icons;
+mod media;
 mod monitor;
 mod neon;
 mod osd;
@@ -46,6 +47,7 @@ pub struct Editor {
     pack: Option<Vec<neon::Icon>>,
     atlas: Option<egui::TextureHandle>,
     icons: bool,
+    backgrounds: bool,
     second: bool,
     selection: u32,
     paint: [u8; 3],
@@ -105,6 +107,7 @@ impl Editor {
             pack: None,
             atlas: None,
             icons: false,
+            backgrounds: false,
             second: false,
             selection: 0,
             paint: [22, 40, 66],
@@ -137,12 +140,15 @@ impl Editor {
                 .flatten()
                 .any(|k| &k.image == id || &k.alternate == id)
                 || b.backgrounds.values().any(|bg| {
-                    bg.cells.values().any(|c| c == id)
+                    &bg.side == id
+                        || &bg.image == id
+                        || bg.cells.values().any(|c| c == id)
                         || [&bg.image, &bg.strip].iter().any(|prefix| {
                             !prefix.is_empty() && id.starts_with(&format!("{prefix}-"))
                         })
                 })
         });
+        b.movies.retain(|id, _| b.images.contains_key(id));
         write("profiles.json", &serde_json::to_vec(&b).map_err(err)?)?;
         self.saved = Arc::new(b);
         self.preview = self.saved.clone();
@@ -184,9 +190,32 @@ impl Editor {
             5.,
             Color32::BLACK,
         );
+        let frames = self.book.frames(self.pos);
+        let movie = if self.test {
+            None
+        } else {
+            self.book.movie(self.pos).map(|_| {
+                self.book.backgrounds[&self.book.profiles[self.pos.0].pages[self.pos.1]]
+                    .side
+                    .clone()
+            })
+        };
+        if self.book.animated(self.pos) {
+            ui.ctx().request_repaint_after(Duration::from_millis(50));
+        }
+        let mut canvas = None;
         let mut swap = None;
         for i in 0..18 {
-            let k = &self.book.visual(self.pos, i);
+            let mut key = self.book.visual(self.pos, i);
+            if let Some((_, _, n)) = &mut key.layer {
+                *n = frames[0];
+            }
+            if i % 6 == 5
+                && let Some(id) = &movie
+            {
+                key.layer = Some((id.clone(), i, frames[1]));
+            }
+            let k = &key;
             let x = i % 6;
             let y = i / 6;
             let side = x == 5;
@@ -199,15 +228,16 @@ impl Editor {
                     },
                     y as f32 * (size + 8.),
                 );
-            let rect = if self.continuous && self.covered(i) && !self.test {
-                let h = size * 3. + 16.;
-                Rect::from_min_max(
-                    strip + vec2(0., (h * y as f32 / 3.).round()),
-                    strip + vec2(size, (h * (y + 1) as f32 / 3.).round()),
-                )
-            } else {
-                Rect::from_min_size(min, Vec2::splat(size))
-            };
+            let rect =
+                if self.continuous && (self.covered(i) || side && movie.is_some()) && !self.test {
+                    let h = size * 3. + 16.;
+                    Rect::from_min_max(
+                        strip + vec2(0., (h * y as f32 / 3.).round()),
+                        strip + vec2(size, (h * (y + 1) as f32 / 3.).round()),
+                    )
+                } else {
+                    Rect::from_min_size(min, Vec2::splat(size))
+                };
             let r = ui
                 .interact(
                     rect,
@@ -261,7 +291,14 @@ impl Editor {
                 .as_ref()
                 .is_some_and(|(prev, v, _)| prev == k && v == value)
             {
-                let img = render::display(&self.book, k, value, self.continuous);
+                let img = if side && movie.is_some() {
+                    let full = canvas.get_or_insert_with(|| {
+                        media::canvas(&self.book, self.pos, &status.values, frames[1])
+                    });
+                    media::preview(full, y)
+                } else {
+                    render::display(&self.book, k, value, self.continuous)
+                };
                 let texture = ui.ctx().load_texture(
                     format!("akp{i}"),
                     egui::ColorImage::from_rgb([85, 85], img.as_raw()),
@@ -287,7 +324,10 @@ impl Editor {
             };
             let p = ui.painter();
             let inner = if side { rect } else { rect.shrink(4.) };
-            let empty = k.action.is_empty() && k.title.is_empty() && k.image.is_empty();
+            let empty = k.layer.is_none()
+                && k.action.is_empty()
+                && k.title.is_empty()
+                && k.image.is_empty();
             p.rect_filled(
                 rect,
                 9.,
@@ -475,7 +515,7 @@ impl Editor {
                 );
             });
         } else {
-            ui.label("Иконка");
+            ui.label("Иконка · 85 × 85 · 1∶1");
         }
         let alt = matches!(k.action.as_str(), "toggle" | "mute") && self.second;
         let original = k.clone();
@@ -505,7 +545,7 @@ impl Editor {
                 .clicked()
                 || load
             {
-                self.assets.start(
+                self.assets.choose(
                     ui,
                     id.clone(),
                     assets::Target::Icon(self.idx, alt, original.clone()),
@@ -514,6 +554,7 @@ impl Editor {
                 self.file.clear();
             }
             if ui.button("Иконки").clicked() {
+                self.backgrounds = false;
                 self.icons = true;
                 self.query.clear();
             }
@@ -794,7 +835,7 @@ impl Editor {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
         let bg = self.book.backgrounds.entry(id.clone()).or_default();
         ui.separator();
-        ui.label("Фон ячейки");
+        ui.label("Фон ячейки · 85 × 85 · 1∶1");
         let mask = if self.selection == 0 {
             1 << self.idx
         } else {
@@ -803,6 +844,7 @@ impl Editor {
         ui.horizontal_wrapped(|ui| {
             ui.color_edit_button_srgb(&mut self.paint);
             if ui.button("Цвет").clicked() {
+                bg.hide_cells = false;
                 let [r, g, b] = self.paint;
                 for i in 0..18 {
                     if mask & (1 << i) != 0 {
@@ -821,7 +863,7 @@ impl Editor {
                 && let Some(path) = icons::browse()
             {
                 self.assets
-                    .start(ui, id.clone(), assets::Target::Cells(mask), path);
+                    .choose(ui, id.clone(), assets::Target::Cells(mask), path);
             }
         });
         ui.small(format!(
@@ -833,59 +875,82 @@ impl Editor {
     fn appearance(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
         let bg = self.book.backgrounds.entry(id.clone()).or_default();
+        let old = bg.clone();
+        ui.separator();
+        ui.label(RichText::new("Фон страницы").strong());
+        ui.small("PNG, JPEG или GIF · до 16 МБ");
+        ui.small("Нажми на область, чтобы выбрать файл, или вставь путь.");
+        let path = ui.add(
+            egui::TextEdit::singleline(&mut self.page_file)
+                .desired_width(ui.available_width() - 6.)
+                .hint_text("Вставь путь или перетащи файл"),
+        );
+        if path.contains_pointer()
+            && let Some(p) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        {
+            self.page_file = p.display().to_string();
+        }
+        let mut pick = None;
+        for (name, hint, target) in [
+            ("15 кнопок", "425 × 255  ·  5∶3", assets::Target::Page(5)),
+            ("Боковой экран", "85 × 406  ·  85∶406", assets::Target::Side),
+            (
+                "Вся панель",
+                "854 × 480  ·  427∶240",
+                assets::Target::Page(6),
+            ),
+        ] {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(format!("{name}…")).clicked() {
+                    pick = Some(target)
+                }
+                ui.small(hint);
+            });
+        }
+        if let Some(target) = pick {
+            let path = if self.page_file.trim().is_empty() {
+                icons::browse()
+            } else {
+                Some(std::mem::take(&mut self.page_file))
+            };
+            if let Some(path) = path {
+                self.assets.choose(ui, id.clone(), target, path);
+            }
+        }
+        ui.separator();
         ui.horizontal_wrapped(|ui| {
-            ui.label("Общий цвет");
+            ui.label("Кнопки");
             if ui.color_edit_button_srgb(&mut bg.color).changed() {
                 bg.image.clear();
-                self.dirty = true;
+                bg.buttons_only = true;
+            }
+            if ui.button("Сбросить фон").clicked() {
+                bg.image.clear();
+                bg.color = [0; 3];
+                bg.buttons_only = true;
             }
         });
-        if ui
-            .add(egui::TextEdit::singleline(&mut self.page_file).hint_text("Путь к PNG или JPEG"))
-            .contains_pointer()
-            && let Some(path) =
-                ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
-        {
-            self.page_file = path.display().to_string();
+        if !bg.cells.is_empty() {
+            ui.checkbox(&mut bg.hide_cells, "Скрыть фоны отдельных ячеек");
         }
+        ui.checkbox(&mut bg.original, "Исходные фоны значков AJAZZ");
+        ui.separator();
+        ui.label("Поверх бокового фона");
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Обзор…").clicked()
-                && let Some(path) = icons::browse()
-            {
-                self.page_file = path
+            ui.selectable_value(&mut bg.strip, String::new(), "Виджеты");
+            ui.selectable_value(&mut bg.strip, "clock".into(), "Часы");
+            ui.selectable_value(&mut bg.strip, "hidden".into(), "Только фон");
+        });
+        if ui.button("Убрать боковой фон").clicked() {
+            bg.side.clear();
+            if bg.strip != "clock" {
+                bg.strip.clear();
             }
-        });
-
-        if ui.button("Часы с датой").clicked() {
-            bg.strip = "clock".into();
-            self.dirty = true;
         }
-        let mut cols = 0;
-        ui.horizontal_wrapped(|ui| {
-            ui.add_enabled_ui(!self.page_file.trim().is_empty(), |ui| {
-                if ui.button("Панорама").clicked() {
-                    cols = 6;
-                }
-                if ui.button("На полосу").clicked() {
-                    cols = 1;
-                }
-            });
-        });
-        if cols != 0 {
-            self.assets.start(
-                ui,
-                id,
-                assets::Target::Page(cols),
-                std::mem::take(&mut self.page_file),
-            );
-        }
-        if !bg.strip.is_empty() && ui.button("Вернуть виджеты").clicked() {
-            bg.strip.clear();
-            self.dirty = true;
-        }
-        if ui.button("Чёрный фон").clicked() {
-            bg.image.clear();
-            bg.color = [0; 3];
+        ui.small(
+            "Для GIF на всю панель выбирай плавные смены кадров. Виджеты и назначения сохраняются.",
+        );
+        if *bg != old {
             self.dirty = true;
         }
     }
@@ -1047,6 +1112,9 @@ impl Editor {
                     },
                     &status.info,
                 );
+                if ui.button("Фон").clicked() {
+                    self.backgrounds = true;
+                }
                 if ui.button("Обновить экран").clicked() {
                     self.send(Request::Refresh);
                 }
@@ -1098,7 +1166,7 @@ impl Editor {
     }
     fn footer(&mut self, ui: &mut Ui, status: &worker::Status) {
         ui.horizontal_wrapped(|ui| {
-            let loading = self.assets.image.is_some();
+            let loading = self.assets.busy();
             if loading {
                 ui.spinner();
                 ui.label("Загрузка изображения…");
@@ -1123,7 +1191,7 @@ impl Editor {
                 .add_enabled(self.dirty || loading, egui::Button::new("Отменить правки"))
                 .clicked()
             {
-                self.assets.image = None;
+                self.assets.cancel();
                 self.book = (*self.saved).clone();
                 self.textures = Default::default();
                 self.clipboard = None;

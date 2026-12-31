@@ -8,7 +8,7 @@ pub(super) struct Icon {
 }
 
 // This local pack includes a blank tile with the same stars and grid.
-fn isolate(src: &RgbImage, blank: &RgbImage) -> RgbaImage {
+pub(super) fn isolate(src: &RgbImage, blank: &RgbImage) -> RgbaImage {
     // The green channel separates the white strokes from the purple haze.
     // Rebuild the halo from those strokes so it cannot carry the grid.
     let lines = image::GrayImage::from_fn(src.width(), src.height(), |x, y| {
@@ -66,10 +66,12 @@ pub(super) fn import() -> Result<usize, String> {
     Ok(count)
 }
 pub(super) fn paint(book: &Book, id: &str, img: &mut RgbImage) -> bool {
-    if !id.starts_with("neon:") {
-        return false;
-    }
-    let Some(data) = book.images.get(id).filter(|v| v.len() == 85 * 85 * 4) else {
+    let pixels = if let Some(key) = id.strip_prefix("clear:") {
+        book.masks.get(key).map(|a| a.as_ref())
+    } else {
+        book.images.get(id)
+    };
+    let Some(data) = pixels.filter(|v| v.len() == 85 * 85 * 4) else {
         return false;
     };
     for (p, rgba) in img.pixels_mut().zip(data.chunks_exact(4)) {

@@ -7,6 +7,10 @@ pub struct Book {
     pub profiles: Vec<Profile>,
     pub pages: BTreeMap<String, [Key; 18]>,
     pub images: BTreeMap<String, Vec<u8>>,
+    #[serde(skip)]
+    pub movies: BTreeMap<String, Arc<media::Movie>>,
+    #[serde(skip)]
+    pub masks: BTreeMap<String, Arc<Vec<u8>>>,
     pub brightness: u8,
     #[serde(default)]
     pub groups: BTreeMap<String, String>,
@@ -18,6 +22,14 @@ pub struct Backdrop {
     pub color: [u8; 3],
     pub image: String,
     pub strip: String,
+    #[serde(default)]
+    pub side: String,
+    #[serde(default)]
+    pub original: bool,
+    #[serde(default)]
+    pub buttons_only: bool,
+    #[serde(default)]
+    pub hide_cells: bool,
     #[serde(default)]
     pub cells: BTreeMap<usize, String>,
 }
@@ -37,6 +49,8 @@ pub struct Key {
     pub alternate: String,
     #[serde(skip)]
     pub underlay: String,
+    #[serde(skip)]
+    pub layer: Option<(String, usize, usize)>,
     pub title: String,
     pub image: String,
     pub value: String,
@@ -170,6 +184,7 @@ impl Book {
                 .map_err(err)?;
         b.validate()?;
         b.merge_import();
+        b.prepare_media()?;
         audio::remember(&mut b);
 
         Ok(b)
@@ -277,8 +292,28 @@ impl Book {
     pub fn visual(&self, pos: Pos, i: usize) -> Key {
         let mut k = self.keys(pos)[i].clone();
         let id = &self.profiles[pos.0].pages[pos.1];
+        if !self.backgrounds.get(id).is_some_and(|bg| bg.original) {
+            if k.image.starts_with("vendor")
+                && (monitor::supports(&k.action)
+                    || stats::dynamic(&k.action)
+                        && matches!(
+                            k.action.as_str(),
+                            "NetWork" | "clock" | "date" | "uptime" | "rx" | "tx"
+                        ))
+            {
+                k.image.clear();
+            }
+            for name in [&mut k.image, &mut k.alternate] {
+                if self.masks.contains_key(name) {
+                    *name = format!("clear:{name}");
+                }
+            }
+        }
         if let Some(bg) = self.backgrounds.get(id) {
             if i % 6 == 5 && !bg.strip.is_empty() {
+                if bg.strip == "hidden" {
+                    return Key::default();
+                }
                 if bg.strip == "clock" {
                     return Key {
                         action: ["clock_h", "clock_m", "date"][i / 6].into(),
@@ -291,16 +326,24 @@ impl Book {
                     ..Default::default()
                 };
             }
+            if i % 6 == 5 && !bg.side.is_empty() {
+                return k;
+            }
             let plain = k.image.is_empty() && !matches!(k.action.as_str(), "toggle" | "mute");
-            if let Some(background) = bg.cells.get(&i) {
+            if let Some(background) = bg.cells.get(&i).filter(|_| !bg.hide_cells) {
                 if plain {
                     k.image = background.clone()
                 } else {
                     k.underlay = background.clone()
                 }
             } else {
+                if i % 6 == 5 && bg.buttons_only {
+                    return k;
+                }
                 let dest = if plain { &mut k.image } else { &mut k.underlay };
-                if !bg.image.is_empty() {
+                if i % 6 != 5 && self.movies.contains_key(&bg.image) {
+                    k.layer = Some((bg.image.clone(), i, 0));
+                } else if !bg.image.is_empty() {
                     *dest = format!("{}-{i}", bg.image);
                 } else if bg.color != [0; 3] {
                     *dest = format!(
