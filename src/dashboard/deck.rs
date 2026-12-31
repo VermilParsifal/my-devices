@@ -19,6 +19,7 @@ mod osd;
 mod profiles;
 mod render;
 mod stats;
+mod vram;
 mod worker;
 use profiles::*;
 use worker::Request;

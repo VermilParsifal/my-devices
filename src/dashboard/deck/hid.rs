@@ -15,6 +15,8 @@ use windows_sys::Win32::{
 };
 
 pub(super) const STRIP_EDGES: [u16; 5] = [0, 101, 203, 304, 406];
+// Keep the upper portrait area intact, and align internal cuts to JPEG blocks.
+pub(super) const GIF_EDGES: [u16; 6] = [0, 64, 160, 256, 336, 406];
 const KEYS: [u8; 18] = [
     13, 10, 7, 4, 1, 16, 14, 11, 8, 5, 2, 17, 15, 12, 9, 6, 3, 18,
 ];
@@ -145,6 +147,7 @@ impl Pad {
                 return Err(io::Error::other("Другая ревизия AKP153R"));
             }
             let mut version = String::new();
+            let mut osd = None;
             if custom {
                 let mut feature = [0u8; 32];
                 feature[0] = 3;
@@ -154,6 +157,7 @@ impl Pad {
                     return Err(io::Error::other("OSD1 недоступен"));
                 }
                 version = osd::version(&feature)?;
+                osd = Some(osd::State::from_feature(&feature));
             }
             let event = CreateEventW(null(), 1, 0, null());
             if event.is_null() {
@@ -162,7 +166,7 @@ impl Pad {
             let mut pad = Self {
                 version,
                 edges: Default::default(),
-                osd: custom.then(osd::State::default),
+                osd,
                 writer,
                 reader,
                 event,
@@ -202,17 +206,25 @@ impl Pad {
         }
         Ok(())
     }
+    pub fn osd_batch(&mut self, mut data: Vec<u8>, present: bool) -> io::Result<u64> {
+        let state = self
+            .osd
+            .as_mut()
+            .filter(|s| s.cache_supported)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        if present {
+            state.append_fence(&mut data);
+        }
+        osd::send(&mut self.writer, &data)?;
+        Ok(data.len().div_ceil(1021) as u64)
+    }
     pub fn cmd(&mut self, cmd: &[u8]) -> io::Result<()> {
         if let Some(state) = &mut self.osd {
             return match cmd {
                 [b'L', b'I', b'G', 0, 0, n] => osd::send(&mut self.writer, &[8, *n]),
                 b"STP" => {
-                    state.fence = state.fence.wrapping_add(1);
-                    state.deadline.get_or_insert_with(|| {
-                        std::time::Instant::now() + std::time::Duration::from_secs(3)
-                    });
-                    let mut data = vec![9];
-                    data.extend(state.fence.to_le_bytes());
+                    let mut data = Vec::new();
+                    state.append_fence(&mut data);
                     osd::send(&mut self.writer, &data)
                 }
                 b"HAN" | b"CONNECT" => Ok(()),

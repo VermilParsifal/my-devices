@@ -53,6 +53,7 @@ pub fn blit(i: usize, img: &RgbImage, joined: bool) -> Vec<u8> {
 }
 #[derive(Default)]
 pub struct State {
+    pub cache_supported: bool,
     held: u16,
     pub released: u32,
     pending: u16,
@@ -61,6 +62,23 @@ pub struct State {
     pub fence: u32,
 }
 impl State {
+    pub fn from_feature(feature: &[u8; 32]) -> Self {
+        // Version 1.0.0 has the verified SDRAM layout and VSYNC capability.
+        Self {
+            cache_supported: feature[6..9] == [1, 0, 0]
+                && feature[15] == 16
+                && feature[17] & 4 != 0,
+            ..Default::default()
+        }
+    }
+
+    pub fn append_fence(&mut self, data: &mut Vec<u8>) {
+        self.fence = self.fence.wrapping_add(1);
+        self.deadline
+            .get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_secs(3));
+        data.push(9);
+        data.extend(self.fence.to_le_bytes());
+    }
     pub fn take(&mut self) -> Option<usize> {
         let k = self.pending.trailing_zeros() as usize;
         if k >= 15 {

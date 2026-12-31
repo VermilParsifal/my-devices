@@ -102,6 +102,9 @@ impl Movie {
             start: Instant::now(),
         })
     }
+    pub(super) fn len(&self) -> usize {
+        self.frames.len()
+    }
     pub fn animated(&self) -> bool {
         self.frames.len() > 1
     }

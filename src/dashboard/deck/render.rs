@@ -284,6 +284,13 @@ pub(super) fn display_on(
 pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<RgbImage> {
     strip_frame(book, pos, values, 0)
 }
+pub fn strip_edges(book: &Book, pos: Pos) -> &'static [u16] {
+    if book.movie(pos).is_some_and(|m| m.animated()) {
+        &hid::GIF_EDGES
+    } else {
+        &hid::STRIP_EDGES
+    }
+}
 pub fn strip_frame(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -> Vec<RgbImage> {
     let full = if book.movie(pos).is_some()
         || !book
@@ -301,7 +308,7 @@ pub fn strip_frame(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -
         imageops::resize(&img, 85, 406, imageops::FilterType::Triangle)
     };
     // Resize once across all seams. After rotation each row becomes native X.
-    hid::STRIP_EDGES
+    strip_edges(book, pos)
         .windows(2)
         .map(|pair| {
             let y = u32::from(pair[0]);
@@ -396,4 +403,15 @@ fn changes_stay_inside_tile() {
     assert_eq!(damage(&a, &b), Some((64, 24, 21, 16)));
     b.put_pixel(7, 0, image::Rgb([3, 1, 2]));
     assert_eq!(damage(&a, &b), Some((0, 0, 85, 32)));
+}
+
+#[test]
+fn gif_strip_aligned_and_bounded() {
+    let edges = hid::GIF_EDGES;
+    assert_eq!(edges[0], 0);
+    assert_eq!(edges.last(), Some(&406));
+    for w in edges.windows(2) {
+        assert_eq!(w[0] % 8, 0);
+        assert!((16..=102).contains(&(w[1] - w[0])));
+    }
 }

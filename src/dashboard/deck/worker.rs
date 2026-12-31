@@ -84,7 +84,7 @@ impl Client {
 #[derive(Default)]
 struct Strip {
     target: Vec<image::RgbImage>,
-    sent: [image::RgbImage; hid::STRIP_EDGES.len() - 1],
+    sent: [image::RgbImage; hid::GIF_EDGES.len() - 1],
 }
 impl Strip {
     fn next(&self) -> Option<usize> {
@@ -104,7 +104,7 @@ fn clock_only_updates_changed_segments() {
     values[11] = "12".into();
     let mut strip = Strip::default();
     strip.target = render::strip(&book, (0, 0), &values);
-    strip.sent.clone_from_slice(&strip.target);
+    strip.sent[..strip.target.len()].clone_from_slice(&strip.target);
     assert_eq!(strip.next(), None);
     values[11] = "13".into();
     strip.target = render::strip(&book, (0, 0), &values);
@@ -192,6 +192,9 @@ impl Runtime {
     fn connected(&mut self, rx: &Receiver<Request>) -> io::Result<()> {
         let mut pad = hid::Pad::connect()?;
         let custom = pad.osd.is_some();
+        let capable = pad.osd.as_ref().is_some_and(|s| s.cache_supported);
+        let mut vram = vram::Cache::default();
+        let mut was_cached = false;
         self.cache.clear();
         let mut was_joined = false;
         let version = pad.firmware();
@@ -263,7 +266,35 @@ impl Runtime {
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
                 let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
-                if sample || animated && current != frames && ready {
+                // Each upload ends with CANVAS 0. Navigation can safely discard the rest.
+                if dirty && vram.pending() {
+                    vram = Default::default();
+                }
+                let available = !vram.pending()
+                    && (!capable || pad.osd.as_ref().is_none_or(|s| s.deadline.is_none()));
+                if available && (sample || animated && current != frames && ready) {
+                    let cached = capable && animated;
+                    let side = book
+                        .movie(self.pos)
+                        .filter(|m| m.animated())
+                        .map_or(0, |m| m.len());
+                    let key_frames = book
+                        .backgrounds
+                        .get(&book.profiles[self.pos.0].pages[self.pos.1])
+                        .and_then(|bg| book.movies.get(&bg.image))
+                        .filter(|m| m.animated())
+                        .map_or(0, |m| m.len());
+                    let cached_strip = cached && side > 0;
+                    if dirty && (cached || was_cached) {
+                        vram = if cached {
+                            vram::Cache::new(side, key_frames)
+                        } else {
+                            Default::default()
+                        };
+                        sent = Default::default();
+                        self.cache.remove(&self.pos);
+                        was_cached = cached;
+                    }
                     let current = if !ready && !dirty { frames } else { current };
                     let changed = [current[0] != frames[0], current[1] != frames[1]];
                     frames = current;
@@ -288,8 +319,14 @@ impl Runtime {
                                     || dra && book.movies.contains_key(&bg.image)
                             });
                     let direct = dra && joined;
-                    let incremental = direct && was_joined;
-                    if !incremental {
+                    // BAT registers firmware press overlays. Clear old registrations
+                    // once on entry, then use DRA even for the first frame.
+                    if direct && !was_joined {
+                        for key in 1..=15 {
+                            pad.cmd(&[b'C', b'L', b'E', 0, 0, 0, key])?;
+                        }
+                    }
+                    if !direct {
                         pixels = Default::default();
                     }
                     if dirty {
@@ -366,7 +403,7 @@ impl Runtime {
                                 }
                             }
                         }
-                        if direct && i % 6 == 5 {
+                        if (direct || cached_strip) && i % 6 == 5 {
                             strip_dirty |= prev[i] != values[i];
                             continue;
                         }
@@ -391,7 +428,7 @@ impl Runtime {
                             };
                             sent[i] = encode(&render::tile(book, &fake, ""));
                         } else {
-                            if incremental {
+                            if direct {
                                 let img = image::imageops::rotate270(&render::display(
                                     book, k, &values[i], true,
                                 ));
@@ -403,6 +440,10 @@ impl Runtime {
                                         buttons.push_back((i, img));
                                     }
                                 }
+                                continue;
+                            }
+                            if cached && key_frames > 0 && i % 6 != 5 && k.layer.is_some() {
+                                vram.key(i, frames[0], &render::display(book, k, &values[i], true));
                                 continue;
                             }
                             if side_media {
@@ -423,7 +464,13 @@ impl Runtime {
                             1 + sent[i].len().div_ceil(512) as u64
                         };
                     }
-                    if count != 0 {
+                    if cached_strip && strip_dirty {
+                        vram.strip(
+                            frames[1],
+                            &media::canvas(book, self.pos, &values, frames[1]),
+                        );
+                    }
+                    if count != 0 && !vram.pending() {
                         pad.cmd(b"STP")?;
                         count += 1;
                     }
@@ -445,33 +492,34 @@ impl Runtime {
             }
             // Between complete JPEG transfers give input and navigation priority.
             let start = Instant::now();
-            let packets =
-                if let Some(i) = strip.next().filter(|_| prefer_strip || buttons.is_empty()) {
-                    prefer_strip = false;
-                    update_region(
-                        &mut pad,
-                        (35 + hid::STRIP_EDGES[i], 10),
-                        &mut strip.sent[i],
-                        &strip.target[i],
-                    )?
-                } else if let Some((i, img)) = buttons.pop_front() {
-                    prefer_strip = true;
-                    update_region(
-                        &mut pad,
-                        hid::button_origin(i).unwrap(),
-                        &mut pixels[i],
-                        &img,
-                    )?
-                } else {
-                    0
-                };
+            let packets = if let Some((data, present)) = vram.take() {
+                pad.osd_batch(data, present)?
+            } else if let Some(i) = strip.next().filter(|_| prefer_strip || buttons.is_empty()) {
+                prefer_strip = false;
+                update_region(
+                    &mut pad,
+                    (35 + render::strip_edges(book, self.pos)[i], 10),
+                    &mut strip.sent[i],
+                    &strip.target[i],
+                )?
+            } else if let Some((i, img)) = buttons.pop_front() {
+                prefer_strip = true;
+                update_region(
+                    &mut pad,
+                    hid::button_origin(i).unwrap(),
+                    &mut pixels[i],
+                    &img,
+                )?
+            } else {
+                0
+            };
             if packets != 0 {
                 let mut s = self.out.lock().unwrap();
                 s.packets += packets;
                 s.last_ms = start.elapsed().as_secs_f32() * 1000.;
             }
             let pressed = pad.read(
-                !buttons.is_empty() || strip.next().is_some(),
+                vram.pending() || !buttons.is_empty() || strip.next().is_some(),
                 !self.test && book.animated(self.pos),
             )?;
             let up = pad.releases();
