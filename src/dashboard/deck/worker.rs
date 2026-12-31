@@ -83,8 +83,8 @@ impl Client {
 }
 #[derive(Default)]
 struct Strip {
-    target: Vec<Vec<u8>>,
-    sent: [Vec<u8>; hid::STRIP_EDGES.len() - 1],
+    target: Vec<image::RgbImage>,
+    sent: [image::RgbImage; hid::STRIP_EDGES.len() - 1],
 }
 impl Strip {
     fn next(&self) -> Option<usize> {
@@ -110,13 +110,31 @@ fn clock_only_updates_changed_segments() {
     strip.target = render::strip(&book, (0, 0), &values);
     let mut changes = 0;
     while let Some(i) = strip.next() {
-        assert!((2..=4).contains(&i));
+        assert_eq!(i, 1);
         strip.sent[i].clone_from(&strip.target[i]);
         changes += 1;
     }
-    assert!((1..=3).contains(&changes));
+    assert_eq!(changes, 1);
 }
 
+fn update_region(
+    pad: &mut hid::Pad,
+    (x, y): (u16, u16),
+    old: &mut image::RgbImage,
+    new: &image::RgbImage,
+) -> io::Result<u64> {
+    let Some((dx, dy, w, h)) = render::damage(old, new) else {
+        return Ok(0);
+    };
+    let jpg = if (w, h) == new.dimensions() {
+        render::jpeg(new)
+    } else {
+        render::jpeg(&image::imageops::crop_imm(new, dx, dy, w, h).to_image())
+    };
+    let n = pad.direct(x + dx as u16, y + dy as u16, w as u16, h as u16, &jpg)?;
+    old.clone_from(new);
+    Ok(n)
+}
 struct Runtime {
     out: Arc<Mutex<Status>>,
     book: Option<Arc<Book>>,
@@ -181,7 +199,9 @@ impl Runtime {
         let dra = !custom && version == "V2.293S.00.003";
         let mut strip = Strip::default();
         let mut frames = [usize::MAX; 2];
-        let mut buttons = std::collections::VecDeque::<(usize, Vec<u8>)>::new();
+        let mut buttons = std::collections::VecDeque::<(usize, image::RgbImage)>::new();
+        let mut pixels: [image::RgbImage; 18] = Default::default();
+        let mut prefer_strip = true;
         {
             let mut status = self.out.lock().unwrap();
             status.info = format!("Подключён · {version}");
@@ -207,6 +227,7 @@ impl Runtime {
                             Request::Refresh => {
                                 sent = Default::default();
                                 strip = Strip::default();
+                                pixels = Default::default();
                                 dirty = true;
                                 prev_light = 0;
                             }
@@ -243,7 +264,8 @@ impl Runtime {
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
                 let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
-                if dirty || ready && (sample || animated && current != frames) {
+                if sample || animated && current != frames && ready {
+                    let current = if !ready && !dirty { frames } else { current };
                     let changed = [current[0] != frames[0], current[1] != frames[1]];
                     frames = current;
                     let start = Instant::now();
@@ -268,6 +290,9 @@ impl Runtime {
                             });
                     let direct = dra && joined;
                     let incremental = direct && was_joined;
+                    if !incremental {
+                        pixels = Default::default();
+                    }
                     if dirty {
                         // Only completed transfers are in sent. Rebuild pending writes from the newest draft.
                         buttons.clear();
@@ -367,6 +392,20 @@ impl Runtime {
                             };
                             sent[i] = encode(&render::tile(book, &fake, ""));
                         } else {
+                            if incremental {
+                                let img = image::imageops::rotate270(&render::display(
+                                    book, k, &values[i], true,
+                                ));
+                                buttons.retain(|(index, _)| *index != i);
+                                if img != pixels[i] {
+                                    if dynamic && prev[i] != values[i] {
+                                        buttons.push_front((i, img));
+                                    } else {
+                                        buttons.push_back((i, img));
+                                    }
+                                }
+                                continue;
+                            }
                             if side_media {
                                 let full = media::canvas(book, self.pos, &values, frames[1]);
                                 cache[i] = encode(&media::preview(&full, i / 6));
@@ -374,10 +413,6 @@ impl Runtime {
                                 cache[i] = encode(&render::display(book, k, &values[i], custom))
                             }
                             if sent[i] == cache[i] {
-                                continue;
-                            }
-                            if incremental {
-                                buttons.push_back((i, cache[i].clone()));
                                 continue;
                             }
                             sent[i].clone_from(&cache[i]);
@@ -411,18 +446,26 @@ impl Runtime {
             }
             // Between complete JPEG transfers give input and navigation priority.
             let start = Instant::now();
-            let packets = if let Some((i, jpg)) = buttons.pop_front() {
-                let n = pad.direct_button(i, &jpg)?;
-                sent[i] = jpg;
-                n
-            } else if let Some(i) = strip.next() {
-                let x = hid::STRIP_EDGES[i];
-                let n = pad.direct(35 + x, 10, hid::STRIP_EDGES[i + 1] - x, &strip.target[i])?;
-                strip.sent[i].clone_from(&strip.target[i]);
-                n
-            } else {
-                0
-            };
+            let packets =
+                if let Some(i) = strip.next().filter(|_| prefer_strip || buttons.is_empty()) {
+                    prefer_strip = false;
+                    update_region(
+                        &mut pad,
+                        (35 + hid::STRIP_EDGES[i], 10),
+                        &mut strip.sent[i],
+                        &strip.target[i],
+                    )?
+                } else if let Some((i, img)) = buttons.pop_front() {
+                    prefer_strip = true;
+                    update_region(
+                        &mut pad,
+                        hid::button_origin(i).unwrap(),
+                        &mut pixels[i],
+                        &img,
+                    )?
+                } else {
+                    0
+                };
             if packets != 0 {
                 let mut s = self.out.lock().unwrap();
                 s.packets += packets;

@@ -48,6 +48,7 @@ pub struct Editor {
     atlas: Option<egui::TextureHandle>,
     icons: bool,
     backgrounds: bool,
+    batch: media::Batch,
     second: bool,
     selection: u32,
     paint: [u8; 3],
@@ -108,6 +109,7 @@ impl Editor {
             atlas: None,
             icons: false,
             backgrounds: false,
+            batch: Default::default(),
             second: false,
             selection: 0,
             paint: [22, 40, 66],
@@ -953,6 +955,8 @@ impl Editor {
         if *bg != old {
             self.dirty = true;
         }
+        ui.separator();
+        self.batch.ui(ui, &mut self.book, &id, &mut self.dirty);
     }
     fn inspector(&mut self, ui: &mut Ui) {
         ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
@@ -1192,6 +1196,7 @@ impl Editor {
                 .clicked()
             {
                 self.assets.cancel();
+                self.batch = Default::default();
                 self.book = (*self.saved).clone();
                 self.textures = Default::default();
                 self.clipboard = None;

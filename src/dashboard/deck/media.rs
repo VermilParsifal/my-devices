@@ -305,3 +305,175 @@ fn crop_bounds_and_panel_coordinates() {
     }
     assert!(Movie::decode(&[6, 50, 50, 0, 0]).is_err());
 }
+
+pub(super) struct Batch {
+    pages: std::collections::BTreeSet<String>,
+    buttons: bool,
+    side: bool,
+}
+impl Default for Batch {
+    fn default() -> Self {
+        Self {
+            pages: Default::default(),
+            buttons: true,
+            side: true,
+        }
+    }
+}
+impl Batch {
+    fn copy(&self, book: &mut Book, id: &str) {
+        let source = book.backgrounds.get(id).cloned().unwrap_or_default();
+        for dest in &self.pages {
+            if dest == id || !book.pages.contains_key(dest) {
+                continue;
+            }
+            let bg = book.backgrounds.entry(dest.clone()).or_default();
+            if self.buttons {
+                bg.image.clone_from(&source.image);
+                bg.color = source.color;
+                bg.buttons_only = true;
+                bg.hide_cells = source.hide_cells;
+            }
+            if self.side {
+                bg.side.clone_from(&source.side);
+                if bg.strip.starts_with("wall-") {
+                    bg.strip.clear();
+                }
+                if source.strip.starts_with("wall-") {
+                    bg.strip.clone_from(&source.strip);
+                }
+            }
+        }
+    }
+    pub fn ui(&mut self, ui: &mut Ui, book: &mut Book, id: &str, dirty: &mut bool) {
+        ui.collapsing("На страницы…", |ui| {
+            self.pages.remove(id);
+            ui.small("Скопировать фон открытой страницы");
+            ui.horizontal_wrapped(|ui| {
+                ui.checkbox(&mut self.buttons, "Кнопок");
+                ui.checkbox(&mut self.side, "Полосы");
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Выбрать все").clicked() {
+                    self.pages.extend(
+                        book.profiles
+                            .iter()
+                            .flat_map(|p| p.pages.iter())
+                            .filter(|s| *s != id)
+                            .cloned(),
+                    );
+                }
+                if ui.button("Снять выбор").clicked() {
+                    self.pages.clear();
+                }
+            });
+            for (pi, profile) in book.profiles.iter().enumerate() {
+                let targets = || profile.pages.iter().filter(|s| *s != id);
+                if targets().next().is_none() {
+                    continue;
+                }
+                ui.push_id(pi, |ui| {
+                    let mut all = targets().all(|s| self.pages.contains(s));
+                    let count = targets().filter(|s| self.pages.contains(*s)).count();
+                    let title = format!("{} · {}", profile.name, count);
+                    let partial = count > 0 && !all;
+                    if ui
+                        .add(egui::Checkbox::new(&mut all, title).indeterminate(partial))
+                        .changed()
+                    {
+                        for page in targets() {
+                            self.select(page, all)
+                        }
+                    }
+                    ui.collapsing("Страницы", |ui| {
+                        let mut start = 0;
+                        while start < profile.pages.len() {
+                            let range = book.group((pi, start));
+                            let first = &profile.pages[start];
+                            start = range.end;
+                            ui.push_id(first, |ui| {
+                                if let Some(name) = book.groups.get(first) {
+                                    if range.len() == 1 && first == id {
+                                        ui.weak(format!("{name} •"));
+                                        return;
+                                    }
+                                    let mut selected = range
+                                        .clone()
+                                        .filter(|i| profile.pages[*i] != id)
+                                        .all(|i| self.pages.contains(&profile.pages[i]));
+                                    if ui.checkbox(&mut selected, name).changed() {
+                                        for i in range.clone() {
+                                            if profile.pages[i] != id {
+                                                self.select(&profile.pages[i], selected)
+                                            }
+                                        }
+                                    }
+                                }
+                                ui.horizontal_wrapped(|ui| {
+                                    for (n, i) in range.enumerate() {
+                                        let page = &profile.pages[i];
+                                        let selected = self.pages.contains(page);
+                                        if page == id {
+                                            ui.weak(format!("{} •", n + 1));
+                                        } else if ui
+                                            .selectable_label(selected, format!(" {} ", n + 1))
+                                            .clicked()
+                                        {
+                                            self.select(page, !selected)
+                                        }
+                                    }
+                                });
+                            });
+                        }
+                    });
+                });
+            }
+            ui.small(
+                "Назначения и виджеты сохранятся. Проверь результат перед сохранением профиля.",
+            );
+            if ui
+                .add_enabled(
+                    (self.buttons || self.side) && !self.pages.is_empty(),
+                    egui::Button::new(format!("Применить · {}", self.pages.len())),
+                )
+                .clicked()
+            {
+                self.copy(book, id);
+                self.pages.clear();
+                *dirty = true;
+            }
+        });
+    }
+    fn select(&mut self, id: &str, selected: bool) {
+        if selected {
+            self.pages.insert(id.into());
+        } else {
+            self.pages.remove(id);
+        }
+    }
+}
+#[test]
+fn batch_shares_media_without_replacing_assignments() {
+    let mut b = blank();
+    b.add(Some(0));
+    b.add(None);
+    let a = b.profiles[0].pages[1].clone();
+    let c = b.profiles[1].pages[0].clone();
+    let src = b.backgrounds.entry("0".into()).or_default();
+    src.image = "media-shared".into();
+    src.side = src.image.clone();
+    b.backgrounds.entry(a.clone()).or_default().strip = "clock".into();
+    b.pages.get_mut(&c).unwrap()[5].action = "cpu".into();
+    let mut batch = Batch::default();
+    batch.select(&a, true);
+    batch.select(&c, true);
+    batch.side = false;
+    batch.copy(&mut b, "0");
+    assert!(b.backgrounds[&a].side.is_empty());
+    batch.side = true;
+    batch.copy(&mut b, "0");
+    assert_eq!(b.backgrounds[&a].strip, "clock");
+    assert_eq!(b.backgrounds[&c].side, "media-shared");
+    assert_eq!(b.backgrounds[&a].image, "media-shared");
+    assert_eq!(b.pages[&c][5].action, "cpu");
+}

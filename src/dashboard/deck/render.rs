@@ -281,10 +281,10 @@ pub(super) fn display_on(
     img
 }
 #[cfg(test)]
-pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<Vec<u8>> {
+pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<RgbImage> {
     strip_frame(book, pos, values, 0)
 }
-pub fn strip_frame(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -> Vec<Vec<u8>> {
+pub fn strip_frame(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -> Vec<RgbImage> {
     let full = if book.movie(pos).is_some()
         || !book
             .backgrounds
@@ -305,7 +305,13 @@ pub fn strip_frame(book: &Book, pos: Pos, values: &[String; 18], frame: usize) -
         .windows(2)
         .map(|pair| {
             let y = u32::from(pair[0]);
-            encode(&imageops::crop_imm(&full, 0, y, 85, u32::from(pair[1]) - y).to_image())
+            imageops::rotate270(&*imageops::crop_imm(
+                &full,
+                0,
+                y,
+                85,
+                u32::from(pair[1]) - y,
+            ))
         })
         .collect()
 }
@@ -319,13 +325,12 @@ fn stock_strip_covers_all_406_pixels_in_row_order() {
             .insert(format!("picture-{row}"), vec![gray; 85 * 85 * 3]);
     }
     let data = strip(&book, (0, 0), &Default::default());
-    assert_eq!(data.len(), 7);
+    assert_eq!(data.len(), 3);
     let mut img = RgbImage::new(406, 85);
     let mut x = 0;
-    for (i, jpg) in data.iter().enumerate() {
-        let piece = image::load_from_memory(jpg).unwrap().to_rgb8();
-        assert_eq!(piece.dimensions(), (if i == 6 { 22 } else { 64 }, 85));
-        imageops::replace(&mut img, &piece, x, 0);
+    for (i, piece) in data.iter().enumerate() {
+        assert_eq!(piece.dimensions(), (if i == 2 { 136 } else { 135 }, 85));
+        imageops::replace(&mut img, piece, x, 0);
         x += i64::from(piece.width());
     }
     assert_eq!(x, 406);
@@ -334,9 +339,57 @@ fn stock_strip_covers_all_406_pixels_in_row_order() {
     }
 }
 pub fn encode(img: &RgbImage) -> Vec<u8> {
+    jpeg(&imageops::rotate270(img))
+}
+pub fn jpeg(img: &RgbImage) -> Vec<u8> {
     let mut bytes = vec![];
     JpegEncoder::new_with_quality(&mut bytes, 90)
-        .encode_image(&imageops::rotate270(img))
+        .encode_image(img)
         .expect("85px RGB to Vec");
     bytes
+}
+
+// Keep JPEG block boundaries fixed across frames, including the last partial block.
+pub fn damage(old: &RgbImage, new: &RgbImage) -> Option<(u32, u32, u32, u32)> {
+    let (w, h) = new.dimensions();
+    if old.dimensions() != new.dimensions() {
+        return Some((0, 0, w, h));
+    }
+    if old == new {
+        return None;
+    }
+    let (mut left, mut top, mut right, mut bottom) = (w, h, 0, 0);
+    for (i, (a, b)) in old
+        .as_raw()
+        .chunks_exact(3)
+        .zip(new.as_raw().chunks_exact(3))
+        .enumerate()
+    {
+        if a == b {
+            continue;
+        }
+        let (x, y) = (i as u32 % w, i as u32 / w);
+        left = left.min(x);
+        top = top.min(y);
+        right = right.max(x);
+        bottom = bottom.max(y);
+    }
+    left &= !7;
+    top &= !7;
+    Some((
+        left,
+        top,
+        ((right | 7) + 1).min(w) - left,
+        ((bottom | 7) + 1).min(h) - top,
+    ))
+}
+#[test]
+fn changes_stay_inside_tile() {
+    let a = RgbImage::new(85, 85);
+    assert_eq!(damage(&a, &a), None);
+    let mut b = a.clone();
+    b.put_pixel(84, 29, image::Rgb([1, 2, 3]));
+    assert_eq!(damage(&a, &b), Some((80, 24, 5, 8)));
+    b.put_pixel(7, 0, image::Rgb([3, 1, 2]));
+    assert_eq!(damage(&a, &b), Some((0, 0, 85, 32)));
 }

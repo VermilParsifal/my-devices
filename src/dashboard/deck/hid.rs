@@ -14,11 +14,11 @@ use windows_sys::Win32::{
     System::{IO::*, Threading::*},
 };
 
-pub(super) const STRIP_EDGES: [u16; 8] = [0, 64, 128, 192, 256, 320, 384, 406];
+pub(super) const STRIP_EDGES: [u16; 4] = [0, 135, 270, 406];
 const KEYS: [u8; 18] = [
     13, 10, 7, 4, 1, 16, 14, 11, 8, 5, 2, 17, 15, 12, 9, 6, 3, 18,
 ];
-fn button_origin(i: usize) -> Option<(u16, u16)> {
+pub(super) fn button_origin(i: usize) -> Option<(u16, u16)> {
     if i >= 18 || i % 6 == 5 {
         return None;
     }
@@ -194,13 +194,22 @@ impl Pad {
         self.packet(&[b"CRT\0\0", cmd])
     }
     // V2.293S.00.003 draws directly onto the visible frame. STP would erase it.
-    pub fn direct(&mut self, x: u16, y: u16, width: u16, jpg: &[u8]) -> io::Result<u64> {
+    pub fn direct(
+        &mut self,
+        x: u16,
+        y: u16,
+        width: u16,
+        height: u16,
+        jpg: &[u8],
+    ) -> io::Result<u64> {
         if self.osd.is_some()
             || jpg.is_empty()
             || width == 0
-            || width > 85
+            || width > 136
+            || height == 0
+            || height > 85
             || x > 480 - width
-            || y > 854 - 85
+            || y > 854 - height
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
@@ -210,7 +219,7 @@ impl Pad {
             &len.to_be_bytes(),
             &[1],
             &width.to_be_bytes(),
-            &85u16.to_be_bytes(),
+            &height.to_be_bytes(),
             &x.to_be_bytes(),
             &y.to_be_bytes(),
         ])?;
@@ -218,10 +227,6 @@ impl Pad {
             self.packet(&[block])?;
         }
         Ok(1 + jpg.len().div_ceil(512) as u64)
-    }
-    pub fn direct_button(&mut self, i: usize, jpg: &[u8]) -> io::Result<u64> {
-        let (x, y) = button_origin(i).ok_or(io::ErrorKind::InvalidInput)?;
-        self.direct(x, y, 85, jpg)
     }
     pub fn draw(&mut self, index: usize, jpg: &[u8]) -> io::Result<()> {
         if self.osd.is_some() {
@@ -274,7 +279,7 @@ impl Pad {
                     if drawing {
                         0
                     } else if animated {
-                        16
+                        4
                     } else {
                         80
                     },
