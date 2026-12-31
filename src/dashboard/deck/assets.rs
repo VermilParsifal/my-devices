@@ -26,7 +26,7 @@ pub(super) enum Target {
     Cells(u32),
     Page(u32),
     Side,
-    Lock,
+    Lock(media::LockTarget),
 }
 type Loaded = (Vec<Vec<u8>>, Option<Arc<media::Movie>>);
 type ImageJob = (String, Target, Receiver<Result<Loaded, String>>);
@@ -142,7 +142,7 @@ impl Target {
     fn kind(&self) -> u8 {
         match self {
             Self::Side => 1,
-            Self::Lock => 6,
+            Self::Lock(area) => area.kind(),
             Self::Page(n) => *n as u8,
             _ => 0,
         }
@@ -314,7 +314,7 @@ impl Editor {
             }
             Ok(Ok(v)) => v,
         };
-        if !matches!(target, Target::Lock) && !self.book.pages.contains_key(&page) {
+        if !matches!(target, Target::Lock(_)) && !self.book.pages.contains_key(&page) {
             return;
         }
         let mut id = format!("wall-{}", self.book.images.len());
@@ -352,7 +352,7 @@ impl Editor {
                     }
                 }
             }
-            Target::Side | Target::Page(_) | Target::Lock => {
+            Target::Side | Target::Page(_) | Target::Lock(_) => {
                 let kind = target.kind();
                 static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
                 id = format!(
@@ -365,8 +365,8 @@ impl Editor {
                 }
                 self.book.images.insert(id.clone(), data.remove(0));
                 self.book.movies.insert(id.clone(), movie.unwrap());
-                if matches!(target, Target::Lock) {
-                    self.book.lock_image = id;
+                if let Target::Lock(area) = target {
+                    self.book.set_lock_image(area, id);
                 } else {
                     let bg = self.book.backgrounds.entry(page).or_default();
                     if kind != 1 {
@@ -395,6 +395,8 @@ impl Book {
     pub(super) fn prune_media(&mut self) {
         self.movies.retain(|id, _| {
             id == &self.lock_image
+                || id == &self.lock_buttons
+                || id == &self.lock_side
                 || self
                     .backgrounds
                     .values()

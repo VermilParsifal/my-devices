@@ -18,6 +18,10 @@ pub struct Book {
     pub backgrounds: BTreeMap<String, Backdrop>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub lock_image: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock_buttons: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub lock_side: String,
 }
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Backdrop {
@@ -309,34 +313,44 @@ impl Book {
             pages: BTreeMap::from([(id.clone(), Default::default())]),
             ..Default::default()
         };
-        if let Some(movie) = self.movies.get(&self.lock_image).filter(|m| m.full_panel()) {
-            // The lock image spans both surfaces. Do not inherit cell overrides,
-            // a hidden strip or the clock from the underlying page.
-            view.movies.insert(self.lock_image.clone(), movie.clone());
-            view.backgrounds.insert(
-                id.clone(),
-                Backdrop {
-                    image: self.lock_image.clone(),
-                    side: self.lock_image.clone(),
-                    ..Default::default()
-                },
-            );
-        } else if let Some(mut bg) = self.backgrounds.get(id).cloned() {
-            if bg.strip == "clock" {
-                bg.strip.clear();
-            }
-            for name in [&bg.image, &bg.side] {
-                if let Some(movie) = self.movies.get(name) {
-                    view.movies.insert(name.clone(), movie.clone());
+        let mut bg = self.backgrounds.get(id).cloned().unwrap_or_default();
+        if bg.strip == "clock" {
+            bg.strip.clear();
+        }
+        let [buttons, side] = self.lock_sources();
+        if let Some(name) = side {
+            bg.side = name.clone();
+            bg.strip.clear();
+        }
+        if let Some(name) = buttons {
+            // Old page backgrounds can share a colour or sliced panorama
+            // with the strip. Preserve those three tiles before replacing it.
+            let mut cells = BTreeMap::new();
+            if bg.side.is_empty() && bg.strip.is_empty() {
+                view.backgrounds.insert(id.clone(), bg.clone());
+                for i in [5, 11, 17] {
+                    let image = view.visual(pos, i).image;
+                    if !image.is_empty() {
+                        cells.insert(i, image);
+                    }
                 }
             }
-            view.backgrounds.insert(id.clone(), bg);
-            // Include per-cell backgrounds and older sliced panoramas.
-            for i in 0..18 {
-                let name = view.visual(pos, i).image;
-                if let Some(data) = self.images.get(&name) {
-                    view.images.insert(name, data.clone());
-                }
+            bg.cells = cells;
+            bg.hide_cells = false;
+            bg.image = name.clone();
+            bg.buttons_only = true;
+        }
+        for name in [&bg.image, &bg.side] {
+            if let Some(movie) = self.movies.get(name) {
+                view.movies.insert(name.clone(), movie.clone());
+            }
+        }
+        view.backgrounds.insert(id.clone(), bg);
+        // Include per-cell backgrounds and older sliced panoramas.
+        for i in 0..18 {
+            let name = view.visual(pos, i).image;
+            if let Some(data) = self.images.get(&name) {
+                view.images.insert(name, data.clone());
             }
         }
         view

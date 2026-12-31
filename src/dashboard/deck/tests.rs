@@ -720,23 +720,21 @@ fn addon_catalog_and_shortcuts() {
         assert!(stats::dynamic(a));
     }
 }
-#[test]
-fn lock_background_is_global_and_survives_asset_cleanup_and_reload() {
-    let mut ed = offline_editor();
-    ed.book.add(None);
-    let bg = ed.book.backgrounds.entry("0".into()).or_default();
-    bg.strip = "clock".into();
-    bg.cells.insert(0, "colorff0000".into());
-    ed.book.backgrounds.entry("1".into()).or_default().strip = "hidden".into();
-    let before = ed.book.backgrounds.clone();
+fn load_lock_gif(ed: &mut Editor, area: media::LockTarget) {
+    ed.dirty = false;
     let ctx = Context::default();
     let mut gif = Some(media::demo(6)[4..].to_vec());
     let start = Instant::now();
     while start.elapsed() < Duration::from_secs(8) {
         let mut out = ctx.run_ui(Default::default(), |ui| {
             if let Some(bytes) = gif.take() {
-                ed.assets
-                    .apply(ui, String::new(), assets::Target::Lock, bytes, [50, 50, 0]);
+                ed.assets.apply(
+                    ui,
+                    String::new(),
+                    assets::Target::Lock(area),
+                    bytes,
+                    [50, 50, 0],
+                );
                 ed.pos = (1, 0);
             }
             ed.poll_assets(ui);
@@ -748,6 +746,18 @@ fn lock_background_is_global_and_survives_asset_cleanup_and_reload() {
         std::thread::sleep(Duration::from_millis(10));
     }
     assert!(ed.dirty, "{}", ed.message);
+}
+
+#[test]
+fn lock_background_is_global_and_survives_asset_cleanup_and_reload() {
+    let mut ed = offline_editor();
+    ed.book.add(None);
+    let bg = ed.book.backgrounds.entry("0".into()).or_default();
+    bg.strip = "clock".into();
+    bg.cells.insert(0, "colorff0000".into());
+    ed.book.backgrounds.entry("1".into()).or_default().strip = "hidden".into();
+    let before = ed.book.backgrounds.clone();
+    load_lock_gif(&mut ed, media::LockTarget::Panel);
     assert!(ed.book.backgrounds == before);
     let id = ed.book.lock_image.clone();
     assert!(ed.book.movies[&id].animated());
@@ -778,6 +788,72 @@ fn lock_background_is_global_and_survives_asset_cleanup_and_reload() {
         loaded.background_only((0, 0)).visual((0, 0), 0).image,
         "colorff0000"
     );
+}
+
+#[test]
+fn separate_lock_gifs_survive_save_reset_and_panorama_replacement() {
+    use media::LockTarget::*;
+    let mut ed = offline_editor();
+    ed.book.add(None);
+    load_lock_gif(&mut ed, Panel);
+    let panel = ed.book.lock_image.clone();
+    load_lock_gif(&mut ed, Side);
+    let side = ed.book.lock_side.clone();
+    assert_eq!(ed.book.lock_sources(), [Some(&panel), Some(&side)]);
+    load_lock_gif(&mut ed, Buttons);
+    let buttons = ed.book.lock_buttons.clone();
+    let mut book: Book =
+        serde_json::from_slice(&serde_json::to_vec(&ed.snapshot()).unwrap()).unwrap();
+    book.prepare_media().unwrap();
+    for pos in [(0, 0), (0, 1), (1, 0)] {
+        let view = book.background_only(pos);
+        assert_eq!(view.movies.len(), 2);
+        assert!(view.keys(pos).iter().all(|k| *k == Key::default()));
+        let mut key = view.visual(pos, 16);
+        assert_eq!(key.layer, Some((buttons.clone(), 16, 0)));
+        key.layer.as_mut().unwrap().2 = 1;
+        let img = render::display(&view, &key, "", true);
+        assert_eq!(img, book.movies[&buttons].button(1, 16));
+        let strip = media::canvas(&view, pos, &Default::default(), 2);
+        assert_eq!(strip.dimensions(), (85, 406));
+        assert_ne!(strip[(0, 0)], img[(0, 0)]);
+        assert!(strip.pixels().all(|p| p == &strip[(0, 0)]));
+    }
+    book.set_lock_image(Buttons, String::new());
+    book.prune_media();
+    assert_eq!(book.lock_sources(), [Some(&panel), Some(&side)]);
+    assert!(!book.images.contains_key(&buttons));
+    book.set_lock_image(Panel, panel.clone());
+    book.prune_media();
+    assert_eq!(book.lock_sources(), [Some(&panel), Some(&panel)]);
+    assert!(!book.images.contains_key(&side));
+}
+
+#[test]
+fn independent_lock_override_preserves_unselected_page_background() {
+    use media::LockTarget::*;
+    let mut ed = offline_editor();
+    ed.book.add(None);
+    let bg = ed.book.backgrounds.entry("0".into()).or_default();
+    bg.color = [17, 34, 51];
+    bg.cells.insert(0, "colorff0000".into());
+    bg.cells.insert(11, "color00ff00".into());
+    bg.strip = "clock".into();
+    let pos = (0, 0);
+    load_lock_gif(&mut ed, Buttons);
+    let view = ed.book.background_only(pos);
+    assert!(view.visual(pos, 0).layer.is_some());
+    assert_eq!(view.visual(pos, 5).image, "color112233");
+    assert_eq!(view.visual(pos, 11).image, "color00ff00");
+    load_lock_gif(&mut ed, Side);
+    ed.book.set_lock_image(Buttons, String::new());
+    let view = ed.book.background_only(pos);
+    assert_eq!(view.visual(pos, 0).image, "colorff0000");
+    assert!(view.movie(pos).unwrap().animated());
+    assert!(view.visual(pos, 11) == Key::default());
+    ed.book.set_lock_image(Side, String::new());
+    assert!(ed.book.background_only(pos).movie(pos).is_none());
+    assert_eq!(ed.book.visual(pos, 11).action, "clock_m");
 }
 
 #[test]

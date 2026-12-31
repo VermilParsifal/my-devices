@@ -168,7 +168,61 @@ impl Movie {
         }
     }
 }
+#[derive(Clone, Copy)]
+pub(super) enum LockTarget {
+    Panel,
+    Buttons,
+    Side,
+}
+
+impl LockTarget {
+    pub(super) fn kind(self) -> u8 {
+        match self {
+            Self::Panel => 6,
+            Self::Buttons => 5,
+            Self::Side => 1,
+        }
+    }
+}
+
 impl Book {
+    pub(super) fn lock_images(&self) -> [&String; 3] {
+        [&self.lock_image, &self.lock_buttons, &self.lock_side]
+    }
+
+    pub(super) fn set_lock_image(&mut self, target: LockTarget, id: String) {
+        match target {
+            LockTarget::Panel => {
+                self.lock_image = id;
+                self.lock_buttons.clear();
+                self.lock_side.clear();
+            }
+            LockTarget::Buttons => self.lock_buttons = id,
+            LockTarget::Side => self.lock_side = id,
+        }
+    }
+
+    // Each surface can override the legacy panorama independently. A missing
+    // reference falls back to that panorama, then to the active page.
+    pub(super) fn lock_sources(&self) -> [Option<&String>; 2] {
+        let panel = self
+            .movies
+            .get(&self.lock_image)
+            .filter(|m| m.full_panel())
+            .map(|_| &self.lock_image);
+        [
+            (&self.lock_buttons, LockTarget::Buttons),
+            (&self.lock_side, LockTarget::Side),
+        ]
+        .map(|(id, area)| {
+            self.movies
+                .get(id)
+                .filter(|m| m.kind == area.kind())
+                .map(|_| id)
+                .or(panel)
+        })
+    }
+
     pub fn movie(&self, pos: Pos) -> Option<&Movie> {
         let bg = self.backgrounds.get(&self.profiles[pos.0].pages[pos.1])?;
         self.movies.get(&bg.side).map(Arc::as_ref)
@@ -202,7 +256,7 @@ impl Book {
             .backgrounds
             .values()
             .flat_map(|bg| [&bg.side, &bg.image])
-            .chain(std::iter::once(&self.lock_image));
+            .chain([&self.lock_image, &self.lock_buttons, &self.lock_side]);
         for id in sources {
             if id.starts_with("media-")
                 && !self.movies.contains_key(id)
@@ -287,38 +341,54 @@ impl Book {
 pub(super) struct LockPanel {
     pub open: bool,
     path: String,
-    preview: Option<(String, usize, egui::TextureHandle)>,
+    preview: Option<(Backdrop, [usize; 2], egui::TextureHandle)>,
 }
 
 impl LockPanel {
-    fn show_image(&mut self, ui: &mut Ui, id: &str, movie: &Movie) {
-        let frame = movie.index();
+    fn show_image(&mut self, ui: &mut Ui, book: &Book, pos: Pos) {
+        let view = book.background_only(pos);
+        let bg = &view.backgrounds[&view.profiles[pos.0].pages[pos.1]];
+        let frames = view.frames(pos);
         if self
             .preview
             .as_ref()
-            .is_none_or(|(name, n, _)| name != id || *n != frame)
+            .is_none_or(|(prev, n, _)| prev != bg || *n != frames)
         {
-            let thumb =
-                image::imageops::resize(&movie.frames[frame].1, 320, 180, FilterType::Nearest);
-            let image = egui::ColorImage::from_rgb([320, 180], thumb.as_raw());
-            if let Some((name, n, texture)) = &mut self.preview {
-                if name != id {
-                    *name = id.to_owned();
+            // Show the same crops as the device, including two independent GIF clocks.
+            let mut thumb = RgbImage::new(506, 267);
+            for i in (0..18).filter(|i| i % 6 != 5) {
+                let mut key = view.visual(pos, i);
+                if let Some((_, _, n)) = &mut key.layer {
+                    *n = frames[0];
                 }
-                *n = frame;
+                let tile = render::display(&view, &key, "", true);
+                image::imageops::replace(
+                    &mut thumb,
+                    &tile,
+                    (i % 6 * 91) as i64,
+                    (i / 6 * 91) as i64,
+                );
+            }
+            let side = canvas(&view, pos, &Default::default(), frames[1]);
+            let side = image::imageops::resize(&side, 56, 267, FilterType::Triangle);
+            image::imageops::replace(&mut thumb, &side, 450, 0);
+            let image = egui::ColorImage::from_rgb([506, 267], thumb.as_raw());
+            if let Some((prev, n, texture)) = &mut self.preview {
+                prev.clone_from(bg);
+                *n = frames;
                 texture.set(image, Default::default());
             } else {
                 let texture = ui
                     .ctx()
                     .load_texture("lock-preview", image, Default::default());
-                self.preview = Some((id.to_owned(), frame, texture));
+                self.preview = Some((bg.clone(), frames, texture));
             }
         }
         let width = ui.available_width().min(320.);
         if let Some((_, _, texture)) = &self.preview {
-            ui.image((texture.id(), vec2(width, width * 9. / 16.)));
+            ui.image((texture.id(), vec2(width, width * 267. / 506.)));
         }
-        if movie.animated() {
+        if view.animated(pos) {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -326,44 +396,40 @@ impl LockPanel {
 
 impl Editor {
     pub(super) fn lock_background(&mut self, ui: &mut Ui, page: &str) {
+        use LockTarget::*;
         ui.label(RichText::new("При блокировке Windows · Win+L").strong());
-        ui.small("Один фон на все кнопки и боковой экран во всех профилях. Нажатия отключены.");
+        ui.small("Для всех профилей. Кнопки и боковой экран можно настроить отдельно.");
         let panel = &mut self.lock_panel;
-        let id = &self.book.lock_image;
         let mut change = None;
-        if let Some(movie) = self.book.movies.get(id).filter(|m| m.full_panel()) {
-            panel.show_image(ui, id, movie);
-            if ui
-                .add_enabled(
-                    !self.assets.busy(),
-                    egui::Button::new("Вернуть фон текущей страницы"),
-                )
-                .clicked()
-            {
-                change = Some(String::new());
-            }
+        if self.book.lock_images().iter().any(|id| !id.is_empty()) {
+            panel.show_image(ui, &self.book, self.pos);
         } else {
             panel.preview = None;
-            ui.label("Сейчас используется фон открытой страницы.");
+            ui.small("Сейчас используется фон открытой страницы.");
         }
         ui.separator();
         ui.small("PNG, JPEG или GIF · до 16 МБ");
-        ui.small("Вся панель · 854 × 480 · 427∶240");
         ui.push_id("lock-image", |ui| assets::image_path(ui, &mut panel.path));
         ui.add_enabled_ui(!self.assets.busy(), |ui| {
-            let button = if panel.path.trim().is_empty() {
-                "Выбрать файл…"
-            } else {
-                "Кадрировать…"
-            };
-            if ui.button(button).clicked()
-                && let Some(path) = assets::pick_path(&mut panel.path)
-            {
-                self.assets
-                    .choose(ui, String::new(), assets::Target::Lock, path);
+            for (area, label, hint) in [
+                (Buttons, "15 кнопок…", "425 × 255 · 5∶3"),
+                (Side, "Боковой экран…", "85 × 406"),
+                (Panel, "Вся панель…", "854 × 480"),
+            ] {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button(label).clicked()
+                        && let Some(path) = assets::pick_path(&mut panel.path)
+                    {
+                        self.assets
+                            .choose(ui, String::new(), assets::Target::Lock(area), path);
+                    }
+                    ui.small(hint);
+                });
             }
             if let Some(bg) = self.book.backgrounds.get(page)
-                && &bg.image != id
+                && (bg.image != self.book.lock_image
+                    || !self.book.lock_buttons.is_empty()
+                    || !self.book.lock_side.is_empty())
                 && self
                     .book
                     .movies
@@ -371,16 +437,34 @@ impl Editor {
                     .is_some_and(|m| m.full_panel())
                 && ui.button("Взять панораму этой страницы").clicked()
             {
-                change = Some(bg.image.clone());
+                change = Some((Panel, bg.image.clone()));
+            }
+            if !self.book.lock_buttons.is_empty() || !self.book.lock_side.is_empty() {
+                ui.small("«Вся панель» заменит оба отдельных фона.");
+                ui.horizontal_wrapped(|ui| {
+                    if !self.book.lock_buttons.is_empty() && ui.button("Сбросить кнопки").clicked()
+                    {
+                        change = Some((Buttons, String::new()));
+                    }
+                    if !self.book.lock_side.is_empty() && ui.button("Сбросить экран").clicked()
+                    {
+                        change = Some((Side, String::new()));
+                    }
+                });
+            }
+            if self.book.lock_images().iter().any(|id| !id.is_empty())
+                && ui.button("Вернуть фон текущей страницы").clicked()
+            {
+                change = Some((Panel, String::new()));
             }
         });
-        if let Some(image) = change {
-            self.book.lock_image = image;
+        if let Some((area, image)) = change {
+            self.book.set_lock_image(area, image);
             self.book.prune_media();
             self.dirty = true;
             self.message.clear();
         }
-        ui.small("После выбора нажми «Сохранить профиль», чтобы оставить фон после перезапуска.");
+        ui.small("Нажми «Сохранить профиль», чтобы оставить фон после перезапуска.");
     }
 }
 

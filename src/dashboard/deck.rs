@@ -149,7 +149,7 @@ impl Editor {
     fn snapshot(&self) -> Book {
         let mut b = self.book.clone();
         b.images.retain(|id, _| {
-            id == &b.lock_image
+            self.book.lock_images().contains(&id)
                 || b.pages
                     .values()
                     .flatten()
@@ -1273,7 +1273,7 @@ impl Editor {
         }
         if self.preview.pages != self.book.pages
             || self.preview.backgrounds != self.book.backgrounds
-            || self.preview.lock_image != self.book.lock_image
+            || self.preview.lock_images() != self.book.lock_images()
             || self.preview.profiles.len() != self.book.profiles.len()
         {
             self.preview = Arc::new(self.book.clone());
