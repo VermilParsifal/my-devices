@@ -178,12 +178,13 @@ impl Book {
         }
         Ok(())
     }
-    pub fn load() -> Result<Self, String> {
+    pub fn load(on_bindings: impl FnOnce(&Book)) -> Result<Self, String> {
         let mut b: Self =
             serde_json::from_slice(&fs::read(dir().join("profiles.json")).map_err(err)?)
                 .map_err(err)?;
         b.validate()?;
         b.merge_import();
+        on_bindings(&b);
         b.prepare_media()?;
         audio::remember(&mut b);
 

@@ -70,6 +70,9 @@ opt-level = 2
 [profile.dev.package.image]
 opt-level = 3
 
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+
 [profile.dev.package.gif]
 opt-level = 3
 

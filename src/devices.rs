@@ -44,6 +44,7 @@ pub struct Device {
 
 enum Detection {
     Akko,
+    Ajazz,
     Usb(&'static str),
     Pnp(&'static str),
     Gamepad,
@@ -93,7 +94,7 @@ pub const DEVICES: &[Device] = &[
         category: "Макропад",
         detail: "15 кнопок · Боковой экран",
         kind: Kind::Deck,
-        detect: Detection::Usb("0300&PID_1020"),
+        detect: Detection::Ajazz,
     },
     Device {
         name: "Razer Kiyo",
@@ -328,6 +329,13 @@ fn scan_ids(ids: Option<Vec<String>>) -> Vec<Presence> {
                     }
                     cable
                 }
+                // OSD1 shares its VID/PID with unrelated development boards.
+                Detection::Ajazz => ids.as_ref().map(|ids| {
+                    ids.iter().any(|id| {
+                        id.starts_with(r"USB\VID_0300&PID_1020\")
+                            || id == r"USB\VID_1209&PID_0001\OSD153R00001"
+                    })
+                }),
                 Detection::Usb(id) => matches_prefix(&ids, &format!("USB\\VID_{id}")),
                 Detection::Pnp(id) => matches_prefix(&ids, id),
                 Detection::Gamepad => return gamepad(&ids),
@@ -439,6 +447,28 @@ pub fn from_wide(data: &[u16]) -> String {
 }
 
 #[test]
+fn ajazz_detects_both_firmwares_and_excludes_shared_pid() {
+    let i = DEVICES
+        .iter()
+        .position(|d| matches!(d.kind, Kind::Deck))
+        .unwrap();
+    let detect = |id: &str| scan_ids(Some(vec![id.to_owned()]))[i];
+    assert!(matches!(
+        detect(r"USB\VID_0300&PID_1020\PORT"),
+        Presence::Connected
+    ));
+    assert!(matches!(
+        detect(r"USB\VID_1209&PID_0001\OSD153R00001"),
+        Presence::Connected
+    ));
+    assert!(matches!(
+        detect(r"USB\VID_1209&PID_0001\OTHER"),
+        Presence::Absent
+    ));
+    assert!(matches!(scan_ids(None)[i], Presence::Unknown));
+}
+
+#[test]
 fn peripheral_detection_ignores_port_suffix() {
     for port in ["7&123&0&1", "9&OTHER&0&4"] {
         for (pid, state) in [
@@ -462,7 +492,7 @@ fn peripheral_detection_ignores_port_suffix() {
             for (i, dev) in DEVICES.iter().enumerate() {
                 match dev.detect {
                     Detection::Akko => assert!(matches!(found[i], Presence::Receiver)),
-                    Detection::Usb(_) => {
+                    Detection::Usb(_) | Detection::Ajazz => {
                         assert!(matches!(found[i], Presence::Connected), "{}", dev.name)
                     }
                     Detection::Gamepad => {
@@ -478,7 +508,10 @@ fn peripheral_detection_ignores_port_suffix() {
 #[ignore = "requires the user's USB peripherals"]
 fn live_ports() {
     for (d, p) in DEVICES.iter().zip(scan()) {
-        if matches!(d.detect, Detection::Usb(_) | Detection::Gamepad) {
+        if matches!(
+            d.detect,
+            Detection::Usb(_) | Detection::Ajazz | Detection::Gamepad
+        ) {
             println!(
                 "{}: {}",
                 d.name,

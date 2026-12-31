@@ -21,6 +21,7 @@ pub struct Status {
 }
 pub enum Request {
     Shutdown,
+    Prepare(Box<[Key; 18]>),
     Apply(Arc<Book>, Pos),
     Page(Pos),
     Light(u8),
@@ -55,16 +56,23 @@ impl Client {
                 cache: Default::default(),
                 light: 70,
             };
+            let mut initial = None;
             loop {
                 if w.book.is_none() {
                     let Ok(r) = rx.recv() else { return };
-                    if matches!(r, Request::Shutdown) {
-                        return;
+                    match r {
+                        Request::Shutdown => return,
+                        // Initialize Windows counters on their owning thread while
+                        // the editor decodes assets. No HID writes before Apply.
+                        Request::Prepare(keys) if hid::path().is_ok() => {
+                            initial = Some(stats::Stats::new(&keys));
+                        }
+                        Request::Refresh => initial = None,
+                        _ => w.apply(r),
                     }
-                    w.apply(r);
                     continue;
                 }
-                let err = match w.connected(&rx) {
+                let err = match w.connected(&rx, initial.take()) {
                     Ok(()) => return,
                     Err(e) => e,
                 };
@@ -227,7 +235,11 @@ impl Runtime {
             _ => {}
         }
     }
-    fn connected(&mut self, rx: &Receiver<Request>) -> io::Result<()> {
+    fn connected(
+        &mut self,
+        rx: &Receiver<Request>,
+        initial: Option<stats::Stats>,
+    ) -> io::Result<()> {
         let mut pad = hid::Pad::connect()?;
         let custom = pad.osd.is_some();
         let capable = pad.osd.as_ref().is_some_and(|s| s.cache_supported);
@@ -251,9 +263,9 @@ impl Runtime {
         let mut dirty = true;
         let mut sent: Tiles = Default::default();
         let mut prev_light = 0;
-        let mut stats = stats::Stats::default();
+        let mut stats_page = initial.as_ref().map(|_| (0, 0));
+        let mut stats = initial.unwrap_or_default();
         // Keep the previous Windows counter query on this same worker.
-        let mut stats_page = None;
         let mut previous_stats = None;
         let mut alive = Instant::now();
         let mut tick = Instant::now();

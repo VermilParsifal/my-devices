@@ -81,7 +81,12 @@ impl Editor {
         let client = worker::Client::start(mic);
         let mut message = String::new();
         let book = if dir().join("profiles.json").exists() {
-            Book::load().unwrap_or_else(|e| {
+            Book::load(|book| {
+                let keys = std::array::from_fn(|i| book.visual((0, 0), i));
+                let _ = client.tx.send(Request::Prepare(Box::new(keys)));
+            })
+            .unwrap_or_else(|e| {
+                let _ = client.tx.send(Request::Refresh);
                 message = e;
                 blank()
             })

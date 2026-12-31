@@ -50,10 +50,6 @@ impl Movie {
         }
         let mut frames = Vec::new();
         let mut duration = 0;
-        let mut push = |img: DynamicImage, ms: u64| {
-            duration += ms.max(20);
-            frames.push((duration, crop(img, kind, params).into_rgb8()));
-        };
         if bytes.starts_with(b"GIF") {
             use image::ImageDecoder;
             let mut gif = image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(err)?;
@@ -64,23 +60,59 @@ impl Movie {
             limits.max_image_width = Some(4096);
             limits.max_image_height = Some(4096);
             gif.set_limits(limits).map_err(err)?;
-            for (i, f) in gif.into_frames().enumerate() {
-                if i >= 240
-                    || (i + 1) as u64 * u64::from(size(kind).0 * size(kind).1) > 32_000_000
-                    || (i + 1) as u64 * pixels > 120_000_000
-                {
-                    return Err(
+            // GIF disposal is sequential. Resize only completed RGBA frames
+            // in parallel, with at most 16 MiB extra source buffers in flight.
+            let workers = std::thread::available_parallelism()
+                .map_or(1, usize::from)
+                .min(4)
+                .min((4_194_304 / pixels.max(1)) as usize);
+            let workers = if kind == 6 && workers > 1 { workers } else { 0 };
+            std::thread::scope(|scope| -> Result<(), String> {
+                let pool: Vec<_> = (0..workers)
+                    .map(|_| {
+                        let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, DynamicImage)>(0);
+                        (
+                            tx,
+                            scope.spawn(move || {
+                                rx.into_iter()
+                                    .map(|(i, img)| (i, crop(img, kind, params).into_rgb8()))
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                    })
+                    .collect();
+                for (i, f) in gif.into_frames().enumerate() {
+                    if i >= 240
+                        || (i + 1) as u64 * u64::from(size(kind).0 * size(kind).1) > 32_000_000
+                        || (i + 1) as u64 * pixels > 120_000_000
+                    {
+                        return Err(
                         "GIF слишком большой. До 240 кадров, 120 Мп исходных и 32 Мп после обрезки"
                             .into(),
                     );
+                    }
+                    let f = f.map_err(err)?;
+                    let (n, d) = f.delay().numer_denom_ms();
+                    duration += u64::from(n / d.max(1)).max(20);
+                    let img = DynamicImage::ImageRgba8(f.into_buffer());
+                    if pool.is_empty() {
+                        frames.push((duration, crop(img, kind, params).into_rgb8()));
+                    } else {
+                        frames.push((duration, RgbImage::default()));
+                        pool[i % workers]
+                            .0
+                            .send((i, img))
+                            .map_err(|_| "Ошибка обработки GIF")?;
+                    }
                 }
-                let f = f.map_err(err)?;
-                let (n, d) = f.delay().numer_denom_ms();
-                push(
-                    DynamicImage::ImageRgba8(f.into_buffer()),
-                    u64::from(n / d.max(1)),
-                );
-            }
+                for (tx, job) in pool {
+                    drop(tx);
+                    for (i, img) in job.join().map_err(|_| "Ошибка обработки GIF")? {
+                        frames[i].1 = img;
+                    }
+                }
+                Ok(())
+            })?;
         } else {
             let mut r = image::ImageReader::new(Cursor::new(bytes))
                 .with_guessed_format()
@@ -90,7 +122,11 @@ impl Movie {
             limits.max_image_width = Some(8192);
             limits.max_image_height = Some(8192);
             r.limits(limits);
-            push(r.decode().map_err(err)?, 1000);
+            duration = 1000;
+            frames.push((
+                duration,
+                crop(r.decode().map_err(err)?, kind, params).into_rgb8(),
+            ));
         }
         if frames.is_empty() {
             return Err("В GIF нет кадров".into());
@@ -297,6 +333,21 @@ fn independent_animated_layers_survive_profile_reload() {
     );
     assert_eq!(book.keys((0, 0))[5].action, "cpu");
 }
+#[test]
+fn full_panel_decode_preserves_order_delays_and_pixels() {
+    let data = demo(6);
+    let movie = Movie::decode(&data).unwrap();
+    let source = image::codecs::gif::GifDecoder::new(Cursor::new(&data[4..])).unwrap();
+    assert_eq!(movie.frames.len(), 3);
+    assert_eq!(movie.duration, 3600);
+    for (i, frame) in source.into_frames().enumerate() {
+        let rgba = DynamicImage::ImageRgba8(frame.unwrap().into_buffer());
+        assert_eq!(movie.frames[i].0, (i + 1) as u64 * 1200);
+        assert_eq!(movie.frames[i].1, crop(rgba, 6, [50, 50, 0]).into_rgb8());
+    }
+    assert!(Movie::decode(&data[..data.len() / 2]).is_err());
+}
+
 #[test]
 fn crop_bounds_and_panel_coordinates() {
     assert_eq!(rect((100, 50), 0, [100, 0, 0]), (50, 0, 50, 50));

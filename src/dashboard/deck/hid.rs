@@ -33,7 +33,7 @@ fn input(packet: &[u8]) -> Option<usize> {
     let key = *packet.get(10)?;
     KEYS.iter().position(|&x| x == key).filter(|k| k % 6 != 5)
 }
-fn path() -> io::Result<String> {
+pub(super) fn path() -> io::Result<String> {
     unsafe {
         let mut guid = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
