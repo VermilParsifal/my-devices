@@ -1,7 +1,15 @@
 use super::*;
 use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
+pub fn now() -> SYSTEMTIME {
+    unsafe {
+        let mut t = std::mem::zeroed();
+        GetLocalTime(&mut t);
+        t
+    }
+}
 use windows_sys::Win32::System::{Performance::*, SystemInformation::*};
-const COUNTERS: [(&str, &str); 4] = [
+const COUNTERS: [(&str, &str); 6] = [
     ("cpu", r"\Processor(_Total)\% Processor Time"),
     (
         "Cpu_Clock",
@@ -12,14 +20,19 @@ const COUNTERS: [(&str, &str); 4] = [
         "Gpu_Core_Utility",
         r"\GPU Engine(*engtype_3D)\Utilization Percentage",
     ),
+    ("rx", r"\Network Interface(*)\Bytes Received/sec"),
+    ("tx", r"\Network Interface(*)\Bytes Sent/sec"),
 ];
 pub fn dynamic(a: &str) -> bool {
-    matches!(a, "time" | "memory" | "mic") || COUNTERS.iter().any(|v| v.0 == a)
+    matches!(
+        a,
+        "clock_h" | "clock_m" | "uptime" | "date" | "free_ram" | "time" | "memory" | "mic"
+    ) || COUNTERS.iter().any(|v| v.0 == a)
 }
 #[derive(Default)]
 pub struct Stats {
     query: isize,
-    counters: [isize; 4],
+    counters: [isize; COUNTERS.len()],
 }
 impl Drop for Stats {
     fn drop(&mut self) {
@@ -89,17 +102,28 @@ impl Stats {
             Some(values.sum())
         }
     }
-    pub fn value(&self, a: &str, mic: &microphone::Client) -> String {
+    pub fn value(&self, a: &str, mic: &microphone::Client, t: &SYSTEMTIME) -> String {
         let value = match a {
-            "time" => unsafe {
-                let mut t = std::mem::zeroed();
-                GetLocalTime(&mut t);
-                Some(format!("{:02}:{:02}", t.wHour, t.wMinute))
-            },
-            "memory" => unsafe {
+            "time" => Some(format!("{:02}:{:02}", t.wHour, t.wMinute)),
+            "clock_h" => Some(format!("{:02}", t.wHour)),
+            "clock_m" => Some(format!("{:02}", t.wMinute)),
+            "date" => Some(format!("{:02}.{:02}", t.wDay, t.wMonth)),
+            "uptime" => {
+                let minutes = unsafe { GetTickCount64() } / 60000;
+                Some(format!("{}:{:02}", minutes / 60, minutes % 60))
+            }
+            "rx" => self.read(4).map(|n| format!("{:.1}", n / 1e6)),
+            "tx" => self.read(5).map(|n| format!("{:.1}", n / 1e6)),
+            "memory" | "free_ram" => unsafe {
                 let mut m: MEMORYSTATUSEX = std::mem::zeroed();
                 m.dwLength = std::mem::size_of_val(&m) as _;
-                (GlobalMemoryStatusEx(&mut m) != 0).then(|| format!("{}%", m.dwMemoryLoad))
+                (GlobalMemoryStatusEx(&mut m) != 0).then(|| {
+                    if a == "free_ram" {
+                        format!("{:.1}", m.ullAvailPhys as f64 / 1073741824.)
+                    } else {
+                        format!("{}%", m.dwMemoryLoad)
+                    }
+                })
             },
             "cpu" => self.read(0).map(|n| format!("{n:.0}%")),
             "Cpu_Clock" => self.read(1).map(|n| format!("{:.2}", n / 1000.)),

@@ -54,6 +54,11 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("Gpu_Core_Utility", "GPU"),
     ("NetWork", "Сеть"),
     ("time", "Часы"),
+    ("date", "Дата"),
+    ("uptime", "Время работы ПК"),
+    ("free_ram", "Свободная RAM"),
+    ("rx", "Приём"),
+    ("tx", "Отдача"),
     ("play", "Пуск / пауза"),
     ("prev", "Предыдущий трек"),
     ("skip", "Следующий трек"),
@@ -137,6 +142,13 @@ impl Book {
         let id = &self.profiles[pos.0].pages[pos.1];
         if let Some(bg) = self.backgrounds.get(id) {
             if i % 6 == 5 && !bg.strip.is_empty() {
+                if bg.strip == "clock" {
+                    return Key {
+                        action: ["clock_h", "clock_m", "date"][i / 6].into(),
+                        image: format!("clock-{}", i / 6),
+                        ..Default::default()
+                    };
+                }
                 return Key {
                     image: format!("{}-{}", bg.strip, i / 6),
                     ..Default::default()

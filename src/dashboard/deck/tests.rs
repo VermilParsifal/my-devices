@@ -163,6 +163,7 @@ fn editor_fits_dashboard() {
     for width in [600., 896., 920., 1104., 1440.] {
         for (idx, design) in [(0, false), (1, false), (5, false), (5, true)] {
             editor.idx = idx;
+            editor.widgets = idx % 6 == 5;
             editor.design = design;
             let input = egui::RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
@@ -202,14 +203,179 @@ fn editor_fits_dashboard() {
             let brightness = label("Яркость");
             let settings = label("Назначение");
             let save = label("Сохранить и применить");
-            assert!(pages.y > profile.y && brightness.y > pages.y + 175.);
-            if width >= 920. {
-                assert!(settings.x > width * 0.5 && settings.y < pages.y);
-                assert!(save.y < 760.);
-            } else {
-                assert!(settings.y > brightness.y);
-            }
-            assert!(save.y > brightness.y && save.y > settings.y);
+            let library = label("Библиотека");
+            assert!(library.x > width * 0.55 && library.y < pages.y);
+            assert!(pages.y > profile.y + 100. && brightness.y > pages.y);
+            assert!(settings.y > save.y && save.y > brightness.y && settings.x < width * 0.5);
         }
     }
+}
+
+fn offline_editor() -> Editor {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mut b = blank();
+    b.add(Some(0));
+    let ks = b.pages.get_mut("0").unwrap();
+    ks[0] = Key {
+        action: "hotkey".into(),
+        value: "Insert".into(),
+        image: "speaker".into(),
+        ..Default::default()
+    };
+    ks[5].action = "cpu".into();
+    ks[11].action = "rx".into();
+    Editor::with_book(
+        worker::Client::start(microphone::Client::new(tx)),
+        b,
+        "offline".into(),
+    )
+}
+
+#[test]
+fn drag_slots_and_reject_invalid_swaps() {
+    let mut e = offline_editor();
+    let pos = e.pos;
+    let ctx = Context::default();
+    let start = pos2(40., 40.);
+    let end = pos2(128., 40.);
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Default::default(),
+    };
+    use egui::Event::PointerMoved as mv;
+    for events in [
+        vec![mv(start)],
+        vec![press(start, true)],
+        vec![mv(pos2(65., 40.))],
+        vec![mv(end)],
+        vec![press(end, false)],
+    ] {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(540., 300.))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| e.tiles(ui, &Default::default()));
+        out.textures_delta.clear();
+    }
+    assert!(e.book.keys(pos)[0] == Key::default());
+    assert_eq!(e.book.keys(pos)[1].value, "Insert");
+    assert_eq!(e.book.keys(pos)[1].image, "speaker");
+    e.place(Drag::Slot(pos, 5), 11);
+    assert_eq!(e.book.keys(pos)[5].action, "rx");
+    assert_eq!(e.book.keys(pos)[11].action, "cpu");
+    assert!(!e.can_drop(Drag::Slot(pos, 1), 5));
+    assert!(!e.can_drop(Drag::Slot(pos, 5), 1));
+    e.place(Drag::Slot(pos, 5), 0);
+    assert_eq!(e.book.keys(pos)[0].action, "rx");
+    assert!(e.book.keys(pos)[5] == Key::default());
+    e.place(Drag::Action("date"), 5);
+    assert_eq!(e.book.keys(pos)[5].action, "date");
+}
+
+#[test]
+fn shortcuts_across_hardware_navigation_preserve_draft() {
+    let mut e = offline_editor();
+    let ctx = Context::default();
+    let frame = |e: &mut Editor, events| {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1050., 900.))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            e.show(ui);
+        });
+        out.textures_delta.clear();
+    };
+    frame(&mut e, vec![egui::Event::Copy]);
+    e.place(Drag::Action("time"), 2);
+    {
+        let mut status = e.client.status.lock().unwrap();
+        status.navigation += 1;
+        status.pos = (0, 1);
+    }
+    frame(&mut e, vec![]);
+    assert_eq!(e.pos, (0, 1));
+    assert!(e.dirty);
+    assert_eq!(e.book.keys((0, 0))[2].action, "time");
+    frame(&mut e, vec![egui::Event::Paste("AJAZZ · 1".into())]);
+    assert!(e.book.keys(e.pos)[2] == e.book.keys((0, 0))[0]);
+    frame(
+        &mut e,
+        vec![egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    );
+    assert!(e.book.keys(e.pos)[2] == Key::default());
+}
+
+#[test]
+fn single_clock_strip_preserves_three_underlying_slots() {
+    let mut e = offline_editor();
+    e.book.backgrounds.entry("0".into()).or_default().strip = "clock".into();
+    let b: Book = serde_json::from_slice(&serde_json::to_vec(&e.book).unwrap()).unwrap();
+    for (i, a) in [(5, "clock_h"), (11, "clock_m"), (17, "date")] {
+        assert!(e.covered(i));
+        assert!(!e.can_drop(Drag::Action("memory"), i));
+        let key = b.visual(e.pos, i);
+        assert_eq!(key.action, a);
+        assert!(stats::dynamic(a));
+        assert_ne!(render::tile(&b, &key, "12").get_pixel(0, 0).0, [0; 3]);
+    }
+    assert_eq!(b.keys(e.pos)[5].action, "cpu");
+    assert_eq!(b.keys(e.pos)[11].action, "rx");
+}
+
+#[test]
+fn editing_text_keeps_slot_intact() {
+    let ctx = Context::default();
+    let mut editor = offline_editor();
+    let mut text = String::from("hello");
+    for events in [
+        vec![],
+        vec![egui::Event::Key {
+            key: egui::Key::Delete,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        }],
+    ] {
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                editor.shortcuts(ui);
+                ui.text_edit_singleline(&mut text).request_focus();
+            },
+        );
+        out.textures_delta.clear();
+    }
+    assert!(!editor.dirty);
+    assert_eq!(editor.book.keys(editor.pos)[0].value, "Insert");
+}
+#[test]
+fn clock_and_memory_values() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let mic = microphone::Client::new(tx);
+    let stats = stats::Stats::default();
+    let mut t = stats::now();
+    t.wHour = 1;
+    t.wMinute = 8;
+    t.wDay = 5;
+    t.wMonth = 9;
+    for (id, want) in [("clock_h", "01"), ("clock_m", "08"), ("date", "05.09")] {
+        assert_eq!(stats.value(id, &mic, &t), want);
+    }
+    assert!(stats.value("free_ram", &mic, &t).parse::<f64>().is_ok());
+    assert!(stats.value("uptime", &mic, &t).contains(':'));
 }

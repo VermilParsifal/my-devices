@@ -172,13 +172,14 @@ impl Runtime {
                         stats = if self.test {
                             Default::default()
                         } else {
-                            stats::Stats::new(keys)
+                            stats::Stats::new(&std::array::from_fn(|i| book.visual(self.pos, i)))
                         };
                         if self.cache.len() > 32 {
                             self.cache.clear()
                         }
                     }
                     stats.sample();
+                    let now = stats::now();
                     let mut values: [String; 18] = Default::default();
                     let mut count = 0;
                     let cache = self.cache.entry(self.pos).or_default();
@@ -187,7 +188,7 @@ impl Runtime {
                         let k = &book.visual(self.pos, i);
                         let dynamic = stats::dynamic(&k.action);
                         if !self.test && dynamic {
-                            values[i] = stats.value(&k.action, &self.mic)
+                            values[i] = stats.value(&k.action, &self.mic, &now)
                         }
                         if !dirty && (!dynamic || prev[i] == values[i]) {
                             continue;

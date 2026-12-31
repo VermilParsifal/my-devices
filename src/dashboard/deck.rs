@@ -4,6 +4,8 @@ use serde::{Deserialize, Serialize};
 use std::{fs, path::Path, sync::Arc};
 mod actions;
 mod audio;
+mod edit;
+use edit::Drag;
 mod hid;
 mod profiles;
 mod render;
@@ -35,6 +37,8 @@ pub struct Editor {
     test: bool,
     message: String,
     file: String,
+    query: String,
+    widgets: bool,
     clipboard: Option<Key>,
     textures: [Option<(Key, String, egui::TextureHandle)>; 18],
 }
@@ -78,6 +82,8 @@ impl Editor {
             test: false,
             message,
             file: String::new(),
+            query: String::new(),
+            widgets: false,
             clipboard: None,
             textures: Default::default(),
         }
@@ -115,9 +121,13 @@ impl Editor {
         }
     }
     fn tiles(&mut self, ui: &mut Ui, status: &worker::Status) {
-        let size = ((ui.available_width() - 59.) / 6.).clamp(38., 105.).floor();
+        let size = ((ui.available_width() - 59.) / 6.).clamp(30., 80.).floor();
+        let offset = ((ui.available_width() - size * 6. - 58.) * 0.5)
+            .max(0.)
+            .floor();
         let (area, _) =
             ui.allocate_exact_size(vec2(size * 6. + 58., size * 3. + 16.), Sense::hover());
+        let area = area.translate(vec2(offset, 0.));
         let strip = area.min + vec2(size * 5. + 58., 0.);
         ui.painter().rect_filled(
             Rect::from_min_size(strip, vec2(size, size * 3. + 16.)),
@@ -139,7 +149,15 @@ impl Editor {
                     },
                     y as f32 * (size + 8.),
                 );
-            let rect = Rect::from_min_size(min, Vec2::splat(size));
+            let rect = if self.covered(i) && !self.test {
+                let h = size * 3. + 16.;
+                Rect::from_min_max(
+                    strip + vec2(0., (h * y as f32 / 3.).round()),
+                    strip + vec2(size, (h * (y + 1) as f32 / 3.).round()),
+                )
+            } else {
+                Rect::from_min_size(min, Vec2::splat(size))
+            };
             let r = ui
                 .interact(
                     rect,
@@ -147,15 +165,20 @@ impl Editor {
                     Sense::click_and_drag(),
                 )
                 .on_hover_cursor(egui::CursorIcon::PointingHand)
-                .on_hover_text(format!("{}  ·  {}", test_label(i), k.label()));
-            if !side && r.drag_started() {
-                r.dnd_set_drag_payload(i);
+                .on_hover_text(if self.covered(i) {
+                    "Единый экран".into()
+                } else {
+                    format!("{}  ·  {}", test_label(i), k.label())
+                });
+            if !self.covered(i) && self.book.keys(self.pos)[i] != Key::default() {
+                r.dnd_set_drag_payload(Drag::Slot(self.pos, i));
             }
-            if !side && let Some(src) = r.dnd_release_payload::<usize>() {
+            let target = r.dnd_hover_payload::<Drag>().map(|d| self.can_drop(*d, i));
+            if let Some(src) = r.dnd_release_payload::<Drag>() {
                 swap = Some((*src, i));
             }
-
             if r.clicked() {
+                self.widgets = side;
                 self.idx = i;
                 self.design = false;
                 self.file.clear()
@@ -165,7 +188,7 @@ impl Editor {
                     .saved
                     .pages
                     .get(&self.book.profiles[self.pos.0].pages[self.pos.1])
-                    .is_some_and(|ks| ks[i].action == k.action)
+                    .is_some_and(|_| self.saved.visual(self.pos, i).action == k.action)
             {
                 &status.values[i][..]
             } else {
@@ -185,7 +208,9 @@ impl Editor {
                 );
                 *slot = Some((k.clone(), value.to_owned(), texture));
             }
-            let color = if self.test && !side && status.tested & (1 << (i / 6 * 5 + i % 6)) != 0 {
+            let color = if let Some(valid) = target {
+                if valid { READY } else { Color32::LIGHT_RED }
+            } else if self.test && !side && status.tested & (1 << (i / 6 * 5 + i % 6)) != 0 {
                 READY
             } else if i == self.idx {
                 SUN
@@ -203,11 +228,18 @@ impl Editor {
                 Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
                 Color32::WHITE,
             );
-            if !side || i == self.idx || r.hovered() {
+            if target.is_some() || (!self.covered(i) && (!side || i == self.idx || r.hovered())) {
                 p.rect_stroke(
                     rect,
                     5.,
-                    Stroke::new(if i == self.idx { 2. } else { 1. }, color),
+                    Stroke::new(
+                        if target.is_some() || i == self.idx {
+                            2.
+                        } else {
+                            1.
+                        },
+                        color,
+                    ),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -228,16 +260,83 @@ impl Editor {
                 );
             }
         }
-        if let Some((a, b)) = swap
-            && a != b
+        if self.covered(self.idx) && !self.test {
+            ui.painter().rect_stroke(
+                Rect::from_min_size(strip, vec2(size, size * 3. + 16.)),
+                4.,
+                Stroke::new(2., SUN),
+                egui::StrokeKind::Inside,
+            );
+        }
+        if let Some(payload) = egui::DragAndDrop::payload::<Drag>(ui.ctx())
+            && let Some(at) = ui.ctx().pointer_hover_pos()
         {
-            let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
-            self.book.pages.get_mut(id).unwrap().swap(a, b);
-            self.idx = b;
-            self.dirty = true;
+            let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                ui.scope_id().with("drag"),
+            ));
+            let origin = at + vec2(12., 12.);
+            match *payload {
+                Drag::Slot(pos, from) if pos == self.pos => {
+                    if let Some((_, _, texture)) = &self.textures[from] {
+                        painter.image(
+                            texture.id(),
+                            Rect::from_min_size(origin, Vec2::splat(48.)),
+                            Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                            Color32::WHITE,
+                        );
+                    }
+                }
+                Drag::Action(action) => {
+                    if let Some((_, label)) = ACTIONS.iter().find(|v| v.0 == action) {
+                        let galley = painter.layout_no_wrap(
+                            (*label).into(),
+                            FontId::proportional(14.),
+                            BACKGROUND,
+                        );
+                        painter.rect_filled(
+                            Rect::from_min_size(origin, galley.size()).expand(5.),
+                            4.,
+                            SUN,
+                        );
+                        painter.galley(origin, galley, BACKGROUND);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some((drag, to)) = swap {
+            self.place(drag, to);
         }
     }
     fn settings(&mut self, ui: &mut Ui) {
+        if self.covered(self.idx) {
+            ui.heading("Единый экран");
+            ui.label("Исходные виджеты сохранены.");
+            if ui.button("Вернуть виджеты").clicked() {
+                self.book
+                    .backgrounds
+                    .get_mut(&self.book.profiles[self.pos.0].pages[self.pos.1])
+                    .unwrap()
+                    .strip
+                    .clear();
+                self.dirty = true;
+            }
+            return;
+        }
+        if ui.available_width() > 490. {
+            ui.columns(2, |cols| {
+                self.slot_header(&mut cols[0]);
+                self.fields(&mut cols[1]);
+            });
+        } else {
+            self.slot_header(ui);
+            ui.separator();
+            self.fields(ui);
+        }
+    }
+    fn slot_header(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
         let side = self.idx % 6 == 5;
         let key = if side {
             format!("Боковой экран · зона {}", self.idx / 6 + 1)
@@ -264,35 +363,12 @@ impl Editor {
             });
         });
         ui.add_space(5.);
-        if side
-            && self
-                .book
-                .backgrounds
-                .get(&self.book.profiles[self.pos.0].pages[self.pos.1])
-                .is_some_and(|b| !b.strip.is_empty())
-        {
-            ui.label("Показана общая картинка. Три виджета сохранены.");
-            if ui.button("Вернуть виджеты").clicked() {
-                self.book
-                    .backgrounds
-                    .get_mut(&self.book.profiles[self.pos.0].pages[self.pos.1])
-                    .unwrap()
-                    .strip
-                    .clear();
-                self.dirty = true;
-            }
-            return;
-        }
-        let names: Vec<_> = self
-            .book
-            .profiles
-            .iter()
-            .map(|p| (&p.name, p.pages.len()))
-            .collect();
         let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
         let k = &mut self.book.pages.get_mut(id).unwrap()[self.idx];
         ui.horizontal_wrapped(|ui| {
             if ui.button("Копировать").clicked() {
+                ui.ctx()
+                    .copy_text(format!("AJAZZ · {}", test_label(self.idx)));
                 self.clipboard = Some(k.clone())
             }
             if let Some(c) = &self.clipboard
@@ -305,7 +381,54 @@ impl Editor {
                 *k = Key::default()
             }
         });
-        ui.add_space(8.);
+        ui.separator();
+        ui.label("Иконка");
+        let mut load = false;
+        if let Some(path) = ui
+            .ctx()
+            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        {
+            self.file = path.display().to_string();
+            load = true;
+        }
+        ui.add(
+            egui::TextEdit::singleline(&mut self.file)
+                .hint_text("Перетащи PNG, JPEG или вставь путь"),
+        );
+        ui.horizontal(|ui| {
+            if ui.button("Загрузить").clicked() || load {
+                match render::load(Path::new(self.file.trim_matches('"'))) {
+                    Ok(rgb) => {
+                        let name = format!("image{}", self.book.images.len());
+                        let mut id = name;
+                        while self.book.images.contains_key(&id) {
+                            id.push('_')
+                        }
+                        self.book.images.insert(id.clone(), rgb);
+                        k.image = id;
+                        self.file.clear();
+                        self.message.clear()
+                    }
+                    Err(e) => self.message = e,
+                }
+            }
+            if !k.image.is_empty() && ui.button("Убрать").clicked() {
+                k.image.clear()
+            }
+        });
+    }
+    fn fields(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
+        let side = self.idx % 6 == 5;
+        let names: Vec<_> = self
+            .book
+            .profiles
+            .iter()
+            .map(|p| (&p.name, p.pages.len()))
+            .collect();
+        let id = &self.book.profiles[self.pos.0].pages[self.pos.1];
+        let k = &mut self.book.pages.get_mut(id).unwrap()[self.idx];
+
         ui.label(if side {
             "Виджет"
         } else {
@@ -415,41 +538,6 @@ impl Editor {
                 "Alt + F9"
             });
         }
-        ui.separator();
-        ui.label("Иконка");
-        let mut load = false;
-        if let Some(path) = ui
-            .ctx()
-            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
-        {
-            self.file = path.display().to_string();
-            load = true;
-        }
-        ui.add(
-            egui::TextEdit::singleline(&mut self.file)
-                .hint_text("Перетащи PNG, JPEG или вставь путь"),
-        );
-        ui.horizontal(|ui| {
-            if ui.button("Загрузить").clicked() || load {
-                match render::load(Path::new(self.file.trim_matches('"'))) {
-                    Ok(rgb) => {
-                        let name = format!("image{}", self.book.images.len());
-                        let mut id = name;
-                        while self.book.images.contains_key(&id) {
-                            id.push('_')
-                        }
-                        self.book.images.insert(id.clone(), rgb);
-                        k.image = id;
-                        self.file.clear();
-                        self.message.clear()
-                    }
-                    Err(e) => self.message = e,
-                }
-            }
-            if !k.image.is_empty() && ui.button("Убрать").clicked() {
-                k.image.clear()
-            }
-        });
     }
     fn appearance(&mut self, ui: &mut Ui) {
         let id = self.book.profiles[self.pos.0].pages[self.pos.1].clone();
@@ -472,12 +560,17 @@ impl Editor {
         ui.add(
             egui::TextEdit::singleline(&mut self.file).hint_text("Перетащи файл или укажи путь"),
         );
+        ui.label("Боковой экран");
+        if ui.button("Вертикальные часы с датой").clicked() {
+            bg.strip = "clock".into();
+            self.dirty = true;
+        }
         let mut cols = 0;
         ui.horizontal_wrapped(|ui| {
             if ui.button("Панорама").clicked() {
                 cols = 6;
             }
-            if ui.button("Только справа").clicked() {
+            if ui.button("Единый экран справа").clicked() {
                 cols = 1;
             }
         });
@@ -501,7 +594,7 @@ impl Editor {
             }
         }
         ui.add_space(8.);
-        ui.label("Панорама заполняет ячейки без иконок. Картинка справа закрывает три виджета, сохраняя их настройки. Между секциями остаются чёрные промежутки.");
+        ui.label("Панорама заполняет ячейки без иконок. Картинка справа закрывает три виджета, сохраняя их настройки. На устройстве могут быть видны границы трёх частей.");
         if !bg.strip.is_empty() && ui.button("Вернуть виджеты").clicked() {
             bg.strip.clear();
             self.dirty = true;
@@ -527,7 +620,7 @@ impl Editor {
             self.appearance(ui);
         } else {
             let old = self.book.keys(self.pos)[self.idx].clone();
-            self.settings(ui);
+            ui.push_id((self.pos, self.idx), |ui| self.settings(ui));
             if old != self.book.keys(self.pos)[self.idx] {
                 self.dirty = true;
             }
@@ -567,6 +660,9 @@ impl Editor {
             });
         });
         ui.add_space(6.);
+        ui.separator();
+        self.tiles(ui, status);
+        ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
             ui.label("Страница");
             for i in 0..self.book.profiles[pos.0].pages.len() {
@@ -589,15 +685,7 @@ impl Editor {
         if pos != self.pos {
             self.select(pos);
         }
-        ui.add_space(6.);
-        ui.separator();
-        ui.add_space(6.);
-        self.tiles(ui, status);
-        ui.add_space(10.);
-        ui.colored_label(
-            MUTED,
-            "Перетащи кнопку на другую, чтобы поменять их местами.",
-        );
+        ui.small("Перетащи для обмена   ·   Ctrl+C / Ctrl+V   ·   Del");
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             ui.label("Яркость");
@@ -621,13 +709,23 @@ impl Editor {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         if status.navigation != self.navigation {
             self.navigation = status.navigation;
-            if !self.dirty && !ui.ctx().egui_wants_keyboard_input() {
+            if self
+                .book
+                .profiles
+                .get(status.pos.0)
+                .is_some_and(|p| status.pos.1 < p.pages.len())
+            {
+                if let Some(id) = ui.memory(|m| m.focused()) {
+                    ui.memory_mut(|m| m.surrender_focus(id));
+                }
                 self.pos = status.pos;
                 self.file.clear();
             }
         }
+        self.shortcuts(ui);
         let back = ui
             .horizontal_wrapped(|ui| {
+                self.shortcuts(ui);
                 let back = ui.button("← Устройства").clicked();
                 ui.heading("AJAZZ AKP153R");
                 ui.colored_label(
@@ -647,39 +745,33 @@ impl Editor {
         ui.add_space(12.);
         let width = ui.available_width();
         ui.spacing_mut().interact_size.y = 26.;
-        if width >= 850. {
-            let gap = 14.;
-            let left = (width * 0.59).min(720.).floor();
-            // Frame inherits its parent's flow. Give each card its own vertical
-            // layout before laying out the controls, even in a horizontal row.
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for (is_grid, w) in [(true, left), (false, width - left - gap)] {
-                    ui.allocate_ui_with_layout(vec2(w, 0.), Layout::top_down(Align::Min), |ui| {
-                        ui.spacing_mut().item_spacing = vec2(7., 6.);
+        let right = (width * 0.30).clamp(170., 330.);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 12.;
+            for (grid, w) in [(true, width - right - 12.), (false, right)] {
+                ui.allocate_ui_with_layout(vec2(w, 0.), Layout::top_down(Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing = vec2(7., 5.);
+                    panel().show(ui, |ui| {
+                        ui.set_width(w - 28.);
+                        if grid {
+                            self.layout(ui, &status);
+                        } else {
+                            self.library(ui, 494.);
+                        }
+                    });
+                    if grid {
+                        self.footer(ui, &status);
                         panel().show(ui, |ui| {
                             ui.set_width(w - 28.);
-                            if is_grid {
-                                self.layout(ui, &status);
-                            } else {
-                                self.inspector(ui);
-                            }
+                            self.inspector(ui);
                         });
-                    });
-                }
-            });
-        } else {
-            panel().show(ui, |ui| {
-                ui.set_width(width - 28.);
-                self.layout(ui, &status);
-            });
-            ui.add_space(10.);
-            panel().show(ui, |ui| {
-                ui.set_width(width - 28.);
-                self.inspector(ui);
-            });
-        }
-        ui.add_space(10.);
+                    }
+                });
+            }
+        });
+        back
+    }
+    fn footer(&mut self, ui: &mut Ui, status: &worker::Status) {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add(
@@ -723,7 +815,6 @@ impl Editor {
         if !status.notice.is_empty() {
             ui.colored_label(SUN, &status.notice);
         }
-        back
     }
 }
 #[cfg(test)]

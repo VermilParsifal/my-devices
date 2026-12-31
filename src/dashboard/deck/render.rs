@@ -135,6 +135,33 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
             }),
         )
     });
+    if let Some(row) = k
+        .image
+        .strip_prefix("clock-")
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| *n < 3)
+    {
+        // Render a single vertical gradient in the strip's shared coordinates.
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            let v = (85 * row + y) as u8;
+            *px = image::Rgb(if x < 3 || x > 81 {
+                [220 - v / 2, 68 + v / 2, 230]
+            } else {
+                [34 - v / 10, 14 + v / 12, 55 + v / 8]
+            });
+        }
+        let text = if value.is_empty() {
+            ["HH", "MM", "ДД.ММ"][row as usize]
+        } else {
+            value
+        };
+        if row == 2 {
+            caption(&mut img, text, 0, 85, 24)
+        } else {
+            caption(&mut img, text, 0, 85, 56)
+        }
+        return img;
+    }
     let text = if has { k.title.clone() } else { k.text() };
     if k.image.starts_with("vendor")
         && !value.is_empty()
@@ -156,6 +183,10 @@ pub fn tile(book: &Book, k: &Key, value: &str) -> RgbImage {
             match k.action.as_str() {
                 "Cpu_Clock" => "ГГц",
                 "NetWork" => "МБ/с",
+                "free_ram" => "ГиБ своб.",
+                "uptime" => "ПК · ч:м",
+                "rx" => "↓ МБ/с",
+                "tx" => "↑ МБ/с",
                 _ => k.label(),
             }
         } else {
