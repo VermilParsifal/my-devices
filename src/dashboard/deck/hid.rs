@@ -186,6 +186,23 @@ impl Pad {
         }
         self.packet(&[b"CRT\0\0", cmd])
     }
+    // V2.293S.00.003 draws directly onto the visible frame. STP would erase it.
+    pub fn strip(&mut self, jpg: &[u8]) -> io::Result<u64> {
+        if self.osd.is_some() || jpg.is_empty() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let len = u16::try_from(jpg.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        self.packet(&[
+            b"CRT\0\0DRA\0\0",
+            &len.to_be_bytes(),
+            &[1, 1, 150, 0, 85, 0, 35, 0, 10],
+        ])?;
+        for block in jpg.chunks(512) {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.packet(&[block])?;
+        }
+        Ok(1 + jpg.len().div_ceil(512) as u64)
+    }
     pub fn draw(&mut self, index: usize, jpg: &[u8]) -> io::Result<()> {
         if self.osd.is_some() {
             return osd::send(&mut self.writer, jpg);

@@ -170,7 +170,7 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
         .filter(|n| *n < 3)
     {
         if !continuous {
-            // Match the fixed black gutters of the stock 293S.
+            // Match the black gutters in BAT-only mode.
             img.as_mut().fill(0);
         } else {
             // Render a single vertical gradient in the strip's shared coordinates.
@@ -274,6 +274,35 @@ pub fn display(book: &Book, k: &Key, value: &str, continuous: bool) -> RgbImage 
         )
     }
     img
+}
+pub fn strip(book: &Book, pos: Pos, values: &[String; 18]) -> Vec<u8> {
+    let mut img = RgbImage::new(85, 255);
+    for i in [5, 11, 17] {
+        let tile = display(book, &book.visual(pos, i), &values[i], true);
+        imageops::replace(&mut img, &tile, 0, (i / 6 * 85) as i64);
+    }
+    encode(&imageops::resize(
+        &img,
+        85,
+        406,
+        imageops::FilterType::Triangle,
+    ))
+}
+#[test]
+fn stock_strip_is_one_native_jpeg_in_row_order() {
+    let mut book = blank();
+    let page = book.profiles[0].pages[0].clone();
+    book.backgrounds.entry(page).or_default().strip = "picture".into();
+    for (row, gray) in [20, 100, 220].into_iter().enumerate() {
+        book.images
+            .insert(format!("picture-{row}"), vec![gray; 85 * 85 * 3]);
+    }
+    let data = strip(&book, (0, 0), &Default::default());
+    let img = image::load_from_memory(&data).unwrap().to_rgb8();
+    assert_eq!(img.dimensions(), (406, 85));
+    for (x, gray) in [(0, 20), (148, 100), (405, 220)] {
+        assert!(img.get_pixel(x, 42)[0].abs_diff(gray) < 3);
+    }
 }
 pub fn encode(img: &RgbImage) -> Vec<u8> {
     let mut bytes = vec![];

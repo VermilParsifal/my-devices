@@ -142,10 +142,12 @@ impl Runtime {
         self.cache.clear();
         let mut was_joined = false;
         let version = pad.firmware();
+        let dra = !custom && version == "V2.293S.00.003";
+        let mut strip = Vec::new();
         {
             let mut status = self.out.lock().unwrap();
             status.info = format!("Подключён · {version}");
-            status.continuous = custom;
+            status.continuous = custom || dra;
         }
         let mut dirty = true;
         let mut sent: Tiles = Default::default();
@@ -215,8 +217,12 @@ impl Runtime {
                             .backgrounds
                             .get(&book.profiles[self.pos.0].pages[self.pos.1])
                             .is_some_and(|bg| !bg.strip.is_empty());
-                    if custom && was_joined && !joined {
-                        pad.draw(5, &[3, 35, 0, 10, 0, 150, 1, 85, 0, 0, 0])?;
+                    let direct = dra && joined;
+                    if (custom || dra) && was_joined && !joined {
+                        if custom {
+                            pad.draw(5, &[3, 35, 0, 10, 0, 150, 1, 85, 0, 0, 0])?;
+                        }
+                        strip.clear();
                         for n in [5, 11, 17] {
                             sent[n].clear();
                         }
@@ -231,6 +237,7 @@ impl Runtime {
                     let mut count = 0;
                     let cache = self.cache.entry(self.pos).or_default();
                     let prev = self.out.lock().unwrap().values.clone();
+                    let mut strip_dirty = dirty;
                     for i in 0..18 {
                         let k = &book.visual(self.pos, i);
                         let dynamic = stats::dynamic(&k.action)
@@ -267,6 +274,10 @@ impl Runtime {
                                 }
                             }
                         }
+                        if direct && i % 6 == 5 {
+                            strip_dirty |= prev[i] != values[i];
+                            continue;
+                        }
                         if !dirty && (!dynamic || prev[i] == values[i]) {
                             continue;
                         }
@@ -301,12 +312,22 @@ impl Runtime {
                     }
                     if count != 0 {
                         pad.cmd(b"STP")?;
+                        count += 1;
+                    }
+                    if direct && (strip_dirty || count != 0) {
+                        if strip_dirty {
+                            strip = render::strip(book, self.pos, &values);
+                        }
+                        if count != 0 {
+                            thread::sleep(Duration::from_millis(20));
+                        }
+                        count += pad.strip(&strip)?;
                     }
                     let mut s = self.out.lock().unwrap();
                     s.pos = self.pos;
                     s.values = values;
                     if count != 0 {
-                        s.packets += count + 1;
+                        s.packets += count;
                         s.last_ms = start.elapsed().as_secs_f32() * 1000.;
                     }
                     tick = Instant::now();
