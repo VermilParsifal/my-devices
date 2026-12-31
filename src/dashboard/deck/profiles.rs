@@ -298,6 +298,35 @@ impl Book {
     pub fn keys(&self, pos: Pos) -> &[Key; 18] {
         &self.pages[&self.profiles[pos.0].pages[pos.1]]
     }
+    // A transient view for the HID worker. Share the decoded movies (and
+    // their playback clocks), but never copy assignments into the lock view.
+    pub(super) fn background_only(&self, pos: Pos) -> Self {
+        let id = &self.profiles[pos.0].pages[pos.1];
+        let mut view = Self {
+            profiles: self.profiles.clone(),
+            pages: BTreeMap::from([(id.clone(), Default::default())]),
+            ..Default::default()
+        };
+        if let Some(mut bg) = self.backgrounds.get(id).cloned() {
+            if bg.strip == "clock" {
+                bg.strip.clear();
+            }
+            for name in [&bg.image, &bg.side] {
+                if let Some(movie) = self.movies.get(name) {
+                    view.movies.insert(name.clone(), movie.clone());
+                }
+            }
+            view.backgrounds.insert(id.clone(), bg);
+            // Include per-cell backgrounds and older sliced panoramas.
+            for i in 0..18 {
+                let name = view.visual(pos, i).image;
+                if let Some(data) = self.images.get(&name) {
+                    view.images.insert(name, data.clone());
+                }
+            }
+        }
+        view
+    }
     pub fn visual(&self, pos: Pos, i: usize) -> Key {
         let mut k = self.keys(pos)[i].clone();
         let id = &self.profiles[pos.0].pages[pos.1];

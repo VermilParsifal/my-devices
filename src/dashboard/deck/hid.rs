@@ -79,6 +79,7 @@ pub(super) struct Pad {
     pub osd: Option<osd::State>,
     version: String,
     edges: Edges,
+    read_idle: bool,
     writer: File,
     reader: File,
     event: HANDLE,
@@ -166,6 +167,7 @@ impl Pad {
             let mut pad = Self {
                 version,
                 edges: Default::default(),
+                read_idle: false,
                 osd,
                 writer,
                 reader,
@@ -286,7 +288,15 @@ impl Pad {
             |o| std::mem::take(&mut o.released),
         )
     }
+    // An OSD1 fence acknowledges the restored frame and all earlier reports.
+    // On native firmware wait for the read queue to actually run dry.
+    pub fn input_drained(&self) -> bool {
+        self.osd
+            .as_ref()
+            .map_or(self.read_idle, |s| s.deadline.is_none())
+    }
     pub fn read(&mut self, drawing: bool, animated: bool) -> io::Result<Option<usize>> {
+        self.read_idle = false;
         unsafe {
             if self
                 .osd
@@ -359,6 +369,7 @@ impl Pad {
                 // Always drain cancellation before dropping op and buf.
                 if GetOverlappedResult(h, &op, &mut n, 1) == 0 {
                     if GetLastError() == ERROR_OPERATION_ABORTED {
+                        self.read_idle = true;
                         return Ok(None);
                     }
                     return Err(io::Error::last_os_error());

@@ -1,10 +1,37 @@
 use super::*;
+use crate::session;
 use std::sync::{
     Arc, Mutex,
     mpsc::{self, Receiver, Sender},
 };
 use std::{io, thread};
 type Tiles = [Vec<u8>; 18];
+
+#[derive(Default)]
+struct SessionInput {
+    epoch: Option<usize>,
+    armed: bool,
+}
+impl SessionInput {
+    fn transition(&mut self, epoch: usize) -> bool {
+        if self.epoch == Some(epoch) {
+            return false;
+        }
+        self.epoch = Some(epoch);
+        self.armed = false;
+        true
+    }
+    fn accept(&mut self, current: usize, pressed: Option<usize>, drained: bool) -> Option<usize> {
+        if self.epoch != Some(current) || session::locked(current) {
+            return None;
+        }
+        if !self.armed {
+            self.armed = drained && pressed.is_none();
+            return None;
+        }
+        pressed
+    }
+}
 #[derive(Default, Clone)]
 pub struct Status {
     pub info: String,
@@ -101,6 +128,35 @@ impl Strip {
             .zip(&self.sent)
             .position(|(target, sent)| target != sent)
     }
+}
+
+#[test]
+fn session_discards_locked_pending_and_held_keys() {
+    let mut input = SessionInput::default();
+    let mut osd = osd::State::default();
+    let mut report = [0u8; 19];
+    report[0] = 1;
+    assert!(input.transition(2));
+    assert_eq!(input.accept(2, None, true), None);
+    assert_eq!(input.accept(2, Some(3), true), Some(3));
+    assert_eq!(input.accept(3, Some(0), true), None);
+    assert!(input.transition(3));
+    report[1] = 3;
+    assert_eq!(input.accept(3, osd.process(&report).unwrap(), true), None);
+    assert!(input.transition(4));
+    assert_eq!(input.accept(4, osd.take(), true), None);
+    assert_eq!(input.accept(4, None, false), None);
+    assert_eq!(input.accept(4, Some(4), false), None);
+    assert_eq!(input.accept(4, osd.process(&report).unwrap(), true), None);
+    assert_eq!(input.accept(4, osd.process(&report).unwrap(), true), None);
+    report[1] = 0;
+    assert_eq!(input.accept(4, osd.process(&report).unwrap(), true), None);
+    report[1] = 1;
+    assert_eq!(
+        input.accept(4, osd.process(&report).unwrap(), true),
+        Some(0)
+    );
+    assert_eq!(input.accept(6, Some(0), true), None);
 }
 
 #[test]
@@ -271,6 +327,8 @@ impl Runtime {
         let mut tick = Instant::now();
         let mut pending = None;
         let mut hold: Option<actions::Hold> = None;
+        let mut input = SessionInput::default();
+        let mut background = None;
         loop {
             loop {
                 match pending.take().map(Ok).unwrap_or_else(|| rx.try_recv()) {
@@ -311,8 +369,34 @@ impl Runtime {
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
+            let epoch = session::generation();
+            let locked = session::locked(epoch);
+            if input.transition(epoch) {
+                // Release push-to-talk and discard any unfinished visual work.
+                hold = None;
+                buttons.clear();
+                strip = Strip::default();
+                pixels = Default::default();
+                sent = Default::default();
+                self.cache.clear();
+                preload = None;
+                vram.cancel();
+                if locked || background.is_some() {
+                    stats_page = None;
+                    previous_stats = None;
+                }
+                let mut status = self.out.lock().unwrap();
+                status.pressed = None;
+                status.values = Default::default();
+                dirty = true;
+            }
             self.out.lock().unwrap().holding = hold.as_ref().map(|v| v.index);
-            let book = self.book.as_ref().unwrap();
+            let source = self.book.as_deref().unwrap();
+            if dirty {
+                background = locked.then(|| source.background_only(self.pos));
+            }
+            let book = background.as_ref().unwrap_or(source);
+            let test = self.test && !locked;
             let keys = book.keys(self.pos);
             {
                 if alive.elapsed().as_secs() >= 8 {
@@ -323,7 +407,7 @@ impl Runtime {
                     pad.cmd(&[b'L', b'I', b'G', 0, 0, self.light])?;
                     prev_light = self.light;
                 }
-                let animated = !self.test && book.animated(self.pos);
+                let animated = !test && book.animated(self.pos);
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
                 let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
@@ -334,7 +418,7 @@ impl Runtime {
                 let available = !vram.pending()
                     && (!capable || pad.osd.as_ref().is_none_or(|s| s.deadline.is_none()));
                 if available && (sample || animated && current != frames && ready) {
-                    let cached = capable && !self.test;
+                    let cached = capable && !test;
                     let side = book
                         .movie(self.pos)
                         .filter(|m| m.animated())
@@ -347,7 +431,7 @@ impl Runtime {
                         .map_or(0, |m| m.len());
 
                     if dirty && (cached || was_cached) {
-                        preload = if cached && !animated {
+                        preload = if cached && !animated && !locked {
                             Preload::next(book, self.pos)
                         } else {
                             None
@@ -368,7 +452,7 @@ impl Runtime {
                     frames = current;
                     let start = Instant::now();
                     if dirty {
-                        if self.test {
+                        if test || locked {
                             stats = Default::default();
                         } else if stats_page != Some(self.pos) {
                             let next = previous_stats
@@ -387,7 +471,7 @@ impl Runtime {
                             self.cache.clear()
                         }
                     }
-                    let joined = !self.test
+                    let joined = !test
                         && book
                             .backgrounds
                             .get(&book.profiles[self.pos.0].pages[self.pos.1])
@@ -431,7 +515,7 @@ impl Runtime {
                     let now = stats::now();
                     let mut values: [String; 18] = Default::default();
                     let mut outputs = std::collections::HashMap::new();
-                    let mute = (sample && !self.test && keys.iter().any(|k| k.action == "mute"))
+                    let mute = (sample && !test && keys.iter().any(|k| k.action == "mute"))
                         .then(audio::muted);
                     let mut count = 0;
                     let cache = self.cache.entry(self.pos).or_default();
@@ -444,7 +528,7 @@ impl Runtime {
                         }
                         let k = &key;
                         let film = k.layer.is_some() && (changed[0] || dirty);
-                        let side_media = i % 6 == 5 && !self.test && book.movie(self.pos).is_some();
+                        let side_media = i % 6 == 5 && !test && book.movie(self.pos).is_some();
                         let dynamic = stats::dynamic(&k.action)
                             || matches!(
                                 k.action.as_str(),
@@ -453,7 +537,7 @@ impl Runtime {
                             || k.options.hold;
                         if !sample {
                             values[i].clone_from(&prev[i]);
-                        } else if !self.test && dynamic {
+                        } else if !test && dynamic {
                             values[i] = if hold.as_ref().is_some_and(|v| v.index == i) {
                                 "СТОП".into()
                             } else if k.action == "toggle" {
@@ -499,7 +583,7 @@ impl Runtime {
                                 render::encode(img)
                             }
                         };
-                        if self.test {
+                        if test {
                             let fake = Key {
                                 title: test_label(i),
                                 ..Default::default()
@@ -601,6 +685,9 @@ impl Runtime {
                     dirty = false;
                 }
             }
+            if epoch != session::generation() {
+                continue;
+            }
             if !dirty
                 && !vram.pending()
                 && pad.osd.as_ref().is_some_and(|s| s.deadline.is_none())
@@ -643,12 +730,19 @@ impl Runtime {
                         && pad.osd.as_ref().is_some_and(|s| s.deadline.is_none()))
                     || !buttons.is_empty()
                     || strip.next().is_some(),
-                !self.test
+                !test
                     && (book.animated(self.pos)
                         || preload.is_some()
                         || pad.osd.as_ref().is_some_and(|s| s.deadline.is_some())),
             )?;
             let up = pad.releases();
+            // Keep consuming reports while locked for frame fences and key-up
+            // edges. Never replay a press from a different Windows session state.
+            let pressed = input.accept(
+                session::generation(),
+                pressed,
+                !dirty && !vram.pending() && pad.input_drained(),
+            );
             if hold
                 .as_ref()
                 .is_some_and(|h| h.expired() || up & (1 << h.index) != 0)
@@ -674,12 +768,12 @@ impl Runtime {
                 {
                     let mut s = self.out.lock().unwrap();
                     s.pressed = Some(i);
-                    if self.test {
+                    if test {
                         s.tested |= 1 << (i / 6 * 5 + i % 6);
                     }
                     s.notice.clear();
                 }
-                if self.test {
+                if test || epoch != session::generation() {
                     continue;
                 }
                 let k = &keys[i];

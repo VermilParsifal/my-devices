@@ -34,6 +34,7 @@ const ICON_ID: u32 = 1;
 const DEVICE_TIMER: usize = 2;
 const RECT_TIMER: usize = 1;
 const FEEDBACK_TIMER: usize = 3;
+const SESSION_TIMER: usize = 4;
 const MENU_SHOW: u32 = 1;
 const MENU_EXIT: u32 = 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
@@ -255,7 +256,11 @@ fn create_window(
             if taskbar_created != 0 {
                 ChangeWindowMessageFilterEx(window, taskbar_created, MSGFLT_ALLOW, null_mut());
             }
-            WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION);
+            if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) == 0 {
+                // Remote Desktop Services may still be starting at sign-in.
+                SetTimer(window, SESSION_TIMER, 1000, None);
+            }
+            crate::session::refresh();
             SetTimer(window, RECT_TIMER, 350, None);
             with_state(|state| {
                 state.owner = window;
@@ -477,6 +482,14 @@ unsafe extern "system" fn window_proc(
         SHOW_WINDOW => {
             with_state(|state| state.notify(Event::Show));
         }
+        WM_TIMER if wparam == SESSION_TIMER => {
+            unsafe {
+                if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != 0 {
+                    KillTimer(window, SESSION_TIMER);
+                }
+            }
+            crate::session::refresh();
+        }
         WM_TIMER if wparam == FEEDBACK_TIMER => {
             unsafe {
                 KillTimer(window, FEEDBACK_TIMER);
@@ -557,6 +570,11 @@ unsafe extern "system" fn window_proc(
                     PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMSUSPEND
                 ) =>
         {
+            if message == WM_WTSSESSION_CHANGE {
+                crate::session::changed(wparam as u32);
+            } else if wparam as u32 != PBT_APMSUSPEND {
+                crate::session::refresh();
+            }
             with_state(|state| {
                 let _ = state.mic.tx.send(Action::StopCheck);
                 let _ = state.mic.tx.send(Action::Reconnect);

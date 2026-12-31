@@ -12,6 +12,7 @@ mod monitors;
 mod mouse;
 mod panel;
 mod recovery;
+mod session;
 mod tray;
 
 use eframe::egui::{IconData, ViewportBuilder};

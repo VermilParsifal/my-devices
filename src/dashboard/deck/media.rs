@@ -324,6 +324,66 @@ pub(super) fn demo(kind: u8) -> Vec<u8> {
     data
 }
 #[test]
+fn locked_panel_preserves_only_the_gif_and_its_clock() {
+    let mut book = blank();
+    let pos = (0, 0);
+    for (i, key) in book.pages.get_mut("0").unwrap().iter_mut().enumerate() {
+        key.action = if i % 6 == 5 { "cpu" } else { "next" }.into();
+        key.title = "secret".into();
+        key.image = "colorff0000".into();
+    }
+    let bg = book.backgrounds.entry("0".into()).or_default();
+    bg.image = "media-full".into();
+    bg.side = bg.image.clone();
+    book.images.insert(bg.image.clone(), demo(6));
+    book.prepare_media().unwrap();
+    let view = book.background_only(pos);
+    let movie = &book.movies["media-full"];
+    assert!(Arc::ptr_eq(movie, &view.movies["media-full"]));
+    assert!(view.keys(pos).iter().all(|k| *k == Key::default()));
+    let stale = std::array::from_fn(|_| "99%".to_owned());
+    for frame in 0..movie.len() {
+        assert_eq!(canvas(&view, pos, &stale, frame), movie.side(frame));
+        for i in (0..18).filter(|i| i % 6 != 5) {
+            let mut key = view.visual(pos, i);
+            key.layer.as_mut().unwrap().2 = frame;
+            assert_eq!(
+                render::display(&view, &key, "", true),
+                movie.button(frame, i)
+            );
+        }
+    }
+    assert_eq!(book.keys(pos)[0].title, "secret");
+    assert_eq!(book.keys(pos)[5].action, "cpu");
+}
+
+#[test]
+fn locked_static_page_preserves_cell_and_page_backgrounds_without_clock() {
+    let mut book = blank();
+    book.add(Some(0));
+    let pos = (0, 1);
+    let id = book.profiles[0].pages[1].clone();
+    let bg = book.backgrounds.entry(id).or_default();
+    bg.color = [12, 34, 56];
+    bg.strip = "clock".into();
+    bg.cells.insert(0, "wall-cell".into());
+    book.images
+        .insert("wall-cell".into(), vec![42; 85 * 85 * 3]);
+    let view = book.background_only(pos);
+    for i in 0..18 {
+        let k = view.visual(pos, i);
+        assert!(k.action.is_empty());
+        let rgb = if i == 0 { [42; 3] } else { [12, 34, 56] };
+        assert!(
+            render::display(&view, &k, "", true)
+                .pixels()
+                .all(|p| p.0 == rgb)
+        );
+    }
+    assert_eq!(book.visual(pos, 5).action, "clock_h");
+}
+
+#[test]
 fn independent_animated_layers_survive_profile_reload() {
     let mut b = blank();
     let bg = b.backgrounds.entry("0".into()).or_default();
