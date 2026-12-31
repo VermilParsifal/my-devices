@@ -18,6 +18,12 @@ pub(super) const STRIP_EDGES: [u16; 8] = [0, 64, 128, 192, 256, 320, 384, 406];
 const KEYS: [u8; 18] = [
     13, 10, 7, 4, 1, 16, 14, 11, 8, 5, 2, 17, 15, 12, 9, 6, 3, 18,
 ];
+fn button_origin(i: usize) -> Option<(u16, u16)> {
+    if i >= 18 || i % 6 == 5 {
+        return None;
+    }
+    Some((49 + 149 * (i / 6) as u16, 738 - 148 * (i % 6) as u16))
+}
 fn input(packet: &[u8]) -> Option<usize> {
     if !packet.starts_with(b"\0ACK\0\0OK") {
         return None;
@@ -188,37 +194,34 @@ impl Pad {
         self.packet(&[b"CRT\0\0", cmd])
     }
     // V2.293S.00.003 draws directly onto the visible frame. STP would erase it.
-    pub fn strip(&mut self, pieces: &[Vec<u8>]) -> io::Result<u64> {
+    pub fn direct(&mut self, x: u16, y: u16, width: u16, jpg: &[u8]) -> io::Result<u64> {
         if self.osd.is_some()
-            || pieces.len() != STRIP_EDGES.len() - 1
-            || pieces
-                .iter()
-                .any(|jpg| jpg.is_empty() || jpg.len() > u16::MAX as usize)
+            || jpg.is_empty()
+            || width == 0
+            || width > 85
+            || x > 480 - width
+            || y > 854 - 85
         {
             return Err(io::ErrorKind::InvalidInput.into());
         }
-        let mut packets = 0;
-        let pause = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-        for (pair, jpg) in STRIP_EDGES.windows(2).zip(pieces) {
-            let x = 35 + pair[0];
-            let width = pair[1] - pair[0];
-            self.packet(&[
-                b"CRT\0\0DRA\0\0",
-                &(jpg.len() as u16).to_be_bytes(),
-                &[1],
-                &width.to_be_bytes(),
-                &85u16.to_be_bytes(),
-                &x.to_be_bytes(),
-                &10u16.to_be_bytes(),
-            ])?;
-            for block in jpg.chunks(512) {
-                pause(1);
-                self.packet(&[block])?;
-            }
-            pause(5);
-            packets += 1 + jpg.len().div_ceil(512) as u64;
+        let len = u16::try_from(jpg.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+        self.packet(&[
+            b"CRT\0\0DRA\0\0",
+            &len.to_be_bytes(),
+            &[1],
+            &width.to_be_bytes(),
+            &85u16.to_be_bytes(),
+            &x.to_be_bytes(),
+            &y.to_be_bytes(),
+        ])?;
+        for block in jpg.chunks(512) {
+            self.packet(&[block])?;
         }
-        Ok(packets)
+        Ok(1 + jpg.len().div_ceil(512) as u64)
+    }
+    pub fn direct_button(&mut self, i: usize, jpg: &[u8]) -> io::Result<u64> {
+        let (x, y) = button_origin(i).ok_or(io::ErrorKind::InvalidInput)?;
+        self.direct(x, y, 85, jpg)
     }
     pub fn draw(&mut self, index: usize, jpg: &[u8]) -> io::Result<()> {
         if self.osd.is_some() {
@@ -237,7 +240,7 @@ impl Pad {
             |o| std::mem::take(&mut o.released),
         )
     }
-    pub fn read(&mut self) -> io::Result<Option<usize>> {
+    pub fn read(&mut self, drawing: bool) -> io::Result<Option<usize>> {
         unsafe {
             if self
                 .osd
@@ -266,7 +269,7 @@ impl Pad {
                 if GetLastError() != ERROR_IO_PENDING {
                     return Err(io::Error::last_os_error());
                 }
-                if WaitForSingleObject(self.event, 80) != WAIT_OBJECT_0 {
+                if WaitForSingleObject(self.event, if drawing { 0 } else { 80 }) != WAIT_OBJECT_0 {
                     CancelIoEx(h, &op);
                 }
                 // Always drain cancellation before dropping op and buf.
@@ -283,6 +286,16 @@ impl Pad {
             Ok(self.edges.process(&buf[..n as usize]))
         }
     }
+}
+#[test]
+fn direct_button_coordinates_match_bat() {
+    for (row, x) in [49, 198, 347].into_iter().enumerate() {
+        for (col, y) in [738, 590, 442, 294, 146].into_iter().enumerate() {
+            assert_eq!(button_origin(6 * row + col), Some((x, y)));
+        }
+        assert_eq!(button_origin(6 * row + 5), None);
+    }
+    assert_eq!(button_origin(18), None);
 }
 #[test]
 fn positions() {

@@ -81,6 +81,42 @@ impl Client {
         Self { tx, status, done }
     }
 }
+#[derive(Default)]
+struct Strip {
+    target: Vec<Vec<u8>>,
+    sent: [Vec<u8>; hid::STRIP_EDGES.len() - 1],
+}
+impl Strip {
+    fn next(&self) -> Option<usize> {
+        self.target
+            .iter()
+            .zip(&self.sent)
+            .position(|(target, sent)| target != sent)
+    }
+}
+
+#[test]
+fn clock_only_updates_changed_segments() {
+    let mut book = blank();
+    let page = book.profiles[0].pages[0].clone();
+    book.backgrounds.entry(page).or_default().strip = "clock".into();
+    let mut values: [String; 18] = Default::default();
+    values[11] = "12".into();
+    let mut strip = Strip::default();
+    strip.target = render::strip(&book, (0, 0), &values);
+    strip.sent.clone_from_slice(&strip.target);
+    assert_eq!(strip.next(), None);
+    values[11] = "13".into();
+    strip.target = render::strip(&book, (0, 0), &values);
+    let mut changes = 0;
+    while let Some(i) = strip.next() {
+        assert!((2..=4).contains(&i));
+        strip.sent[i].clone_from(&strip.target[i]);
+        changes += 1;
+    }
+    assert!((1..=3).contains(&changes));
+}
+
 struct Runtime {
     out: Arc<Mutex<Status>>,
     book: Option<Arc<Book>>,
@@ -143,7 +179,8 @@ impl Runtime {
         let mut was_joined = false;
         let version = pad.firmware();
         let dra = !custom && version == "V2.293S.00.003";
-        let mut strip = Vec::new();
+        let mut strip = Strip::default();
+        let mut buttons = std::collections::VecDeque::<(usize, Vec<u8>)>::new();
         {
             let mut status = self.out.lock().unwrap();
             status.info = format!("Подключён · {version}");
@@ -168,6 +205,7 @@ impl Runtime {
                         match r {
                             Request::Refresh => {
                                 sent = Default::default();
+                                strip = Strip::default();
                                 dirty = true;
                                 prev_light = 0;
                             }
@@ -218,11 +256,20 @@ impl Runtime {
                             .get(&book.profiles[self.pos.0].pages[self.pos.1])
                             .is_some_and(|bg| !bg.strip.is_empty());
                     let direct = dra && joined;
+                    let incremental = direct && was_joined;
+                    if dirty {
+                        // Only completed transfers are in sent. Rebuild pending writes from the newest draft.
+                        buttons.clear();
+                    }
                     if (custom || dra) && was_joined && !joined {
                         if custom {
                             pad.draw(5, &[3, 35, 0, 10, 0, 150, 1, 85, 0, 0, 0])?;
                         }
-                        strip.clear();
+                        strip = Strip::default();
+                        if dra {
+                            // DRA changed only the front buffer. Rebuild BAT before the next STP.
+                            sent = Default::default();
+                        }
                         for n in [5, 11, 17] {
                             sent[n].clear();
                         }
@@ -301,6 +348,10 @@ impl Runtime {
                             if sent[i] == cache[i] {
                                 continue;
                             }
+                            if incremental {
+                                buttons.push_back((i, cache[i].clone()));
+                                continue;
+                            }
                             sent[i].clone_from(&cache[i]);
                         }
                         pad.draw(i, &sent[i])?;
@@ -314,14 +365,8 @@ impl Runtime {
                         pad.cmd(b"STP")?;
                         count += 1;
                     }
-                    if direct && (strip_dirty || count != 0) {
-                        if strip_dirty {
-                            strip = render::strip(book, self.pos, &values);
-                        }
-                        if count != 0 {
-                            thread::sleep(Duration::from_millis(20));
-                        }
-                        count += pad.strip(&strip)?;
+                    if direct && strip_dirty {
+                        strip.target = render::strip(book, self.pos, &values);
                     }
                     let mut s = self.out.lock().unwrap();
                     s.pos = self.pos;
@@ -334,7 +379,26 @@ impl Runtime {
                     dirty = false;
                 }
             }
-            let pressed = pad.read()?;
+            // Between complete JPEG transfers give input and navigation priority.
+            let start = Instant::now();
+            let packets = if let Some((i, jpg)) = buttons.pop_front() {
+                let n = pad.direct_button(i, &jpg)?;
+                sent[i] = jpg;
+                n
+            } else if let Some(i) = strip.next() {
+                let x = hid::STRIP_EDGES[i];
+                let n = pad.direct(35 + x, 10, hid::STRIP_EDGES[i + 1] - x, &strip.target[i])?;
+                strip.sent[i].clone_from(&strip.target[i]);
+                n
+            } else {
+                0
+            };
+            if packets != 0 {
+                let mut s = self.out.lock().unwrap();
+                s.packets += packets;
+                s.last_ms = start.elapsed().as_secs_f32() * 1000.;
+            }
+            let pressed = pad.read(!buttons.is_empty() || strip.next().is_some())?;
             let up = pad.releases();
             if hold
                 .as_ref()
