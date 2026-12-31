@@ -41,7 +41,6 @@ pub struct Editor {
 fn blank() -> Book {
     let mut b = Book {
         brightness: 70,
-
         ..Default::default()
     };
     b.add(None);
@@ -59,6 +58,9 @@ impl Editor {
         } else {
             blank()
         };
+        Self::with_book(client, book, message)
+    }
+    fn with_book(client: worker::Client, book: Book, message: String) -> Self {
         let saved = Arc::new(book.clone());
         if message.is_empty() {
             let _ = client.tx.send(Request::Apply(saved.clone(), (0, 0)));
@@ -113,7 +115,7 @@ impl Editor {
         }
     }
     fn tiles(&mut self, ui: &mut Ui, status: &worker::Status) {
-        let size = ((ui.available_width() - 65.) / 6.).clamp(42., 85.);
+        let size = ((ui.available_width() - 59.) / 6.).clamp(38., 105.).floor();
         let (area, _) =
             ui.allocate_exact_size(vec2(size * 6. + 58., size * 3. + 16.), Sense::hover());
         let strip = area.min + vec2(size * 5. + 58., 0.);
@@ -242,7 +244,25 @@ impl Editor {
         } else {
             format!("Кнопка {}", self.idx / 6 * 5 + self.idx % 6 + 1)
         };
-        ui.heading(key);
+        ui.horizontal(|ui| {
+            if let Some((_, _, icon)) = &self.textures[self.idx] {
+                ui.add(egui::Image::new((icon.id(), Vec2::splat(56.))).corner_radius(6));
+            }
+            ui.vertical(|ui| {
+                ui.heading(key);
+                let selected = &self.book.keys(self.pos)[self.idx];
+                ui.colored_label(
+                    MUTED,
+                    if side {
+                        "Только отображение"
+                    } else if selected.action.is_empty() {
+                        "Нет действия"
+                    } else {
+                        selected.label()
+                    },
+                );
+            });
+        });
         ui.add_space(5.);
         if side
             && self
@@ -286,9 +306,15 @@ impl Editor {
             }
         });
         ui.add_space(8.);
+        ui.label(if side {
+            "Виджет"
+        } else {
+            "Действие"
+        });
         egui::ComboBox::from_id_salt("deck_action")
             .selected_text(k.label())
-            .width(210.)
+            .width(ui.available_width())
+            .truncate()
             .show_ui(ui, |ui| {
                 for &(id, title) in ACTIONS {
                     if side && !id.is_empty() && !stats::dynamic(id) {
@@ -332,7 +358,8 @@ impl Editor {
                 .unwrap_or_default();
             for n in 0..2 {
                 egui::ComboBox::from_id_salt(("audio", n))
-                    .width(225.)
+                    .width(ui.available_width())
+                    .truncate()
                     .selected_text(
                         self.outputs
                             .iter()
@@ -353,7 +380,10 @@ impl Editor {
             }
         }
         if k.action == "rotate" {
+            ui.label("Открыть профиль");
             egui::ComboBox::from_id_salt("deck_target")
+                .width(ui.available_width())
+                .truncate()
                 .selected_text(names.get(k.destination).map_or("Выбрать", |v| v.0.as_str()))
                 .show_ui(ui, |ui| {
                     for (n, (name, _)) in names.iter().enumerate() {
@@ -386,7 +416,7 @@ impl Editor {
             });
         }
         ui.separator();
-        ui.label("Иконка PNG или JPEG · путь или перетащи файл");
+        ui.label("Иконка");
         let mut load = false;
         if let Some(path) = ui
             .ctx()
@@ -395,7 +425,10 @@ impl Editor {
             self.file = path.display().to_string();
             load = true;
         }
-        ui.text_edit_singleline(&mut self.file);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.file)
+                .hint_text("Перетащи PNG, JPEG или вставь путь"),
+        );
         ui.horizontal(|ui| {
             if ui.button("Загрузить").clicked() || load {
                 match render::load(Path::new(self.file.trim_matches('"'))) {
@@ -480,6 +513,7 @@ impl Editor {
         }
     }
     fn inspector(&mut self, ui: &mut Ui) {
+        ui.spacing_mut().text_edit_width = ui.available_width() - 10.;
         ui.horizontal(|ui| {
             for (mode, name) in [(false, "Назначение"), (true, "Оформление")] {
                 if device_tab(ui, name, self.design == mode) && self.design != mode {
@@ -505,7 +539,8 @@ impl Editor {
             ui.label("Профиль");
             egui::ComboBox::from_id_salt("akpProfile")
                 .selected_text(&self.book.profiles[pos.0].name)
-                .width(165.)
+                .width((ui.available_width() - 225.).clamp(105., 250.))
+                .truncate()
                 .show_ui(ui, |ui| {
                     for (n, profile) in self.book.profiles.iter().enumerate() {
                         if ui.selectable_label(pos.0 == n, &profile.name).clicked() {
@@ -518,16 +553,18 @@ impl Editor {
                 pos = (self.book.profiles.len() - 1, 0);
                 self.dirty = true;
             }
-            if ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.book.profiles[pos.0].name)
-                        .desired_width(132.)
-                        .hint_text("Название"),
-                )
-                .changed()
-            {
-                self.dirty = true;
-            }
+            ui.menu_button("Переименовать", |ui| {
+                ui.label("Название профиля");
+                let response = ui.text_edit_singleline(&mut self.book.profiles[pos.0].name);
+                if response.changed() {
+                    self.dirty = true;
+                }
+                if ui.button("Готово").clicked()
+                    || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                {
+                    ui.close();
+                }
+            });
         });
         ui.add_space(6.);
         ui.horizontal_wrapped(|ui| {
@@ -552,7 +589,9 @@ impl Editor {
         if pos != self.pos {
             self.select(pos);
         }
-        ui.add_space(12.);
+        ui.add_space(6.);
+        ui.separator();
+        ui.add_space(6.);
         self.tiles(ui, status);
         ui.add_space(10.);
         ui.colored_label(
@@ -606,22 +645,39 @@ impl Editor {
             })
             .inner;
         ui.add_space(12.);
-        if ui.available_width() > 900. {
+        let width = ui.available_width();
+        ui.spacing_mut().interact_size.y = 26.;
+        if width >= 850. {
+            let gap = 14.;
+            let left = (width * 0.59).min(720.).floor();
+            // Frame inherits its parent's flow. Give each card its own vertical
+            // layout before laying out the controls, even in a horizontal row.
             ui.horizontal_top(|ui| {
-                panel().show(ui, |ui| {
-                    ui.set_width(578.);
-                    self.layout(ui, &status);
-                });
-                let width = (ui.available_width() - 30.).max(245.);
-                panel().show(ui, |ui| {
-                    ui.set_width(width);
-                    self.inspector(ui);
-                });
+                ui.spacing_mut().item_spacing.x = gap;
+                for (is_grid, w) in [(true, left), (false, width - left - gap)] {
+                    ui.allocate_ui_with_layout(vec2(w, 0.), Layout::top_down(Align::Min), |ui| {
+                        ui.spacing_mut().item_spacing = vec2(7., 6.);
+                        panel().show(ui, |ui| {
+                            ui.set_width(w - 28.);
+                            if is_grid {
+                                self.layout(ui, &status);
+                            } else {
+                                self.inspector(ui);
+                            }
+                        });
+                    });
+                }
             });
         } else {
-            panel().show(ui, |ui| self.layout(ui, &status));
+            panel().show(ui, |ui| {
+                ui.set_width(width - 28.);
+                self.layout(ui, &status);
+            });
             ui.add_space(10.);
-            panel().show(ui, |ui| self.inspector(ui));
+            panel().show(ui, |ui| {
+                ui.set_width(width - 28.);
+                self.inspector(ui);
+            });
         }
         ui.add_space(10.);
         ui.horizontal_wrapped(|ui| {

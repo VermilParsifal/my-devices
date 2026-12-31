@@ -143,3 +143,73 @@ fn strip_overlay_preserves_widgets_and_button_bindings() {
     b.backgrounds.get_mut("0").unwrap().strip.clear();
     assert_eq!(b.visual((0, 0), 5).action, "memory");
 }
+
+#[test]
+fn editor_fits_dashboard() {
+    let (tx, _rx) = std::sync::mpsc::channel();
+    let client = worker::Client::start(microphone::Client::new(tx));
+    // Keep the worker idle, even when a real AKP153R is attached.
+    let mut b = blank();
+    for _ in 1..6 {
+        b.add(Some(0));
+    }
+    let page = b.pages.get_mut("0").unwrap();
+    page[0].action = "rotate".into();
+    page[1].action = "hotkey".into();
+    page[1].value = "Insert".into();
+    let mut editor = Editor::with_book(client, b, "offline".into());
+    let ctx = Context::default();
+    configure_theme(&ctx);
+    for width in [600., 896., 920., 1104., 1440.] {
+        for (idx, design) in [(0, false), (1, false), (5, false), (5, true)] {
+            editor.idx = idx;
+            editor.design = design;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1400.))),
+                ..Default::default()
+            };
+            let mut bounds = Rect::NOTHING;
+            let mut out = ctx.run_ui(input, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        Frame::new()
+                            .inner_margin(Margin::symmetric(28, 24))
+                            .show(ui, |ui| {
+                                editor.show(ui);
+                                bounds = ui.min_rect();
+                            });
+                    });
+            });
+            out.textures_delta.clear();
+            assert!(bounds.right() <= width - 26., "{width}: {bounds:?}");
+            let label = |name: &str| {
+                out.shapes
+                    .iter()
+                    .find_map(|s| {
+                        if let egui::Shape::Text(t) = &s.shape
+                            && t.galley.text() == name
+                        {
+                            Some(t.pos)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| panic!("missing {name} at {width}"))
+            };
+            let profile = label("Профиль");
+            let pages = label("Страница");
+            let brightness = label("Яркость");
+            let settings = label("Назначение");
+            let save = label("Сохранить и применить");
+            assert!(pages.y > profile.y && brightness.y > pages.y + 175.);
+            if width >= 920. {
+                assert!(settings.x > width * 0.5 && settings.y < pages.y);
+                assert!(save.y < 760.);
+            } else {
+                assert!(settings.y > brightness.y);
+            }
+            assert!(save.y > brightness.y && save.y > settings.y);
+        }
+    }
+}
