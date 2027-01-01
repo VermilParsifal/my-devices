@@ -6,7 +6,7 @@ typedef struct { u8 c[3]; } RGB;
 typedef struct { u8 x, y; } Point;
 typedef struct { u16 age; u8 key; RGB color; } Hit;
 enum { BREATH, RIPPLE, SHADOW, FLOOD };
-enum { KEYS = 126, LIMIT = 16 };
+enum { KEYS = 126, STRIP = 19, LEDS = KEYS + 2*STRIP, LIMIT = 16 };
 typedef struct {
     RGB base, palette[12];
     u8 mode, count, cursor, brightness, radius, speed, random;
@@ -16,7 +16,7 @@ typedef struct {
     u8 used;
 } State;
 State state;
-RGB output[KEYS];
+RGB output[LEDS];
 
 static void pop(State *s) {
     if (s->mode == FLOOD) s->base = s->hits[0].color;
@@ -46,7 +46,9 @@ static RGB blend(RGB a, RGB b, unsigned weight) {
     return a;
 }
 
-void tick(State *s, const Point *pos, RGB *out) {
+// Side LEDs follow the same fronts. Independent mode leaves their buffer alone.
+// Positions: key matrix first, then left and right strips from top to bottom.
+void tick(State *s, const Point *pos, RGB *out, u8 linked) {
     const RGB black = {{0,0,0}};
     RGB bg = s->base;
     if (s->mode == BREATH) {
@@ -57,7 +59,7 @@ void tick(State *s, const Point *pos, RGB *out) {
             if (++s->cursor >= s->count) s->cursor = 0;
         }
     }
-    for (int i = 0; i < KEYS; ++i) {
+    for (int i = 0; i < (linked ? LEDS : KEYS); ++i) {
         RGB c = bg;
         unsigned best = 0;
         for (int j = 0; j < s->used; ++j) {
@@ -97,19 +99,32 @@ void tick(State *s, const Point *pos, RGB *out) {
 #ifdef HOST_TEST
 #include <assert.h>
 int main(void) {
-    Point p[KEYS] = {{0,0},{4,0},{80,20}};
+    Point p[LEDS] = {{4,0},{8,0},{84,20}};
+    for (int i=0; i<STRIP; ++i) {
+        p[KEYS+i] = (Point){0, i*20/(STRIP-1)};
+        p[KEYS+STRIP+i] = (Point){88, i*20/(STRIP-1)};
+    }
     for (int mode = 0; mode <= FLOOD; ++mode) {
         State s = {.mode=mode,.brightness=50,.speed=10,.period=120,.attack=10,
                    .decay=15,.count=2,.palette={{{255,0,0}},{{0,255,0}}}};
+        output[KEYS].c[0]=77;
+        tick(&s,p,output,0);
+        assert(output[KEYS].c[0]==77);
+        s.phase=0;
         press(&s,0);
-        tick(&s,p,output);
+        tick(&s,p,output,1);
         if (mode == RIPPLE || mode == FLOOD) assert(output[0].c[0]==128 && !output[2].c[0]);
         for (int t=1; t<=300; ++t) {
-            tick(&s,p,output);
-            if (t==10 && mode!=BREATH) assert(output[1].c[0]==128);
+            tick(&s,p,output,1);
+            if (t==10 && mode!=BREATH) {
+                assert(output[1].c[0]==128 && output[KEYS].c[0]==128);
+                if (mode!=SHADOW) assert(!output[LEDS-1].c[0]);
+            }
+            assert(output[1].c[0]==output[KEYS].c[0]);
             if (t==60 && mode==BREATH) assert(output[0].c[0]==128);
         }
         assert(!s.used);
+        assert(output[LEDS-1].c[0]==output[2].c[0]);
         if (mode!=BREATH) assert(output[2].c[0]==(mode==FLOOD ? 128 : 0));
         for (int k=0;k<32;++k) press(&s,k);
         assert(s.used==(mode==BREATH ? 0 : LIMIT));

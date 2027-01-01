@@ -205,6 +205,13 @@ pub(super) fn centers() -> [waves::Point; 126] {
     points
 }
 impl Studio {
+    fn dark_strips(&self) -> bool {
+        // The v104 live frame has no strip addresses. Keep gallery artwork visible.
+        !self.data.config.independent
+            && self.tab == 0
+            && (self.sub == 4
+                || (self.data.resume_effect && self.stream.is_some() && !matches!(self.sub, 1 | 3)))
+    }
     pub(super) fn board(&mut self, ui: &mut Ui) {
         let paint = self.tab == 0 && matches!(self.sub, 1 | 3);
         let light = self.data.config.lights[0];
@@ -229,6 +236,7 @@ impl Studio {
             Stroke::new(1.6, OUTLINE),
             StrokeKind::Inside,
         );
+        let dark_strips = self.dark_strips();
         for (bank, x) in [0., 24.9].into_iter().enumerate() {
             let strip =
                 Rect::from_min_size(r.min + vec2(x * unit, 0.), vec2(unit * 1.1, r.height()));
@@ -246,7 +254,9 @@ impl Studio {
                     vec2(unit * 1.1 - 8., (r.height() - 6.) / 19. - 2.),
                 );
                 let idx = bank * 19 + i;
-                let color = if paint || (!self.data.config.independent && light.mode == 13) {
+                let color = if dark_strips {
+                    Color32::BLACK
+                } else if paint || (!self.data.config.independent && light.mode == 13) {
                     if paint && self.sub == 1 {
                         let hit = ui.interact(
                             led,
@@ -564,6 +574,18 @@ impl Studio {
     fn effect_preview(s: &mut Self, ui: &mut Ui) {
         use waves::Kind;
         s.board(ui);
+        ui.horizontal_wrapped(|ui| {
+            let mut independent = s.data.config.independent;
+            if ui.checkbox(&mut independent, "Независимая подсветка боков").changed() {
+                s.run(ui, Job::Sync(independent));
+            }
+            if s.data.config.independent && ui.button("Настроить бока…").clicked() {
+                s.sub = 2;
+            }
+        });
+        if !s.data.config.independent {
+            ui.weak("В своих эффектах бока не светятся. Включи независимую подсветку, чтобы выбрать для них отдельный эффект.");
+        }
         if s.data.waves.kind != Kind::Breath {
             if s.stream.is_none() {
                 ui.label("Нажми на клавишу на схеме для предпросмотра.");
@@ -1078,6 +1100,24 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
 mod wave_tests {
     use super::*;
     use waves::{Effects, Kind, pixel};
+    #[test]
+    fn live_strips_follow_the_independent_setting() {
+        let mut s = Studio { sub: 4, ..Default::default() };
+        s.data.config.independent = false;
+        assert!(s.dark_strips());
+        s.data.config.independent = true;
+        assert!(!s.dark_strips());
+        s.data.config.independent = false;
+        s.sub = 0;
+        assert!(!s.dark_strips());
+        s.data.resume_effect = true;
+        s.stream = Some(std::sync::mpsc::channel().0);
+        assert!(s.dark_strips());
+        for page in [1, 3] {
+            s.sub = page;
+            assert!(!s.dark_strips());
+        }
+    }
     #[test]
     fn independent_brightness_scales_final_frame() {
         let p = centers();
