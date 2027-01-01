@@ -123,6 +123,39 @@ fn tint(l: Light, x: f32, y: f32, time: f32) -> Color32 {
     };
     c.gamma_multiply((0.1 + 0.9 * a) * l.bright as f32 / 4.)
 }
+fn strip_tint(l: Light, i: usize, now: f32) -> Color32 {
+    let phase = now * (1. + l.speed as f32);
+    let y = i as f32 / 19.;
+    let (hue, level) = match l.mode {
+        0 => return Color32::BLACK,
+        1 => (0., 1.),
+        2 => {
+            let k = phase / 5.;
+            (
+                k.floor() / 7.,
+                (std::f32::consts::PI * k.fract()).sin().powi(2),
+            )
+        }
+        3 => (phase / 12., 1.),
+        4 => (phase / 6. + y, 1.),
+        5 => {
+            let tick = (phase * 6.).floor() as usize;
+            let age = (tick + i) % 19;
+            (
+                ((tick.saturating_sub(age) * 5) % 7) as f32 / 7.,
+                if age == 0 { 1. } else { 0.08 },
+            )
+        }
+        _ => return Color32::BLACK,
+    };
+    let [r, g, b] = l.rgb;
+    let c = if l.rainbow || l.mode == 3 {
+        Color32::from(egui::ecolor::Hsva::new(hue.fract(), 1., 1., 1.))
+    } else {
+        Color32::from_rgb(r, g, b)
+    };
+    c.gamma_multiply(level * l.bright as f32 / 4.)
+}
 impl Studio {
     pub(super) fn board(&mut self, ui: &mut Ui) {
         let paint = self.tab == 0 && matches!(self.sub, 1 | 3);
@@ -148,7 +181,7 @@ impl Studio {
             Stroke::new(1.6, OUTLINE),
             StrokeKind::Inside,
         );
-        for x in [0., 24.9] {
+        for (bank, x) in [0., 24.9].into_iter().enumerate() {
             let strip =
                 Rect::from_min_size(r.min + vec2(x * unit, 0.), vec2(unit * 1.1, r.height()));
             ui.painter().rect(
@@ -158,26 +191,52 @@ impl Studio {
                 Stroke::new(1., OUTLINE),
                 StrokeKind::Inside,
             );
-            for i in 0..20 {
-                let y = i as f32 / 20.;
+            for i in 0..19 {
+                let y = i as f32 / 19.;
                 let led = Rect::from_min_size(
                     strip.min + vec2(4., y * (r.height() - 6.) + 3.),
-                    vec2(unit * 1.1 - 8., (r.height() - 6.) / 20. - 2.),
+                    vec2(unit * 1.1 - 8., (r.height() - 6.) / 19. - 2.),
                 );
-                ui.painter().rect_filled(
-                    led,
-                    2,
-                    tint(
-                        side,
-                        if self.data.config.independent {
-                            y
-                        } else {
-                            x / 25.
-                        },
-                        y,
-                        now as f32,
-                    ),
-                );
+                let idx = bank * 19 + i;
+                let color = if paint || (!self.data.config.independent && light.mode == 13) {
+                    if paint && self.sub == 1 {
+                        let hit = ui.interact(
+                            led,
+                            ui.scope_id().with(("strip", idx)),
+                            Sense::click_and_drag(),
+                        );
+                        if hit.clicked()
+                            || ui.rect_contains_pointer(led)
+                                && ui.input(|i| i.pointer.primary_down())
+                        {
+                            if self.pipette {
+                                self.brush = self.data.strip[idx];
+                                self.pipette = false;
+                            } else {
+                                self.data.strip[idx] = self.brush;
+                            }
+                        }
+                        if hit.secondary_clicked() {
+                            self.data.strip[idx] = [0; 3];
+                        }
+                        hit.on_hover_text(format!(
+                            "{} · {}",
+                            if bank == 0 {
+                                "Левая"
+                            } else {
+                                "Правая"
+                            },
+                            i + 1
+                        ));
+                    }
+                    let [r, g, b] = self.data.strip[idx];
+                    Color32::from_rgb(r, g, b)
+                } else if self.data.config.independent {
+                    strip_tint(side, i, now as f32)
+                } else {
+                    tint(side, x / 25., y, now as f32)
+                };
+                ui.painter().rect_filled(led, 2, color);
             }
         }
         for (row, keys) in ROWS.iter().enumerate() {
@@ -444,10 +503,21 @@ impl Studio {
                 let reactive = matches!(l.mode, 21 | 22);
                 let locked = side && !s.data.config.independent;
                 if reactive {
-                    ui.colored_label(
-                        SUN,
-                        "Трансляция с ПК по 2,4 ГГц не подтверждена. Доступен только эскиз.",
-                    );
+                    let effect=*l;
+                    if effect.mode==21 {ui.label("Цвет основного экрана. Обработка локальная, без сохранения изображения.");}else{
+                        ui.horizontal_wrapped(|ui|{
+                            ui.label("Источник ритма");
+                            ui.radio_value(&mut s.microphone,false,"Системный звук");
+                            ui.radio_value(&mut s.microphone,true,"Микрофон");
+                        });
+                        ui.label("Уровень устройства по умолчанию в Windows. Звук не записывается.");
+                    }
+                    if ui.button("Запустить по 2,4 ГГц").clicked(){
+                        let (tx,rx)=std::sync::mpsc::channel();
+                        s.stream=Some(tx);
+                        s.run(ui,Job::Stream(effect,s.microphone,rx));
+                    }
+                    return;
                 }
                 if locked {
                     ui.label("Отключи синхронизацию, чтобы применить выбранный эффект отдельно.");
@@ -495,7 +565,13 @@ impl Studio {
     fn gallery(&mut self, ui: &mut Ui) {
         self.split(ui,|s,ui|{
 if s.sub==1{
-ui.heading("Цвет клавиш");
+ui.heading("Клавиши и 38 диодов");
+ui.label("Клик или протяжка по полосам меняет отдельные диоды.");
+ui.horizontal_wrapped(|ui|{
+if ui.button("Левая").clicked(){s.data.strip[..19].fill(s.brush);}
+if ui.button("Правая").clicked(){s.data.strip[19..].fill(s.brush);}
+if ui.button("Очистить бока").clicked(){s.data.strip.fill([0;3]);}
+});
 ui.horizontal(|ui|{ui.color_edit_button_srgb(&mut s.brush);ui.label("Кисть");});
 ui.horizontal_wrapped(|ui|{for rgb in [[255,80,90],[255,192,80],[115,237,145],[30,204,240],[130,128,255],[244,126,224],[255;3],[0;3]]{
 if ui.add(egui::Button::new("").min_size(vec2(22.,22.)).fill(Color32::from_rgb(rgb[0],rgb[1],rgb[2]))).clicked(){s.brush=rgb}}});
@@ -511,13 +587,13 @@ if ui.button("Залить все").clicked(){s.data.pics[s.slot].fill(s.brush)}
 if ui.button("Очистить рисунок").clicked(){s.data.pics[s.slot].fill([0;3])}
 ui.separator();ui.text_edit_singleline(&mut s.name);
 if ui.button("В галерею").clicked(){let name=if s.name.trim().is_empty(){format!("Рисунок {}",s.data.gallery.len()+1)}else{s.name.clone()};
-s.data.gallery.push((name,s.data.pics[s.slot].clone()));s.save()}
+s.data.gallery.push((name,[s.data.pics[s.slot].as_slice(),s.data.strip.as_slice()].concat()));s.save()}
 }else{
 ui.heading("Мои рисунки");
 if s.data.gallery.is_empty(){ui.label("Добавляй рисунки из редактора.");}
 let mut remove=None;
 for (i,(n,p)) in s.data.gallery.iter().enumerate(){
-ui.horizontal(|ui|{if ui.button(n).clicked(){s.data.pics[s.slot]=p.clone();s.sub=1;}if ui.small_button("Удалить").clicked(){remove=Some(i)}});}
+ui.horizontal(|ui|{if ui.button(n).clicked(){s.data.pics[s.slot]=p[..126].to_vec();if p.len()==164{s.data.strip=p[126..].to_vec();}s.sub=1;}if ui.small_button("Удалить").clicked(){remove=Some(i)}});}
 if let Some(i)=remove{s.data.gallery.remove(i);s.save()}
 }
 },|s,ui|{
@@ -525,6 +601,11 @@ ui.horizontal_wrapped(|ui|{for i in 0..5{tab(ui,&mut s.slot,i,&format!("Рису
 s.board(ui);
 ui.horizontal_wrapped(|ui|{if ui.button("Прочитать рисунок").clicked(){s.run(ui,Job::ReadPic(s.slot as u8))}
 if ui.button("Записать и включить").clicked(){s.confirm=Some(Job::Picture(s.slot as u8,s.data.pics[s.slot].clone()))}});
+ui.horizontal_wrapped(|ui|{
+if ui.button("Прочитать бока").clicked(){s.run(ui,Job::ReadStrip);}
+if ui.button("Записать бока").clicked(){s.confirm=Some(Job::Strip(s.data.strip.clone()));}
+});
+ui.label("Карта боков общая. Для показа выбери «Свой рисунок» и включи синхронизацию. При выключенной синхронизации работает отдельный эффект.");
 ui.label("По умолчанию M1 / M2 переключают рисунки. Fn1 + M1 / M2 вызывают M3 / M4. Fn2 + M1 / M2 включают редактирование на клавиатуре.");
 });
     }

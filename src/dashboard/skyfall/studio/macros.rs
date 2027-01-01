@@ -441,12 +441,35 @@ impl Studio {
                 self.save();
             }
         });
+        if ui.button("Импорт SyncHUB в выбранный слой…").clicked()
+            && let Some(path) = dialog(false)
+        {
+            match synchub::load(path, self.layer) {
+                Ok(profile) => {
+                    self.data.presets.push(profile);
+                    self.message =
+                        "Профиль добавлен на ПК. Для записи используй кнопку в таблице.".into();
+                    self.problem = false;
+                    self.save();
+                }
+                Err(e) => {
+                    self.message = e.into();
+                    self.problem = true;
+                }
+            }
+        }
         let mut remove = None;
         egui::Grid::new("saved-profiles")
             .striped(true)
             .show(ui, |ui| {
-                for t in ["Название профиля", "Создан", "Слой", "Запись", "Действия"]
-                {
+                for t in [
+                    "Название профиля",
+                    "Создан",
+                    "Слой",
+                    "Запись",
+                    "Экспорт",
+                    "Действия",
+                ] {
                     ui.label(t);
                 }
                 ui.end_row();
@@ -460,6 +483,25 @@ impl Studio {
                     ui.label(LAYERS[p.layer as usize]);
                     if ui.button("Записать").clicked() {
                         self.confirm = Some(Job::Restore(p.layer, p.bindings.clone()));
+                    }
+                    if ui.button("JSON SyncHUB").clicked() {
+                        match synchub::encode(p) {
+                            Ok(bytes) => {
+                                if let Some(path) = dialog(true) {
+                                    self.problem = fs::write(path, bytes).is_err();
+                                    self.message = if self.problem {
+                                        "Ошибка экспорта"
+                                    } else {
+                                        "Экспортирован JSON назначений"
+                                    }
+                                    .into();
+                                }
+                            }
+                            Err(e) => {
+                                self.problem = true;
+                                self.message = e.into();
+                            }
+                        }
                     }
                     if ui.button("Удалить").clicked() {
                         remove = Some(i);
@@ -526,7 +568,9 @@ impl Studio {
 fn dialog(save: bool) -> Option<PathBuf> {
     use windows_sys::Win32::UI::Controls::Dialogs::*;
     let mut path = vec![0u16; 32768];
-    let filter: Vec<_> = "Библиотека Skyfall\0*.json\0\0".encode_utf16().collect();
+    let filter: Vec<_> = "Библиотека Skyfall\0*.json\0Все файлы\0*.*\0\0"
+        .encode_utf16()
+        .collect();
     let ext: Vec<_> = "json\0".encode_utf16().collect();
     unsafe {
         let mut d: OPENFILENAMEW = std::mem::zeroed();

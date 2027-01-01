@@ -1100,6 +1100,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "eframe",
+ "flate2",
  "image",
  "my-devices-gamepad",
  "serde",

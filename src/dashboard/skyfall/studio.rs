@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 pub(super) mod keyboard;
 mod macros;
+mod synchub;
 #[cfg(test)]
 mod tests;
 const EFFECTS: [&str; 23] = [
@@ -237,11 +238,16 @@ struct Workspace {
     effects: [Vec<Light>; 2],
     config: Config,
     pics: [Pic; 5],
+    #[serde(default = "blank_strip")]
+    strip: Pic,
     macros: Vec<Sequence>,
     gallery: Vec<(String, Pic)>,
     names: [String; 3],
     #[serde(default)]
     snapshots: [Vec<Binding>; 5],
+}
+fn blank_strip() -> Pic {
+    vec![[0; 3]; 38]
 }
 impl Default for Workspace {
     fn default() -> Self {
@@ -249,6 +255,7 @@ impl Default for Workspace {
             presets: vec![],
             effects: Default::default(),
             config: Config::default(),
+            strip: blank_strip(),
             pics: std::array::from_fn(|_| vec![[0; 3]; 126]),
             macros: vec![],
             gallery: vec![],
@@ -294,7 +301,11 @@ impl Workspace {
             .all(|(i, list)| list.len() <= 23 && list.iter().all(|v| v.validate(i == 1).is_ok()))
             && self.config.validate().is_ok()
             && self.pics.iter().all(|p| p.len() == 126)
-            && self.gallery.iter().all(|(_, p)| p.len() == 126)
+            && self.strip.len() == 38
+            && self
+                .gallery
+                .iter()
+                .all(|(_, p)| matches!(p.len(), 126 | 164))
             && self
                 .snapshots
                 .iter()
@@ -346,6 +357,9 @@ pub(super) enum Job {
     Macro(u8, Sequence),
     Picture(u8, Pic),
     ReadPic(u8),
+    Stream(Light, bool, std::sync::mpsc::Receiver<()>),
+    ReadStrip,
+    Strip(Pic),
 }
 pub(super) enum Output {
     Settings(Config),
@@ -353,6 +367,7 @@ pub(super) enum Output {
     Zone(bool, Light),
     Keys(u8, Vec<Binding>),
     Picture(u8, Pic),
+    Strip(Pic),
     Saved,
     Sequence(Sequence),
 }
@@ -384,6 +399,8 @@ pub(super) struct Studio {
     delay: u16,
     held: Vec<u8>,
     maps: [Vec<Binding>; 5],
+    microphone: bool,
+    stream: Option<std::sync::mpsc::Sender<()>>,
     pending: Option<Receiver<Result<Output, &'static str>>>,
     confirm: Option<Job>,
     message: String,
@@ -438,6 +455,7 @@ impl Studio {
             _ => Err("Обмен прервался"),
         };
         self.pending = None;
+        self.stream = None;
         self.problem = res.is_err();
         self.message = match res {
             Err(e) => e.into(),
@@ -464,6 +482,7 @@ impl Studio {
                             self.data.macros.push(m);
                         }
                     }
+                    Output::Strip(p) => self.data.strip = p,
                     Output::Saved => {}
                 }
                 "Данные подтверждены".into()
@@ -483,6 +502,15 @@ impl Studio {
         if !self.initialized && online && error.is_none() && self.pending.is_none() && !cfg!(test) {
             self.initialized = true;
             self.run(ui, Job::Read);
+        }
+        if self.stream.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("Эффект с ПК · 2,4 ГГц");
+                if ui.button("Остановить и вернуть подсветку").clicked()
+                {
+                    self.stream.take();
+                }
+            });
         }
         if self.record.is_some() {
             self.macros(ui);
@@ -620,6 +648,7 @@ Job::Reset=>"Сбросить клавиатуру? Прежние назнач�
 Job::Macro(i,_)=>format!("Перезаписать макрос №{} в памяти клавиатуры?",i+1),
 Job::Key(l,i,_) if *l<3 && matches!(*i,65|96|102)=>format!("Изменить {} в «{}»? Новое назначение заменит штатную функцию. Для возврата выбери «Стандартная».",match i {65=>"Fn2",96=>"M1",_=>"M2"},LAYERS[*l as usize]),
 Job::Key(l,i,_)=>format!("Изменить назначение в «{}»? Позиция {}.",LAYERS[*l as usize],i+1),
+Job::Strip(_)=>"Заменить общую карту 38 боковых диодов? Она одна для всех пяти рисунков. Для отображения выбери свой рисунок и включи синхронизацию.".to_owned(),
 Job::Picture(i,_)=>format!("Заменить рисунок №{} на клавиатуре и включить его?",i+1),
 _=>"Записать настройки?".to_owned()});
 ui.label("Перед записью закрой SyncHUB.");
@@ -627,6 +656,7 @@ ui.horizontal(|ui|{if ui.button("Отмена").clicked(){self.confirm=None}if u
 });
         }
         if back {
+            self.stream.take();
             self.deferred = None;
             self.live = false;
             self.initialized = false;

@@ -46,6 +46,7 @@ mod tests {
 }
 use super::super::studio::{Config, Job, Light, Output, Sequence, Timers, keyboard::safe_binding};
 use super::*;
+mod reactive;
 type Packet = [u8; 64];
 type Res<T> = Result<T, &'static str>;
 const ERR: &str = "Нет ответа. Разбуди клавиатуру и закрой SyncHUB.";
@@ -180,20 +181,28 @@ impl Link {
         }
         Ok(())
     }
+    fn strip(&self) -> Res<Vec<u8>> {
+        let mut data = Vec::new();
+        for i in 0..6 {
+            data.extend(self.block(&[147, 0, 255, i])?);
+        }
+        data.truncate(378);
+        Ok(data)
+    }
     fn upload(&self, cmd: u8, slot: u8, bytes: &[u8]) -> Res<()> {
         let count = bytes.len().div_ceil(56);
         for (i, b) in bytes.chunks(56).enumerate() {
             let end = u8::from(i + 1 == count);
-            let p = if cmd == 12 {
-                packet(&[12, slot, 255, i as u8, b.len() as u8, end], b)
+            let p = if matches!(cmd, 12 | 19) {
+                packet(&[cmd, slot, 255, i as u8, b.len() as u8, end], b)
             } else {
                 packet(&[11, slot, i as u8, 56, end], b)
             };
             self.write(p)?;
         }
         for (i, b) in bytes.chunks(64).enumerate() {
-            let r = if cmd == 12 {
-                self.block(&[140, slot, 255, i as u8])?
+            let r = if matches!(cmd, 12 | 19) {
+                self.block(&[128 + cmd, slot, 255, i as u8])?
             } else {
                 self.block(&[139, slot, i as u8])?
             };
@@ -251,6 +260,43 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
     if id[1..5] != 3057u32.to_le_bytes() || id[7..9] != [4, 1] {
         return Err("Для настройки требуется HTK3100UA v104.");
     }
+    if let Job::Stream(light, microphone, stop) = job {
+        let old = l.simple(135)?;
+        if l.simple(135)?[1..8] != old[1..8] {
+            return Err("Параметры света нестабильны.");
+        }
+        light.validate(false)?;
+        if !matches!(light.mode, 21 | 22) {
+            return Err("Неизвестный эффект ПК.");
+        }
+        let h = light.header(false);
+        l.write(packet(&h, &[]))?;
+        let active = l.simple(135)?;
+        if active[1..8] != h[1..8] {
+            return Err("Не удалось включить эффект.");
+        }
+        drop(_guard);
+        let result = reactive::play(&l, light.mode, microphone, stop);
+        let _lock = BUS.lock().unwrap_or_else(|e| e.into_inner());
+        // The last live frame may still be travelling over the receiver.
+        for _ in 0..12 {
+            let s = l.status()?;
+            if s[0] == 0 && s[5] == 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        if l.simple(135)?[1..8] == h[1..8] {
+            let mut restore = old;
+            restore[0] = 7;
+            l.write(packet(&restore[..8], &[]))?;
+            if l.simple(135)?[1..8] != old[1..8] {
+                return Err("Не удалось восстановить подсветку.");
+            }
+        }
+        result?;
+        return Ok(Output::Saved);
+    }
     match job {
         Job::Read => {}
         Job::Reset => {
@@ -266,7 +312,7 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         Job::Zone(side, v) => {
             v.validate(side)?;
             if matches!(v.mode, 21 | 22) {
-                return Err("Реактивная подсветка SyncHUB требует USB.");
+                return Err("Для эффекта с ПК нажми «Запустить».");
             }
             let main = if side {
                 if !independent(&l.simple(137)?)? {
@@ -386,6 +432,25 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         Job::Macro(slot, m) if slot < 16 => {
             l.upload(11, slot, &m.encode()?)?;
             return Ok(Output::Saved);
+        }
+        Job::ReadStrip => {
+            let data = l.strip()?;
+            return Ok(Output::Strip(
+                data[..114]
+                    .chunks_exact(3)
+                    .map(|v| [v[0], v[1], v[2]])
+                    .collect(),
+            ));
+        }
+        Job::Strip(pic) if pic.len() == 38 => {
+            // v104 ignores the slot byte. Keep all bytes beyond the 38 visible LEDs.
+            let mut data = l.strip()?;
+            let colors = pic.concat();
+            if data[..114] != colors {
+                data[..114].copy_from_slice(&colors);
+                l.upload(19, 0, &data)?;
+            }
+            return Ok(Output::Strip(pic));
         }
         Job::Picture(slot, pic) if slot < 5 && pic.len() == 126 => {
             l.upload(12, slot, &pic.concat())?;

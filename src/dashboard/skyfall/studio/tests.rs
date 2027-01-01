@@ -158,3 +158,42 @@ fn effects_keep_own_parameters() {
     assert!(w.config.lights[0] == main);
     assert!(w.valid());
 }
+
+#[test]
+#[ignore = "requires permission for screen or playback sampling and temporary light change"]
+fn live_pc_light() {
+    let mode = match std::env::var("SKYFALL_LIVE").as_deref() {
+        Ok("screen") => 21,
+        Ok("rhythm") => 22,
+        _ => panic!("select effect"),
+    };
+    crate::session::refresh();
+    assert!(!crate::session::locked(crate::session::generation()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(62));
+        drop(tx);
+    });
+    let light = Light {
+        mode,
+        rainbow: true,
+        ..Default::default()
+    };
+    assert!(matches!(
+        radio::execute(Job::Stream(light, false, rx)).unwrap(),
+        Output::Saved
+    ));
+}
+#[test]
+fn strip_legacy_and_gallery() {
+    let mut json = serde_json::to_value(Workspace::default()).unwrap();
+    json.as_object_mut().unwrap().remove("strip");
+    let mut w: Workspace = serde_json::from_value(json).unwrap();
+    assert_eq!(w.strip.len(), 38);
+    w.gallery.push(("old".into(), w.pics[0].clone()));
+    w.gallery
+        .push(("new".into(), [w.pics[0].clone(), w.strip.clone()].concat()));
+    assert!(w.valid());
+    w.strip.pop();
+    assert!(!w.valid());
+}
