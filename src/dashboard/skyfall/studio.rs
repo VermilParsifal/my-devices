@@ -373,9 +373,10 @@ impl Studio {
         text: String,
         hz: Option<u32>,
         error: Option<&str>,
+        online: bool,
     ) -> bool {
         self.update(ui);
-        if !self.initialized && hz.is_some() && !cfg!(test) {
+        if !self.initialized && online && error.is_none() && self.pending.is_none() && !cfg!(test) {
             self.initialized = true;
             self.run(ui, Job::Read);
         }

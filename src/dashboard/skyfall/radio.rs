@@ -95,19 +95,53 @@ fn battery(data: &[u8; 64]) -> Option<u8> {
     (matches!(data[6], 1 | 3) && data[3] == 0 && data[1] <= 100).then_some(data[1])
 }
 
+const NO_MODEL: &str = "Нет ответа на запрос модели. Повторим проверку автоматически.";
+const OTHER_MODEL: &str = "Приёмник сообщает другую модель клавиатуры.";
+
 fn verify(file: &File, status: &[u8; 64]) -> Option<bool> {
-    if status[0] != 0 || status[5] != 1 {
+    query_model(
+        *status,
+        |cmd, reply| request(file, cmd, reply),
+        thread::sleep,
+    )
+}
+
+// Called under BUS. Only the read-only model query may bypass a stuck ready bit.
+fn query_model(
+    mut status: [u8; 64],
+    mut exchange: impl FnMut(&[u8], bool) -> Option<[u8; 64]>,
+    mut wait: impl FnMut(Duration),
+) -> Option<bool> {
+    battery(&status)?;
+    for _ in 0..3 {
+        if status[0] == 0 && status[5] == 1 {
+            break;
+        }
+        wait(Duration::from_millis(100));
+        status = exchange(&[0xf7], true)?;
+        battery(&status)?;
+    }
+    if status[0] != 0 || status[5] > 1 {
         return None;
     }
-    // Route a model query to the keyboard, then collect its radio reply.
-    request(file, &[0xf6, 10], false)?;
-    request(file, &[0x8f, 0, 0, 0, 0, 0, 0, !0x8f], false)?;
-    for _ in 0..5 {
-        thread::sleep(Duration::from_millis(100));
-        let next = request(file, &[0xf7], true)?;
+    let recovering = status[5] == 0;
+    exchange(&[0xf6, 10], false)?;
+    if recovering {
+        wait(Duration::from_millis(100));
+        let routed = exchange(&[0xf7], true)?;
+        battery(&routed)?;
+        if routed[0] != 0 || routed[5] > 1 {
+            return None;
+        }
+    }
+    wait(Duration::from_millis(70));
+    exchange(&[0x8f, 0, 0, 0, 0, 0, 0, !0x8f], false)?;
+    for _ in 0..6 {
+        wait(Duration::from_millis(105));
+        let next = exchange(&[0xf7], true)?;
         battery(&next)?;
         if next[0] == 1 {
-            let data = request(file, &[0xfc], true)?;
+            let data = exchange(&[0xfc], true)?;
             return (data[0] == 0x8f)
                 .then(|| u32::from_le_bytes(data[1..5].try_into().unwrap()) == 3057);
         }
@@ -132,6 +166,53 @@ mod tests {
         s[6] = 3;
         s[1] = 101;
         assert_eq!(battery(&s), None);
+    }
+
+    #[test]
+    fn recover_stalled_receiver_with_read_only_probe() {
+        let mut busy = [0; 64];
+        busy[..7].copy_from_slice(&[0, 17, 0, 0, 1, 0, 1]);
+        let mut ready = busy;
+        ready[0] = 1;
+        ready[5] = 1;
+        let mut id = [0; 64];
+        id[..9].copy_from_slice(&[143, 241, 11, 0, 0, 5, 0, 4, 1]);
+        let mut replies = [busy, busy, busy, busy, busy, ready].into_iter();
+        let mut commands = Vec::new();
+        let result = query_model(
+            busy,
+            |cmd, reply| {
+                commands.push(cmd[0]);
+                match cmd {
+                    [0xf7] if reply => replies.next(),
+                    [0xf6, 10] | [143, 0, 0, 0, 0, 0, 0, 112] if !reply => Some([0; 64]),
+                    [0xfc] if reply => Some(id),
+                    _ => panic!("unexpected command"),
+                }
+            },
+            |_| {},
+        );
+        assert_eq!(result, Some(true));
+        assert_eq!(commands, [247, 247, 247, 246, 247, 143, 247, 247, 252]);
+    }
+
+    #[test]
+    fn never_probe_sleeping_keyboard_or_take_pending_reply() {
+        let mut status = [0; 64];
+        status[..7].copy_from_slice(&[1, 17, 0, 0, 1, 0, 1]);
+        assert_eq!(
+            query_model(
+                status,
+                |cmd, _| {
+                    assert_eq!(cmd, [247]);
+                    Some(status)
+                },
+                |_| {}
+            ),
+            None
+        );
+        status[3] = 1;
+        assert_eq!(query_model(status, |_, _| panic!(), |_| {}), None);
     }
 
     #[test]
@@ -189,17 +270,19 @@ pub(super) fn read(previous: &Sample) -> Sample {
         return result;
     };
     if let Some(level) = battery(&status) {
-        if !known || previous.level.is_none() {
+        if !known || previous.level.is_none() || status[5] == 0 {
             match verify(&file, &status) {
                 Some(true) => (),
                 Some(false) => {
-                    result.error = Some("Приёмник сообщает другую модель клавиатуры.");
+                    result.error = Some(OTHER_MODEL);
                     return result;
                 }
                 None => {
-                    result.error = Some(
-                        "Не удалось подтвердить модель. Если открыт SyncHUB, закрой его и повтори чтение.",
-                    );
+                    result.error = Some(NO_MODEL);
+                    // F7 still carries live battery data on an identified receiver.
+                    if known && previous.level.is_some() {
+                        result.level = Some(level);
+                    }
                     return result;
                 }
             }

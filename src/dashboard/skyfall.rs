@@ -149,8 +149,13 @@ impl Panel {
             _ if self.sample.receiver.is_empty() => "Нет приёмника".into(),
             _ => "Нет связи".into(),
         };
-        self.studio
-            .show(ui, text, self.sample.hz, self.sample.error)
+        self.studio.show(
+            ui,
+            text,
+            self.sample.hz,
+            self.sample.error,
+            self.sample.level.is_some(),
+        )
     }
 }
 

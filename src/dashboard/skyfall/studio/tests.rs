@@ -74,7 +74,7 @@ fn all_views() {
                 ..Default::default()
             },
             |ui| {
-                s.show(ui, "88%".to_owned(), Some(1000), None);
+                s.show(ui, "88%".to_owned(), Some(1000), None, true);
                 assert!(ui.min_rect().width() <= 1081.);
             },
         );

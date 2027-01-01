@@ -159,8 +159,10 @@ fn valid_block(cmd: u8, p: &Packet) -> bool {
 pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
     let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
     let l = Link(open().ok_or(ERR)?);
-    if verify(&l.0, &l.status()?) != Some(true) {
-        return Err("Не удалось подтвердить Skyfall 100. Закрой SyncHUB и повтори.");
+    match verify(&l.0, &l.status()?) {
+        Some(true) => (),
+        Some(false) => return Err(OTHER_MODEL),
+        None => return Err("Нет ответа на запрос модели. Операция отменена."),
     }
     let id = l.simple(143)?;
     if id[1..5] != 3057u32.to_le_bytes() || id[7..9] != [4, 1] {
