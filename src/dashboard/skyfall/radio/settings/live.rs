@@ -68,15 +68,17 @@ pub(super) fn play(
     let mut inputs: Vec<_> = keys()
         .filter_map(|h| Some((vk(h)?, pixel(h), false)))
         .collect();
-    let mut hits = Vec::new();
+    let mut hits = Pulses::default();
     let clock = Instant::now();
+    let mut activity = clock;
+    let mut paused = false;
     let mut last = None;
 
     let mut ages = [clock; 7];
     let mut priority = None;
     let mut pending_since = None;
     let mut epoch = crate::session::generation();
-    let mut idle = fx.render(points, 0., &[]);
+    let mut idle = fx.render(points, 0., &Pulses::default());
     let mut sent = clock;
     #[cfg(test)]
     let mut pulse = 0;
@@ -99,52 +101,80 @@ pub(super) fn play(
             thread::sleep(Duration::from_millis(60));
             continue;
         }
-        if let Some(next) = monitor.lock().ok().and_then(|mut view| view.edit.take()) {
+        let (edit, timeout) = monitor
+            .lock()
+            .map(|mut v| (v.edit.take(), v.timeout))
+            .unwrap_or_default();
+        if let Some(next) = edit {
+            activity = Instant::now();
             if !next.valid() {
                 return Err("Проверь настройки эффекта.");
             }
-            if next.kind != fx.kind {
+            if next.kind != fx.kind
+                || next.style().source != fx.style().source
+                || next.style().colors != fx.style().colors
+            {
                 hits.clear();
                 priority = None;
                 last = None;
             }
             *fx = next;
-            idle = fx.render(points, 0., &[]);
+            idle = fx.render(points, 0., &Pulses::default());
         }
-        let mut sample = |hits: &mut Vec<(usize, f64)>, priority: &mut Option<usize>| {
-            if fx.kind == Kind::Breath || crate::session::generation() != epoch {
-                return;
-            }
-            let now = clock.elapsed().as_secs_f64();
-            hits.retain(|&(_, start)| now - start < fx.lifetime() as f64);
-            #[cfg(test)]
-            if std::env::var_os("SKY_TEST_BANDS").is_some() {
-                if now > 0.5 + pulse as f64 * 0.61 {
-                    pulse += 1;
-                    hits.push((pixel(10), now));
-                    *priority = Some(pixel(10));
+        let mut sample =
+            |hits: &mut Pulses, priority: &mut Option<usize>, activity: &mut Instant| {
+                if crate::session::generation() != epoch {
+                    return;
                 }
-                return;
-            }
-            for (key, pos, held) in &mut inputs {
-                let down = unsafe { GetAsyncKeyState(*key) } < 0;
-                if down && !*held {
-                    if hits.len() >= 128 {
-                        hits.remove(0);
+                let now = clock.elapsed().as_secs_f64();
+                hits.expire(fx, now);
+                #[cfg(test)]
+                if std::env::var_os("SKY_TEST_BANDS").is_some() {
+                    if now > 0.5 + pulse as f64 * 0.61 {
+                        pulse += 1;
+                        hits.push(fx, pixel(10), now);
+                        *priority = Some(pixel(10));
                     }
-                    hits.push((*pos, now));
-                    *priority = Some(*pos);
+                    return;
                 }
-                *held = down;
+                for (key, pos, held) in &mut inputs {
+                    let down = unsafe { GetAsyncKeyState(*key) } < 0;
+                    if down {
+                        *activity = Instant::now();
+                    }
+                    if fx.kind != Kind::Breath && down && !*held {
+                        hits.push(fx, *pos, now);
+                        *priority = Some(*pos);
+                    }
+                    *held = down;
+                }
+            };
+        sample(&mut hits, &mut priority, &mut activity);
+        let inactive =
+            activity.elapsed() >= Duration::from_secs(timeout.unwrap_or(180).max(1) as u64);
+        if paused != inactive {
+            paused = inactive;
+            last = None;
+            pending_since = None;
+            if let Ok(mut view) = monitor.lock() {
+                view.paused = paused;
+                view.frame = None;
+                view.latency_ms = None;
             }
-        };
-        sample(&mut hits, &mut priority);
+        }
+        if paused {
+            // No LED packets or readiness polling. Normal tray polling remains.
+            thread::sleep(Duration::from_millis(12));
+            continue;
+        }
         // Wait before rendering: do not queue an animation computed while
         // the previous packet was still in flight.
-        if hits.is_empty()
+        if hits.items.is_empty()
             && fx.kind != Kind::Breath
             && last.is_some()
-            && last.as_ref() == Some(&idle)
+            && (hits
+                .base
+                .map_or_else(|| last.as_ref() == Some(&idle), |c| last == Some([c; 126])))
             && sent.elapsed() < Duration::from_millis(110)
         {
             thread::sleep(Duration::from_millis(2));
@@ -156,7 +186,7 @@ pub(super) fn play(
             if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                 return Ok(());
             }
-            sample(&mut hits, &mut priority);
+            sample(&mut hits, &mut priority, &mut activity);
             if crate::session::generation() != epoch {
                 continue 'frames;
             }
@@ -208,7 +238,7 @@ pub(super) fn play(
                             if crate::session::generation() != epoch {
                                 continue 'frames;
                             }
-                            sample(&mut hits, &mut priority);
+                            sample(&mut hits, &mut priority, &mut activity);
                             thread::sleep(Duration::from_millis(2));
                             let st = exchange(&l.0, &[247], true, 0, 0).ok_or(ERR)?;
                             battery(&st).ok_or(ERR)?;
@@ -253,7 +283,7 @@ pub(super) fn play(
                 if let Some(i) = key
                     && (i * 3 + 1) / 56 == page
                     && next[i] != old[i]
-                    && let Some((_, start)) = hits.last()
+                    && let Some((_, start, _)) = hits.items.last()
                 {
                     let ms = (clock.elapsed().as_secs_f64() - start) * 1000.;
                     if let Ok(mut view) = monitor.lock() {

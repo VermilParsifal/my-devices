@@ -387,7 +387,7 @@ pub(super) enum Output {
 pub(super) struct Studio {
     data: Workspace,
     monitor: waves::Monitor,
-    hits: Vec<(usize, f64)>,
+    hits: waves::Pulses,
     loaded: bool,
     tab: usize,
     sub: usize,
@@ -429,9 +429,21 @@ impl Studio {
     fn run(&mut self, ui: &Ui, job: Job) {
         self.launch(ui.ctx(), job)
     }
+    fn sync_timeout(&self) {
+        if let Ok(mut view) = self.monitor.lock() {
+            view.timeout = self.data.config.timers.map(|t| {
+                if t.radio == 0 {
+                    t.sleep
+                } else {
+                    t.radio.min(t.sleep)
+                }
+            });
+        }
+    }
     fn start_effect(&mut self, ctx: &Context) {
         let (tx, rx) = std::sync::mpsc::channel();
         self.monitor = Default::default();
+        self.sync_timeout();
         self.launch(
             ctx,
             Job::Custom(
@@ -574,6 +586,7 @@ impl Studio {
                     Output::Strip(p) => self.data.strip = p,
                     Output::Saved => {}
                 }
+                self.sync_timeout();
                 "Данные подтверждены".into()
             }
         };
@@ -740,9 +753,11 @@ impl Studio {
                 .monitor
                 .lock()
                 .ok()
-                .map(|v| (v.frame.is_some(), v.latency_ms));
-            let (connected, latency) = state.unwrap_or_default();
-            ui.label(if connected {
+                .map(|v| (v.frame.is_some(), v.latency_ms, v.paused));
+            let (connected, latency, paused) = state.unwrap_or_default();
+            ui.label(if paused {
+                "Экономия заряда · передача приостановлена до нажатия клавиши"
+            } else if connected {
                 "Эффект активен · возобновится при запуске my-devices"
             } else {
                 "Ожидаю клавиатуру · подключение повторится автоматически"

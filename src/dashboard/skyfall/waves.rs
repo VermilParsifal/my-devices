@@ -5,6 +5,8 @@ pub type Color = [u8; 3];
 #[derive(Default)]
 pub struct Display {
     pub frame: Option<Frame>,
+    pub timeout: Option<u16>,
+    pub paused: bool,
     pub edit: Option<Effects>,
     pub latency_ms: Option<f64>,
 }
@@ -18,9 +20,77 @@ pub enum Kind {
     Breath,
     Ripple,
     Shadow,
+    Flood,
+}
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum Source {
+    #[default]
+    Fixed,
+    Palette,
+    Random,
+}
+#[derive(Default)]
+pub struct Pulses {
+    pub items: Vec<(usize, f64, Color)>,
+    pub base: Option<Color>,
+    cursor: usize,
+}
+impl Pulses {
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+    pub fn expire(&mut self, fx: &Effects, now: f64) {
+        let n = self
+            .items
+            .partition_point(|&(_, t, _)| now - t >= fx.lifetime() as f64);
+        if n > 0 {
+            if fx.kind == Kind::Flood {
+                self.base = Some(self.items[n - 1].2);
+            }
+            self.items.drain(..n);
+        }
+    }
+    pub fn push(&mut self, fx: &Effects, pos: usize, now: f64) {
+        if fx.kind == Kind::Breath {
+            return;
+        }
+        let s = fx.style();
+        let color = match s.source {
+            Source::Fixed => s.color,
+            Source::Palette => {
+                let c = s.colors[self.cursor % s.colors.len()];
+                self.cursor = self.cursor.wrapping_add(1);
+                c
+            }
+            Source::Random => {
+                use std::hash::{BuildHasher, RandomState};
+                // Pick one saturated hue per press, independent of render cadence.
+                let hue = (RandomState::new().hash_one(now.to_bits()) % 1530) as usize;
+                let t = (hue % 255) as u8;
+                [
+                    [255, t, 0],
+                    [255 - t, 255, 0],
+                    [0, 255, t],
+                    [0, 255 - t, 255],
+                    [t, 0, 255],
+                    [255, 0, 255 - t],
+                ][hue / 255]
+            }
+        };
+        if self.items.len() >= 128 {
+            let (_, _, old) = self.items.remove(0);
+            if fx.kind == Kind::Flood {
+                self.base = Some(old);
+            }
+        }
+        self.items.push((pos, now, color));
+    }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Style {
+    pub source: Source,
+    pub colors: Vec<Color>,
     pub background: Color,
     pub dark: bool,
     pub color: Color,
@@ -33,6 +103,8 @@ pub struct Style {
 impl Default for Style {
     fn default() -> Self {
         Self {
+            source: Source::Fixed,
+            colors: vec![[30, 204, 240], [240, 30, 202], [255, 175, 24]],
             background: [8, 12, 32],
             dark: true,
             color: [30, 204, 240],
@@ -51,6 +123,16 @@ pub struct Effects {
     pub period: u8,
     pub ripple: Style,
     pub shadow: Style,
+    #[serde(default = "flood_style")]
+    pub flood: Style,
+}
+fn flood_style() -> Style {
+    Style {
+        source: Source::Palette,
+        full: true,
+        speed: 12,
+        ..Default::default()
+    }
 }
 impl Default for Effects {
     fn default() -> Self {
@@ -63,6 +145,7 @@ impl Default for Effects {
                 ..Default::default()
             },
             shadow: Style::default(),
+            flood: flood_style(),
         }
     }
 }
@@ -84,15 +167,19 @@ impl Effects {
     pub fn valid(&self) -> bool {
         (2..=12).contains(&self.palette.len())
             && (12..=100).contains(&self.period)
-            && [&self.ripple, &self.shadow].iter().all(|v| {
-                (1..=15).contains(&v.radius)
+            && self.flood.source != Source::Fixed
+            && [&self.ripple, &self.shadow, &self.flood].iter().all(|v| {
+                (2..=12).contains(&v.colors.len())
+                    && (1..=15).contains(&v.radius)
                     && (2..=16).contains(&v.speed)
                     && (100..=3000).contains(&v.attack)
                     && (150..=6000).contains(&v.decay)
             })
     }
     pub fn style(&self) -> &Style {
-        if self.kind == Kind::Ripple {
+        if self.kind == Kind::Flood {
+            &self.flood
+        } else if self.kind == Kind::Ripple {
             &self.ripple
         } else {
             &self.shadow
@@ -100,13 +187,15 @@ impl Effects {
     }
     pub fn lifetime(&self) -> f32 {
         let s = self.style();
-        if self.kind == Kind::Ripple {
+        if self.kind == Kind::Flood {
+            25. / s.speed as f32
+        } else if self.kind == Kind::Ripple {
             (if s.full { 26. } else { s.radius as f32 + 2. }) / s.speed as f32
         } else {
             (s.attack + s.decay) as f32 / 1000.
         }
     }
-    pub fn render(&self, points: &[Point; 126], time: f64, hits: &[(usize, f64)]) -> Frame {
+    pub fn render(&self, points: &[Point; 126], time: f64, hits: &Pulses) -> Frame {
         if self.kind == Kind::Breath {
             let phase = time * 10. / self.period as f64;
             let color = self.palette[phase as usize % self.palette.len()];
@@ -117,19 +206,29 @@ impl Effects {
             ); 126];
         }
         let s = self.style();
-        let bg = if s.dark { [0; 3] } else { s.background };
+        let bg = hits
+            .base
+            .unwrap_or(if s.dark { [0; 3] } else { s.background });
         let mut frame = [bg; 126];
         for h in keys() {
             let i = pixel(h);
             let [x, y] = points[i];
             let mut strength = 0f32;
-            for &(origin, start) in hits {
+            let mut color = s.color;
+            for &(origin, start, chosen) in &hits.items {
                 let age = (time - start) as f32;
                 if age < 0. || age > self.lifetime() {
                     continue;
                 }
                 let [a, b] = points[origin];
                 let d = (x - a).hypot(y - b);
+                if self.kind == Kind::Flood {
+                    let front = age * s.speed as f32 - d;
+                    if front >= 0. {
+                        frame[i] = mix(frame[i], chosen, front + 0.5);
+                    }
+                    continue;
+                }
                 if !s.full && d > s.radius as f32 + 0.5 {
                     continue;
                 }
@@ -139,9 +238,14 @@ impl Effects {
                     let ms = age * 1000.;
                     (ms / s.attack as f32).min(1. - (ms - s.attack as f32) / s.decay as f32)
                 };
-                strength = strength.max(t);
+                if t >= strength {
+                    strength = t;
+                    color = chosen;
+                }
             }
-            frame[i] = mix(bg, s.color, strength)
+            if self.kind != Kind::Flood {
+                frame[i] = mix(bg, color, strength);
+            }
         }
         frame
     }

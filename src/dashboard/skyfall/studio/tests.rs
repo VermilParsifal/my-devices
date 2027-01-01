@@ -291,3 +291,17 @@ fn change_running_effect_without_stopping() {
             .is_some_and(|v| v.kind == waves::Kind::Shadow)
     );
 }
+
+#[test]
+fn radio_timer_limits_animation() {
+    let mut s = Studio::default();
+    for (radio, sleep, want) in [(180, 300, 180), (0, 300, 300), (600, 300, 300)] {
+        s.data.config.timers = Some(Timers {
+            bluetooth: 60,
+            radio,
+            sleep,
+        });
+        s.sync_timeout();
+        assert_eq!(s.monitor.lock().unwrap().timeout, Some(want));
+    }
+}

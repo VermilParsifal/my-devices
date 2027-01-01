@@ -292,8 +292,7 @@ impl Studio {
             if let Some(frame) = self.monitor.lock().ok().and_then(|v| v.frame) {
                 return frame;
             }
-            self.hits
-                .retain(|&(_, t)| now - t <= self.data.waves.lifetime() as f64);
+            self.hits.expire(&self.data.waves, now);
             self.data.waves.render(&centers(), now, &self.hits)
         });
         geometry(|h, x, y, size, height| {
@@ -311,7 +310,7 @@ impl Studio {
                 self.selected = h;
                 self.preview = Some((h, now));
                 if custom && !matches!(h, 152..=154) {
-                    self.hits.push((waves::pixel(h), now));
+                    self.hits.push(&self.data.waves, waves::pixel(h), now);
                 }
                 if paint && self.sub == 1 {
                     if self.pipette {
@@ -424,6 +423,39 @@ impl Studio {
             self.edit_at = Some(Instant::now());
         }
     }
+    fn palette(ui: &mut Ui, colors: &mut Vec<waves::Color>) {
+        ui.label("Цвета по порядку");
+        let mut remove = None;
+        let removable = colors.len() > 2;
+        egui::Grid::new("effect-colors")
+            .num_columns(6)
+            .show(ui, |ui| {
+                for (i, c) in colors.iter_mut().enumerate() {
+                    ui.push_id(i, |ui| {
+                        ui.color_edit_button_srgb(c);
+                    });
+                    if ui
+                        .add_enabled(removable, egui::Button::new("×"))
+                        .on_hover_text("Удалить цвет")
+                        .clicked()
+                    {
+                        remove = Some(i);
+                    }
+                    if i % 3 == 2 {
+                        ui.end_row();
+                    }
+                }
+            });
+        if let Some(i) = remove {
+            colors.remove(i);
+        }
+        if ui
+            .add_enabled(colors.len() < 12, egui::Button::new("+ Цвет"))
+            .clicked()
+        {
+            colors.push([255; 3]);
+        }
+    }
     fn effect_controls(s: &mut Self, ui: &mut Ui) {
         use waves::Kind;
         ui.heading("Эффект с ПК");
@@ -432,6 +464,7 @@ impl Studio {
             (Kind::Breath, "Дыхание · палитра"),
             (Kind::Ripple, "Круги на воде"),
             (Kind::Shadow, "Тень 2"),
+            (Kind::Flood, "Цветовая волна"),
         ] {
             let option = ui.radio_value(&mut fx.kind, kind, name);
             #[cfg(test)]
@@ -446,37 +479,7 @@ impl Studio {
         }
         ui.separator();
         if fx.kind == Kind::Breath {
-            ui.label("Цвета по порядку");
-            let mut remove = None;
-            let removable = fx.palette.len() > 2;
-            egui::Grid::new("breath-colors")
-                .num_columns(6)
-                .show(ui, |ui| {
-                    for (i, c) in fx.palette.iter_mut().enumerate() {
-                        ui.push_id(i, |ui| {
-                            ui.color_edit_button_srgb(c);
-                        });
-                        if ui
-                            .add_enabled(removable, egui::Button::new("×"))
-                            .on_hover_text("Удалить цвет")
-                            .clicked()
-                        {
-                            remove = Some(i);
-                        }
-                        if i % 3 == 2 {
-                            ui.end_row();
-                        }
-                    }
-                });
-            if let Some(i) = remove {
-                fx.palette.remove(i);
-            }
-            if ui
-                .add_enabled(fx.palette.len() < 12, egui::Button::new("+ Цвет"))
-                .clicked()
-            {
-                fx.palette.push([255; 3]);
-            }
+            Self::palette(ui, &mut fx.palette);
             ui.label("Вдох и выдох на один цвет");
             let mut secs = fx.period as f32 / 10.;
             ui.add(
@@ -486,33 +489,54 @@ impl Studio {
             );
             fx.period = (secs * 10.).round() as u8;
         } else {
+            use waves::Source;
+            let flood = fx.kind == Kind::Flood;
             let ripple = fx.kind == Kind::Ripple;
-            let v = if ripple {
-                &mut fx.ripple
-            } else {
-                &mut fx.shadow
+            let v = match fx.kind {
+                Kind::Ripple => &mut fx.ripple,
+                Kind::Flood => &mut fx.flood,
+                _ => &mut fx.shadow,
             };
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut v.dark, "Без фона");
-                ui.add_enabled_ui(!v.dark, |ui| {
-                    ui.color_edit_button_srgb(&mut v.background);
-                    ui.label("Фон");
+            if flood {
+                ui.weak("Волна расходится от нажатой клавиши. Новый цвет остаётся до следующего нажатия.");
+            } else {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut v.dark, "Без фона");
+                    ui.add_enabled_ui(!v.dark, |ui| {
+                        ui.color_edit_button_srgb(&mut v.background);
+                        ui.label("Фон");
+                    });
                 });
+            }
+            ui.label(if ripple || flood {
+                "Цвет волны"
+            } else {
+                "Цвет вспышки"
             });
-            ui.horizontal(|ui| {
-                ui.color_edit_button_srgb(&mut v.color);
-                ui.label(if ripple {
-                    "Цвет волны"
-                } else {
-                    "Цвет вспышки"
-                });
+            ui.horizontal_wrapped(|ui| {
+                if !flood {
+                    ui.selectable_value(&mut v.source, Source::Fixed, "Один");
+                }
+                ui.selectable_value(&mut v.source, Source::Palette, "Палитра");
+                ui.selectable_value(&mut v.source, Source::Random, "RGB");
             });
-            ui.checkbox(&mut v.full, "Вся клавиатура");
-            ui.add_enabled(
-                !v.full,
-                egui::Slider::new(&mut v.radius, 1..=15).text("Радиус"),
-            );
-            if ripple {
+            match v.source {
+                Source::Fixed => {
+                    ui.color_edit_button_srgb(&mut v.color);
+                }
+                Source::Palette => Self::palette(ui, &mut v.colors),
+                Source::Random => {
+                    ui.weak("Случайный цвет при каждом нажатии");
+                }
+            }
+            if !flood {
+                ui.checkbox(&mut v.full, "Вся клавиатура");
+                ui.add_enabled(
+                    !v.full,
+                    egui::Slider::new(&mut v.radius, 1..=15).text("Радиус"),
+                );
+            }
+            if ripple || flood {
                 ui.label("Скорость волны");
                 ui.add(egui::Slider::new(&mut v.speed, 2..=16).suffix(" клавиш/с"));
             } else {
@@ -545,6 +569,7 @@ impl Studio {
             }
             ui.weak("После запуска эффект реагирует на клавиши Windows со всех клавиатур. Fn и аппаратные команды могут быть недоступны. Ввод не сохраняется.");
         }
+        ui.weak("При простое передача приостанавливается по таймеру подсветки или сна. Нажатие возобновляет эффект.");
         ui.weak("Эффект работает по 2,4 ГГц, пока открыт my-devices, в том числе в трее. После выхода возобновится при следующем запуске. «Остановить» отключает автозапуск эффекта.");
     }
 
@@ -1053,6 +1078,52 @@ mod wave_tests {
     use super::*;
     use waves::{Effects, Kind, pixel};
     #[test]
+    fn flood_replaces_background_in_order() {
+        let mut fx = Effects::default();
+        fx.kind = Kind::Flood;
+        let p = centers();
+        let mut hits = waves::Pulses::default();
+        let a = pixel(4);
+        let far = pixel(89);
+        hits.push(&fx, a, 0.);
+        let first = fx.render(&p, 0.2, &hits);
+        assert_eq!(first[a], fx.flood.colors[0]);
+        assert_eq!(first[far], [0; 3]);
+        hits.push(&fx, far, 0.25);
+        let second = fx.render(&p, 0.35, &hits);
+        assert_eq!(second[a], fx.flood.colors[0]);
+        assert_eq!(second[far], fx.flood.colors[1]);
+        hits.expire(&fx, 3.);
+        assert_eq!(fx.render(&p, 3., &hits), [fx.flood.colors[1]; 126]);
+        hits.push(&fx, a, 4.);
+        hits.push(&fx, a, 5.);
+        assert_eq!(hits.items.last().unwrap().2, fx.flood.colors[0]);
+    }
+
+    #[test]
+    fn one_hue_per_press_and_legacy_styles() {
+        let mut fx = Effects::default();
+        fx.kind = Kind::Shadow;
+        fx.shadow.source = waves::Source::Random;
+        let mut hits = waves::Pulses::default();
+        hits.push(&fx, pixel(4), 0.);
+        let color = hits.items[0].2;
+        assert!(color.contains(&255) && color.contains(&0));
+        let f = fx.render(&centers(), 0.3, &hits);
+        assert_eq!(f[pixel(4)], color);
+        assert_eq!(f[pixel(22)], color);
+        let mut v = serde_json::to_value(&fx).unwrap();
+        v.as_object_mut().unwrap().remove("flood");
+        for key in ["source", "colors"] {
+            v["shadow"].as_object_mut().unwrap().remove(key);
+        }
+        let old: Effects = serde_json::from_value(v).unwrap();
+        assert!(old.valid() && old.shadow.source == waves::Source::Fixed);
+        fx.shadow.colors.clear();
+        assert!(!fx.valid());
+    }
+
+    #[test]
     fn physical_rings_and_fade() {
         let p = centers();
         let a = pixel(4);
@@ -1060,10 +1131,11 @@ mod wave_tests {
         assert_eq!(a, 64);
         assert!((p[d][0] - p[a][0] - 2.).abs() < 1e-5);
         let mut fx = Effects::default();
-        assert_eq!(fx.render(&p, 1.5, &[])[a], fx.palette[0]);
-        assert_eq!(fx.render(&p, 4.5, &[])[a], fx.palette[1]);
+        assert_eq!(fx.render(&p, 1.5, &Default::default())[a], fx.palette[0]);
+        assert_eq!(fx.render(&p, 4.5, &Default::default())[a], fx.palette[1]);
         fx.kind = Kind::Ripple;
-        let hits = [(a, 0.)];
+        let mut hits = waves::Pulses::default();
+        hits.push(&fx, a, 0.);
         let f = fx.render(&p, 2. / 6., &hits);
         assert_eq!(f[a], [0; 3]);
         assert_eq!(f[d], fx.ripple.color);
@@ -1075,9 +1147,7 @@ mod wave_tests {
         assert_eq!(fx.render(&p, 0., &hits)[a], fx.shadow.background);
         assert_eq!(fx.render(&p, 0.3, &hits)[d], fx.shadow.color);
         assert_eq!(fx.render(&p, 1.5, &hits)[a], fx.shadow.background);
-        assert_eq!(
-            fx.render(&p, 0.3, &[(a, 0.), (pixel(44), 0.)])[pixel(44)],
-            fx.shadow.color
-        );
+        hits.push(&fx, pixel(44), 0.);
+        assert_eq!(fx.render(&p, 0.3, &hits)[pixel(44)], fx.shadow.color);
     }
 }
