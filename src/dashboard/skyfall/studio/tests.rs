@@ -239,3 +239,55 @@ fn local_resume_is_opt_in() {
     let saved: Workspace = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
     assert!(saved.resume_effect && saved.waves.kind == waves::Kind::Shadow);
 }
+
+#[test]
+fn change_running_effect_without_stopping() {
+    let mut s = Studio {
+        loaded: true,
+        sub: 4,
+        ..Default::default()
+    };
+    s.data.waves.kind = waves::Kind::Ripple;
+    s.data.resume_effect = true;
+    let (_worker, rx) = std::sync::mpsc::channel();
+    let (stop, _rx) = std::sync::mpsc::channel();
+    s.animation = Some(rx);
+    s.stream = Some(stop);
+    let ctx = Context::default();
+    let mut draw = |events| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 730.))),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                s.show(ui, "44%".into(), None, None, true);
+            },
+        );
+        output.textures_delta.clear();
+    };
+    draw(vec![]);
+    draw(vec![]);
+    let pos = ctx.data(|d| d.get_temp::<Pos2>(egui::Id::new("shadow-control")).unwrap());
+    for pressed in [true, false] {
+        draw(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            },
+        ]);
+    }
+    assert!(s.pending.is_none() && s.stream.is_some() && s.animation.is_some());
+    assert!(
+        s.monitor
+            .lock()
+            .unwrap()
+            .edit
+            .as_ref()
+            .is_some_and(|v| v.kind == waves::Kind::Shadow)
+    );
+}

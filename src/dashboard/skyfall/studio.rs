@@ -415,6 +415,8 @@ pub(super) struct Studio {
     maps: [Vec<Binding>; 5],
     microphone: bool,
     stream: Option<std::sync::mpsc::Sender<()>>,
+    animation: Option<Receiver<Result<Output, &'static str>>>,
+    edit_at: Option<Instant>,
     pending: Option<Receiver<Result<Output, &'static str>>>,
     confirm: Option<Job>,
     message: String,
@@ -429,7 +431,7 @@ impl Studio {
     }
     fn start_effect(&mut self, ctx: &Context) {
         let (tx, rx) = std::sync::mpsc::channel();
-        self.stream = Some(tx);
+        self.monitor = Default::default();
         self.launch(
             ctx,
             Job::Custom(
@@ -439,18 +441,45 @@ impl Studio {
                 rx,
             ),
         );
+        self.stream = Some(tx);
     }
     fn launch(&mut self, ctx: &Context, job: Job) {
         if self.pending.is_some() {
             return;
         }
+        let animation = matches!(&job, Job::Stream(..) | Job::Custom(..));
+        // A new main lighting mode supersedes the animation. Ordinary reads,
+        // timers and side lighting share BUS with it between packet writes.
+        let replace = animation
+            || matches!(
+                &job,
+                Job::Zone(false, _) | Job::Reset | Job::Picture(..) | Job::Switch(_)
+            );
+        let prior = if replace || !self.data.resume_effect {
+            self.stream.take();
+            if self.data.resume_effect && !matches!(&job, Job::Custom(..)) {
+                self.data.resume_effect = false;
+                self.save();
+            }
+            self.animation.take()
+        } else {
+            None
+        };
         self.deferred = None;
         let (tx, rx) = std::sync::mpsc::channel();
-        self.pending = Some(rx);
-        self.message = "Обмен с клавиатурой…".into();
+        if animation {
+            self.animation = Some(rx);
+            self.message.clear();
+        } else {
+            self.pending = Some(rx);
+            self.message = "Обмен с клавиатурой…".into();
+        }
         self.problem = false;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            if let Some(old) = prior {
+                let _ = old.recv();
+            }
             let _ = tx.send(radio::execute(job));
             ctx.request_repaint();
         });
@@ -466,6 +495,14 @@ impl Studio {
         }
     }
     pub(super) fn startup(&mut self, ctx: &Context) {
+        if let Some(at) = self.edit_at {
+            if at.elapsed() >= Duration::from_millis(250) {
+                self.edit_at = None;
+                self.save();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(100));
+            }
+        }
         if !self.loaded {
             self.loaded = true;
             self.selected = 4;
@@ -482,6 +519,22 @@ impl Studio {
     }
     fn update(&mut self, ui: &Ui) {
         self.startup(ui.ctx());
+        if let Some(rx) = &self.animation {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx().request_repaint_after(Duration::from_millis(150));
+                }
+                result => {
+                    self.animation = None;
+                    self.stream = None;
+                    self.monitor = Default::default();
+                    if let Err(e) = result.unwrap_or(Err("Передача прервалась")) {
+                        self.problem = true;
+                        self.message = e.into();
+                    }
+                }
+            }
+        }
         let Some(rx) = &self.pending else { return };
         let res = match rx.try_recv() {
             Ok(r) => r,
@@ -492,8 +545,6 @@ impl Studio {
             _ => Err("Обмен прервался"),
         };
         self.pending = None;
-        self.monitor = Default::default();
-        self.stream = None;
         self.problem = res.is_err();
         self.message = match res {
             Err(e) => e.into(),
@@ -537,7 +588,13 @@ impl Studio {
         online: bool,
     ) -> bool {
         self.update(ui);
-        if !self.initialized && online && error.is_none() && self.pending.is_none() && !cfg!(test) {
+        if !self.initialized
+            && self.animation.is_none()
+            && online
+            && error.is_none()
+            && self.pending.is_none()
+            && !cfg!(test)
+        {
             self.initialized = true;
             self.run(ui, Job::Read);
         }
@@ -661,7 +718,7 @@ impl Studio {
                     self.problem = false;
                     self.save()
                 }
-                if self.pending.is_some() && self.stream.is_none() {
+                if self.pending.is_some() {
                     ui.spinner();
                 }
 
@@ -674,7 +731,11 @@ impl Studio {
                 }
             });
         });
-        if self.data.resume_effect && self.stream.is_some() {
+        if self.data.resume_effect
+            && self.stream.is_some()
+            && !self.problem
+            && self.pending.is_none()
+        {
             let state = self
                 .monitor
                 .lock()

@@ -414,7 +414,15 @@ impl Studio {
     }
 
     fn custom_lighting(&mut self, ui: &mut Ui) {
+        let before = self.data.waves.clone();
         self.split(ui, Self::effect_controls, Self::effect_preview);
+        if self.data.resume_effect && self.stream.is_some() && self.data.waves != before {
+            if let Ok(mut display) = self.monitor.lock() {
+                display.edit = Some(self.data.waves.clone());
+                display.latency_ms = None;
+            }
+            self.edit_at = Some(Instant::now());
+        }
     }
     fn effect_controls(s: &mut Self, ui: &mut Ui) {
         use waves::Kind;
@@ -425,7 +433,14 @@ impl Studio {
             (Kind::Ripple, "Круги на воде"),
             (Kind::Shadow, "Тень 2"),
         ] {
-            if ui.radio_value(&mut fx.kind, kind, name).changed() {
+            let option = ui.radio_value(&mut fx.kind, kind, name);
+            #[cfg(test)]
+            if kind == Kind::Shadow {
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(egui::Id::new("shadow-control"), option.rect.center())
+                });
+            }
+            if option.changed() {
                 s.hits.clear();
             }
         }
@@ -508,7 +523,9 @@ impl Studio {
             }
         }
         ui.separator();
-        if ui.button("Запустить на клавиатуре").clicked() {
+        if s.data.resume_effect && s.stream.is_some() {
+            ui.label("Изменения применяются сразу");
+        } else if ui.button("Запустить на клавиатуре").clicked() {
             s.data.resume_effect = true;
             s.problem = false;
             s.save();
@@ -674,8 +691,8 @@ impl Studio {
                     }
                     if ui.button("Запустить по 2,4 ГГц").clicked(){
                         let (tx,rx)=std::sync::mpsc::channel();
-                        s.stream=Some(tx);
                         s.run(ui,Job::Stream(effect,s.microphone,rx));
+                        s.stream=Some(tx);
                     }
                     return;
                 }

@@ -57,7 +57,7 @@ fn choose(dirty: &[Packet], key: Option<usize>, ages: &[Instant; 7]) -> usize {
 }
 pub(super) fn play(
     l: &Link,
-    fx: &Effects,
+    fx: &mut Effects,
     monitor: &Monitor,
     points: &[Point; 126],
     stop: &Receiver<()>,
@@ -76,7 +76,7 @@ pub(super) fn play(
     let mut priority = None;
     let mut pending_since = None;
     let mut epoch = crate::session::generation();
-    let idle = fx.render(points, 0., &[]);
+    let mut idle = fx.render(points, 0., &[]);
     let mut sent = clock;
     #[cfg(test)]
     let mut pulse = 0;
@@ -93,10 +93,23 @@ pub(super) fn play(
             pending_since = None;
             hits.clear();
             if let Ok(mut view) = monitor.lock() {
-                *view = Default::default();
+                view.frame = None;
+                view.latency_ms = None;
             }
             thread::sleep(Duration::from_millis(60));
             continue;
+        }
+        if let Some(next) = monitor.lock().ok().and_then(|mut view| view.edit.take()) {
+            if !next.valid() {
+                return Err("Проверь настройки эффекта.");
+            }
+            if next.kind != fx.kind {
+                hits.clear();
+                priority = None;
+                last = None;
+            }
+            *fx = next;
+            idle = fx.render(points, 0., &[]);
         }
         let mut sample = |hits: &mut Vec<(usize, f64)>, priority: &mut Option<usize>| {
             if fx.kind == Kind::Breath || crate::session::generation() != epoch {
@@ -166,6 +179,9 @@ pub(super) fn play(
                 continue;
             }
             pending_since = None;
+            if sent.elapsed() > Duration::from_millis(350) {
+                last = None;
+            }
             let now = clock.elapsed().as_secs_f64();
             // The first shadow sample would otherwise round down to black.
             let ahead = if priority.is_some() && fx.kind == Kind::Shadow {

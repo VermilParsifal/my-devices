@@ -264,7 +264,7 @@ fn checked_link() -> Res<Link> {
     Ok(l)
 }
 pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
-    if let Job::Custom(fx, monitor, points, stop) = job {
+    if let Job::Custom(mut fx, monitor, points, stop) = job {
         if !fx.valid() {
             return Err("Проверь настройки эффекта.");
         }
@@ -276,12 +276,13 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
                 let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
                 checked_link()
             };
-            let result = link.and_then(|l| live::play(&l, &fx, &monitor, &points, &stop));
+            let result = link.and_then(|l| live::play(&l, &mut fx, &monitor, &points, &stop));
             if let Ok(mut cache) = LIVE_LEVEL.lock() {
                 *cache = None;
             }
             if let Ok(mut view) = monitor.lock() {
-                *view = Default::default();
+                view.frame = None;
+                view.latency_ms = None;
             }
             match result {
                 Ok(()) => return Ok(Output::Saved),

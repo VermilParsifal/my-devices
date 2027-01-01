@@ -5,6 +5,7 @@ pub type Color = [u8; 3];
 #[derive(Default)]
 pub struct Display {
     pub frame: Option<Frame>,
+    pub edit: Option<Effects>,
     pub latency_ms: Option<f64>,
 }
 pub type Monitor = std::sync::Arc<std::sync::Mutex<Display>>;
@@ -18,7 +19,7 @@ pub enum Kind {
     Ripple,
     Shadow,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Style {
     pub background: Color,
     pub dark: bool,
@@ -43,7 +44,7 @@ impl Default for Style {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Effects {
     pub kind: Kind,
     pub palette: Vec<Color>,
