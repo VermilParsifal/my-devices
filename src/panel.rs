@@ -786,6 +786,11 @@ fn paint(hwnd: HWND) {
         RoundRect(dc, 0, 0, r.right + 1, r.bottom + 1, px(14), px(14));
         SetBkMode(dc, TRANSPARENT as i32);
         let draw = |left, right, size, face, color, label: &str| {
+            // DrawTextW can dereference the UTF-16 pointer even for a zero count.
+            // A charging Skyfall has only the keyboard glyph and bolt.
+            if label.is_empty() {
+                return;
+            }
             let font = CreateFontW(
                 -px(size),
                 0,
@@ -1018,6 +1023,43 @@ fn paint(hwnd: HWND) {
         }
         RestoreDC(dc, saved);
         EndPaint(hwnd, &ps);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn skyfall_paints_charge_only_and_returns_to_percent() {
+    unsafe {
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            null(),
+            WS_POPUP,
+            0,
+            0,
+            384,
+            32,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        let prior = KEYBOARD.get();
+        let icons = ICONS.replace(Icons::ALL);
+        let level = Power::Level(Battery {
+            percent: 1,
+            charging: false,
+        });
+        for power in [level, Power::ChargingWithoutLevel, level] {
+            KEYBOARD.set(Link::Active(power));
+            assert!(Strip::current().keyboard.is_some());
+            InvalidateRect(hwnd, null(), 0);
+            paint(hwnd);
+        }
+        KEYBOARD.set(prior);
+        ICONS.set(icons);
+        DestroyWindow(hwnd);
     }
 }
 
