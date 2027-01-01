@@ -1,0 +1,628 @@
+use super::*;
+const MEDIA: [(&str, Binding); 19] = [
+    ("Звук вкл/выкл", [3, 0, 226, 0]),
+    ("Громче", [3, 0, 233, 0]),
+    ("Тише", [3, 0, 234, 0]),
+    ("Воспроизвести / пауза", [3, 0, 205, 0]),
+    ("Следующий трек", [3, 0, 181, 0]),
+    ("Предыдущий трек", [3, 0, 182, 0]),
+    ("Стоп", [3, 0, 183, 0]),
+    ("Калькулятор", [3, 0, 146, 1]),
+    ("Почта", [3, 0, 138, 1]),
+    ("Компьютер", [3, 0, 148, 1]),
+    ("Поиск", [3, 0, 33, 2]),
+    ("Браузер", [3, 0, 35, 2]),
+    ("Яркость +", [3, 0, 111, 0]),
+    ("Яркость −", [3, 0, 112, 0]),
+    ("Блокировка Windows", [0, 0, 227, 15]),
+    ("Следующий профиль", [8, 0, 3, 0]),
+    ("Fn1", [10, 1, 0, 0]),
+    ("Fn2", [10, 36, 0, 0]),
+    ("Сон", [2, 0, 130, 0]),
+];
+fn safe_binding(v: Binding, base: Binding) -> bool {
+    v == base
+        || MEDIA.iter().any(|(_, m)| *m == v)
+        || matches!(v,[0,0,0,0]|[0,0|224..=227,4..=115|224..=231,0|4..=115|224..=231]|[1,0,240..=244,0]|[9,0..=2,0..=15,0])
+}
+fn display(v: Binding) -> String {
+    if let Some((t, _)) = MEDIA.iter().find(|(_, a)| *a == v) {
+        return t.to_string();
+    }
+    match v {
+        [22, n, _, _] => format!("SOCD · {}", u16::from(n) + 1),
+        [23, n, _, _] => format!("MDS · {}", u16::from(n) + 1),
+        [24, a, b, t] => format!("{} / {} · {} мс", label(a), label(b), u16::from(t) * 10),
+        [0, 0, 0, 0] => "Не назначено".into(),
+        [0, m, h, k] => [m, h, k]
+            .into_iter()
+            .filter(|h| *h != 0)
+            .map(label)
+            .collect::<Vec<_>>()
+            .join(" + "),
+        [1, _, h, _] => label(h),
+        [9, _, s, _] => format!("Макрос {}", u16::from(s) + 1),
+        [13, 6, i, _] => format!("Подсветка M{}", u16::from(i) + 1),
+        _ => format!("Системная функция {:02X?}", v),
+    }
+}
+pub(super) fn choose(ui: &mut Ui, id: &str, key: &mut u8, mouse: bool, none: bool) {
+    egui::ComboBox::from_id_salt(id)
+        .selected_text(label(*key))
+        .show_ui(ui, |ui| {
+            if none {
+                ui.selectable_value(key, 0, "Нет");
+            }
+            if !mouse {
+                for &h in ROWS
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .filter(|h| !(150..=156).contains(*h))
+                {
+                    ui.selectable_value(key, h, format!("{} · {h}", label(h)));
+                }
+            } else {
+                for h in 240..245 {
+                    ui.selectable_value(key, h, label(h));
+                }
+            }
+        });
+}
+fn tab(ui: &mut Ui, n: &mut usize, i: usize, t: &str) {
+    let active = *n == i;
+    let mut b = egui::Button::new(RichText::new(t).color(if active { SUN } else { MUTED }))
+        .min_size(vec2(0., 29.));
+    if active {
+        b = b.stroke(Stroke::new(1., SUN)).fill(BACKGROUND)
+    }
+    if ui.add(b).clicked() {
+        *n = i
+    }
+}
+fn tint(l: Light, x: f32, y: f32, time: f32) -> Color32 {
+    let phase = time * (0.3 + 0.36 * l.speed as f32);
+    let pos = match l.option {
+        1 => -x,
+        2 => y,
+        3 => -y,
+        _ => x,
+    };
+    let d = ((x - 0.5).powi(2) + (y - 0.5).powi(2)).sqrt();
+    let wave = |a: f32| 0.5 + 0.5 * (a * std::f32::consts::TAU).cos();
+    let a = match l.mode {
+        0 => 0.,
+        1 | 13 => 1.,
+        2 => wave(phase * 0.5),
+        3 => 1.,
+        4 | 12 => wave(pos - phase),
+        5 | 15 => wave(2. * d - phase),
+        6 | 17 => wave(43. * x + 19. * y + phase).powi(6),
+        7 => wave(pos + 3. * y - phase).powi(5),
+        9 => wave((x - 0.5).abs() + phase),
+        10 => wave(wave(x + phase) - y),
+        11 | 16 => wave(3. * x + phase) * wave(y - phase),
+        18 => wave(x - y - phase).powi(4),
+        _ => 1.,
+    };
+    let c = if l.rainbow || l.mode == 3 {
+        Color32::from(egui::ecolor::Hsva::new(
+            (phase * 0.22 + if l.mode == 3 { 0. } else { pos }).rem_euclid(1.),
+            0.85,
+            1.,
+            1.,
+        ))
+    } else {
+        Color32::from_rgb(l.rgb[0], l.rgb[1], l.rgb[2])
+    };
+    c.gamma_multiply((0.1 + 0.9 * a) * l.bright as f32 / 4.)
+}
+impl Studio {
+    fn board(&mut self, ui: &mut Ui) {
+        let paint = self.tab == 0 && matches!(self.sub, 1 | 3);
+        let light = self.data.config.lights[0];
+        let side = if self.data.config.independent {
+            self.data.config.lights[1]
+        } else {
+            light
+        };
+        let now = ui.input(|i| i.time);
+        if self.tab == 0 {
+            ui.ctx().request_repaint_after(Duration::from_millis(70));
+        }
+        let w = ui.available_width();
+        let unit = w / 26.;
+        let (r, _) = ui.allocate_exact_size(vec2(w, unit * 9.2), Sense::hover());
+        let origin = r.min + vec2(unit * 1.4, unit * 1.25);
+        let body = Rect::from_min_size(origin, vec2(23.2 * unit, 6.7 * unit));
+        ui.painter().rect(
+            body,
+            12,
+            BACKGROUND,
+            Stroke::new(1.6, OUTLINE),
+            StrokeKind::Inside,
+        );
+        for x in [0., 24.9] {
+            let strip =
+                Rect::from_min_size(r.min + vec2(x * unit, 0.), vec2(unit * 1.1, r.height()));
+            ui.painter().rect(
+                strip,
+                6,
+                BACKGROUND,
+                Stroke::new(1., OUTLINE),
+                StrokeKind::Inside,
+            );
+            for i in 0..19 {
+                let y = i as f32 / 19.;
+                let led = Rect::from_min_size(
+                    strip.min + vec2(4., y * (r.height() - 6.) + 3.),
+                    vec2(unit * 1.1 - 8., (r.height() - 6.) / 19. - 2.),
+                );
+                ui.painter()
+                    .rect_filled(led, 2, tint(side, x / 25., y, now as f32));
+            }
+        }
+        for (row, keys) in ROWS.iter().enumerate() {
+            let mut x = 0.3;
+            for (col, &h) in keys.iter().enumerate() {
+                if row == 0 {
+                    x = match col {
+                        1 => 2.3,
+                        5 => 6.8,
+                        9 => 11.3,
+                        13 => 15.7,
+                        16 => 19.,
+                        _ => x,
+                    }
+                } else if matches!((row, col), (1, 14) | (2, 14) | (5, 8)) {
+                    x = 15.7
+                } else if row == 4 && col == 12 {
+                    x = 16.7
+                } else if matches!((row, col), (1, 17) | (2, 17) | (3, 13) | (4, 13) | (5, 11)) {
+                    x = 19.
+                }
+                let size = match h {
+                    42 | 98 => 2.,
+                    43 | 49 => 1.5,
+                    57 => 1.75,
+                    40 => 2.25,
+                    225 => 2.25,
+                    229 => 2.75,
+                    44 => 6.25,
+                    224..=228 | 230 | 155 | 156 => 1.25,
+                    150 | 151 => 0.93,
+                    152..=154 => 0.56,
+                    _ => 1.,
+                };
+                let y = 0.25 + row as f32 + if row > 0 { 0.2 } else { 0. };
+                let rect = Rect::from_min_size(
+                    origin + vec2(x, y) * unit,
+                    vec2(size, if matches!(h, 87 | 88) { 2. } else { 1. }) * unit,
+                )
+                .shrink((unit * 0.05).max(1.));
+                let idx = index(h);
+                let resp = ui.interact(
+                    rect,
+                    ui.scope_id().with(("key", h)),
+                    Sense::click_and_drag(),
+                );
+                if resp.clicked()
+                    || paint
+                        && ui.rect_contains_pointer(rect)
+                        && ui.input(|i| i.pointer.primary_down())
+                {
+                    self.selected = h;
+                    self.preview = Some((h, now));
+                    if paint && self.sub == 1 {
+                        self.data.pics[self.slot][idx] = self.brush
+                    }
+                }
+                if paint && self.sub == 1 && resp.secondary_clicked() {
+                    self.data.pics[self.slot][idx] = [0; 3];
+                }
+                let picture = if paint {
+                    self.slot
+                } else {
+                    light.option.min(4) as usize
+                };
+                let mut l = light;
+                if paint || l.mode == 13 {
+                    l.rgb = self.data.pics[picture][idx];
+                    l.mode = 13;
+                    l.rainbow = false;
+                }
+                let mut c = tint(l, x / 22., y / 6., now as f32);
+                if matches!(l.mode, 8 | 19) {
+                    let active = self.preview.is_some_and(|(v, t)| v == h && now - t < 0.55);
+                    if active == (l.mode == 19) {
+                        c = OUTLINE
+                    }
+                }
+                let chosen = self.tab == 1 && self.selected == h;
+                let v = self.maps[self.layer as usize].get(idx).copied();
+                let changed = self.tab == 1 && v.is_some_and(|v| v != standard(self.layer, idx));
+                let fill = if chosen {
+                    SUN
+                } else if resp.hovered() {
+                    OUTLINE
+                } else if paint || l.mode == 13 {
+                    c
+                } else {
+                    SURFACE
+                };
+                let fg = if chosen || ((paint || l.mode == 13) && fill.intensity() > 0.55) {
+                    BACKGROUND
+                } else if paint || l.mode == 13 {
+                    TEXT
+                } else if changed {
+                    SUN
+                } else if c.intensity() < 0.19 {
+                    MUTED
+                } else {
+                    c
+                };
+                ui.painter().rect(
+                    rect,
+                    if h == 153 { 25 } else { 4 },
+                    fill,
+                    Stroke::new(0.8, if changed { SUN } else { OUTLINE }),
+                    StrokeKind::Inside,
+                );
+                let name = label(h);
+                ui.painter().text(
+                    rect.center(),
+                    Align2::CENTER_CENTER,
+                    &name,
+                    FontId::proportional(
+                        (rect.width() * 1.46 / name.chars().count() as f32)
+                            .min(unit * 0.35)
+                            .clamp(6., 15.),
+                    ),
+                    fg,
+                );
+                if let Some(v) = v.filter(|_| self.tab == 1) {
+                    resp.on_hover_text(display(v));
+                }
+                x += size;
+            }
+        }
+    }
+
+    fn split(
+        &mut self,
+        ui: &mut Ui,
+        left: impl FnOnce(&mut Self, &mut Ui),
+        right: impl FnOnce(&mut Self, &mut Ui),
+    ) {
+        let w = ui.available_width();
+        let a = (w * 0.30).clamp(294., 400.);
+        ui.horizontal_top(|ui| {
+            panel().show(ui, |ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(a - 28.);
+                    ui.set_min_height((w * 0.42).clamp(406., 585.));
+                    left(self, ui);
+                });
+            });
+            ui.add_space(10.);
+            ui.vertical(|ui| {
+                ui.set_width((w - a - 34.).max(380.));
+                right(self, ui)
+            });
+        });
+    }
+    pub(super) fn lighting(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            for (i, t) in ["Подсветка", "Редактор", "Боковая подсветка", "Галерея"]
+                .into_iter()
+                .enumerate()
+            {
+                tab(ui, &mut self.sub, i, t)
+            }
+        });
+        ui.add_space(14.);
+        if matches!(self.sub, 1 | 3) {
+            self.gallery(ui);
+            return;
+        }
+        let side = self.sub == 2;
+        self.split(
+            ui,
+            |s, ui| {
+                ui.heading("Световой эффект");
+                ui.add_space(10.);
+                ui.spacing_mut().item_spacing.y = 16.;
+                let l = &mut s.data.config.lights[side as usize];
+                let list = if side { &SIDE[..] } else { &MAIN[..] };
+                ui.columns(2, |cols| {
+                    for (i, &m) in list.iter().enumerate() {
+                        let u = &mut cols[i % 2];
+                        if u.radio_value(&mut l.mode, m, EFFECTS[m as usize]).changed() {
+                            l.option = 0
+                        }
+                    }
+                });
+            },
+            |s, ui| {
+                s.board(ui);
+                ui.add_space(14.);
+                ui.horizontal_wrapped(|ui| {
+                    ui.heading(if side {
+                        "Боковая подсветка"
+                    } else {
+                        "Подсветка"
+                    });
+                    let mut linked = !s.data.config.independent;
+                    ui.add_space(28.);
+                    if ui
+                        .checkbox(&mut linked, "Синхронизация подсветки")
+                        .changed()
+                    {
+                        // Keep the last confirmed value until the receiver replies.
+                        s.run(ui, Job::Sync(!linked))
+                    }
+                });
+                ui.separator();
+                let l = &mut s.data.config.lights[side as usize];
+                let max = if side { 3 } else { 4 };
+                ui.columns(2, |cols| {
+                    let u = &mut cols[0];
+                    u.add_enabled_ui(!matches!(l.mode, 0 | 3 | 13 | 21), |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.radio_value(&mut l.rainbow, false, "Свой цвет");
+                            ui.radio_value(&mut l.rainbow, true, "RGB");
+                        });
+                        ui.horizontal(|ui| {
+                            ui.color_edit_button_srgb(&mut l.rgb);
+                            ui.label(format!("#{:02X}{:02X}{:02X}", l.rgb[0], l.rgb[1], l.rgb[2]));
+                        });
+                    });
+                    if !side && !l.options().is_empty() {
+                        let opts = l.options();
+                        egui::ComboBox::from_id_salt("direction")
+                            .selected_text(opts[l.option as usize])
+                            .show_ui(u, |ui| {
+                                for (i, t) in opts.iter().enumerate() {
+                                    ui.selectable_value(&mut l.option, i as u8, *t);
+                                }
+                            });
+                    }
+                    let u = &mut cols[1];
+                    u.spacing_mut().slider_width = (u.available_width() - 42.).max(100.);
+                    u.label("Яркость");
+                    u.add(egui::Slider::new(&mut l.bright, 0..=4));
+                    u.label("Скорость");
+                    u.add_enabled(
+                        !matches!(l.mode, 0 | 1 | 13 | 21),
+                        egui::Slider::new(&mut l.speed, 0..=max),
+                    );
+                });
+                ui.add_space(14.);
+                let reactive = matches!(l.mode, 21 | 22);
+                let locked = side && !s.data.config.independent;
+                if reactive {
+                    ui.colored_label(
+                        SUN,
+                        "Трансляция с ПК по 2,4 ГГц не подтверждена. Доступен только эскиз.",
+                    );
+                }
+                if locked {
+                    ui.label("Для отдельного эффекта отключи синхронизацию.");
+                }
+                let v = *l;
+                if ui
+                    .add_enabled(
+                        !locked && !reactive,
+                        egui::Button::new(RichText::new("Применить подсветку").color(BACKGROUND))
+                            .fill(SUN),
+                    )
+                    .clicked()
+                {
+                    s.run(ui, Job::Zone(side, v))
+                }
+            },
+        );
+    }
+    fn gallery(&mut self, ui: &mut Ui) {
+        self.split(ui,|s,ui|{
+if s.sub==1{
+ui.heading("Цвет клавиш");
+ui.horizontal(|ui|{ui.color_edit_button_srgb(&mut s.brush);ui.label("Кисть");});
+ui.horizontal_wrapped(|ui|{for rgb in [[255,80,90],[255,192,80],[115,237,145],[30,204,240],[130,128,255],[244,126,224],[255;3],[0;3]]{
+if ui.add(egui::Button::new("").min_size(vec2(22.,22.)).fill(Color32::from_rgb(rgb[0],rgb[1],rgb[2]))).clicked(){s.brush=rgb}}});
+ui.label("Проведи мышью по клавишам. Правая кнопка стирает цвет.");
+if ui.button("Залить все").clicked(){s.data.pics[s.slot].fill(s.brush)}
+if ui.button("Очистить рисунок").clicked(){s.data.pics[s.slot].fill([0;3])}
+ui.separator();ui.text_edit_singleline(&mut s.name);
+if ui.button("В галерею").clicked(){let name=if s.name.trim().is_empty(){format!("Рисунок {}",s.data.gallery.len()+1)}else{s.name.clone()};
+s.data.gallery.push((name,s.data.pics[s.slot].clone()));s.save()}
+}else{
+ui.heading("Мои рисунки");
+if s.data.gallery.is_empty(){ui.label("Добавляй рисунки из редактора.");}
+let mut remove=None;
+for (i,(n,p)) in s.data.gallery.iter().enumerate(){
+ui.horizontal(|ui|{if ui.button(n).clicked(){s.data.pics[s.slot]=p.clone();s.sub=1;}if ui.small_button("Удалить").clicked(){remove=Some(i)}});}
+if let Some(i)=remove{s.data.gallery.remove(i);s.save()}
+}
+},|s,ui|{
+ui.horizontal_wrapped(|ui|{for i in 0..5{tab(ui,&mut s.slot,i,&format!("Рисунок {}",i+1))}});
+s.board(ui);
+ui.horizontal_wrapped(|ui|{if ui.button("Прочитать рисунок").clicked(){s.run(ui,Job::ReadPic(s.slot as u8))}
+if ui.button("Записать и включить").clicked(){s.confirm=Some(Job::Picture(s.slot as u8,s.data.pics[s.slot].clone()))}});
+ui.label("M1 / M2 переключают рисунки. Fn1 + M1 / M2 вызывают M3 / M4. Fn2 + M1 / M2 включают редактирование на клавиатуре.");
+});
+    }
+    pub(super) fn keys(&mut self, ui: &mut Ui, hz: Option<u32>) {
+        ui.horizontal_wrapped(|ui| {
+            for (i, t) in LAYERS.iter().enumerate() {
+                ui.selectable_value(&mut self.layer, i as u8, *t);
+            }
+            if ui.button("Прочитать слой").clicked() {
+                self.run(ui, Job::ReadKeys(self.layer))
+            }
+        });
+        ui.add_space(12.);
+        self.split(
+            ui,
+            |s, ui| {
+                ui.heading(format!("Клавиша  {}", label(s.selected)));
+                let pos = index(s.selected);
+                let base = standard(s.layer, pos);
+                if let Some(v) = s.data.snapshots[s.layer as usize].get(pos).copied() {
+                    ui.label(format!("Копия · {}", display(v)));
+                    if safe_binding(v, base) && ui.small_button("Вернуть из копии").clicked()
+                    {
+                        s.confirm = Some(Job::Key(s.layer, pos as u8, v))
+                    }
+                }
+                if let Some(v) = s.maps[s.layer as usize].get(pos) {
+                    ui.colored_label(READY, display(*v));
+                } else {
+                    ui.label(format!("Заводское · {}", display(base)));
+                }
+                ui.separator();
+                for (i, t) in [
+                    "Стандартная",
+                    "Клавиша / сочетание",
+                    "Мышь",
+                    "Система и мультимедиа",
+                    "Макрос",
+                    "Отключить",
+                    "Нажатие и удержание",
+                    "Приоритет последней · SOCD",
+                    "Нейтральная пара · MDS",
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if ui.radio_value(&mut s.assign, i, t).changed() {
+                        s.target = if i == 2 { 240 } else { 4 }
+                    }
+                }
+                ui.add_space(12.);
+                let value = match s.assign {
+                    1 => {
+                        egui::ComboBox::from_id_salt("mod")
+                            .selected_text(if s.modifier == 0 {
+                                "Без модификатора".into()
+                            } else {
+                                label(s.modifier)
+                            })
+                            .show_ui(ui, |ui| {
+                                for i in [0, 224, 225, 226, 227] {
+                                    ui.selectable_value(&mut s.modifier, i, label(i));
+                                }
+                            });
+                        choose(ui, "target", &mut s.target, false, false);
+                        ui.label("Вторая клавиша");
+                        choose(ui, "extra", &mut s.extra, false, true);
+                        [0, s.modifier, s.target, s.extra]
+                    }
+                    2 => {
+                        choose(ui, "mouse", &mut s.target, true, false);
+                        [1, 0, s.target, 0]
+                    }
+                    3 => {
+                        egui::ComboBox::from_id_salt("sys")
+                            .selected_text(MEDIA[s.media].0)
+                            .show_ui(ui, |ui| {
+                                for (i, (t, _)) in MEDIA.iter().enumerate() {
+                                    ui.selectable_value(&mut s.media, i, *t);
+                                }
+                            });
+                        MEDIA[s.media].1
+                    }
+                    4 => {
+                        if s.data.macros.is_empty() {
+                            ui.label("Сначала создай и запиши макрос.");
+                            return;
+                        }
+                        for (i, m) in s.data.macros.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut s.seq,
+                                i,
+                                format!("{} · {}", m.slot + 1, m.name),
+                            );
+                        }
+                        for (i, t) in ["По счётчику", "До повторного нажатия", "Пока удерживается"]
+                            .into_iter()
+                            .enumerate()
+                        {
+                            ui.radio_value(&mut s.repeat_mode, i as u8, t);
+                        }
+                        ui.label("Используется записанный слот клавиатуры.");
+                        [9, s.repeat_mode, s.data.macros[s.seq].slot, 0]
+                    }
+                    5 => [0; 4],
+                    6 => {
+                        ui.label("При нажатии");
+                        choose(ui, "tap", &mut s.target, false, false);
+                        ui.label("При удержании");
+                        choose(ui, "hold", &mut s.extra, false, false);
+                        if s.threshold == 0 {
+                            s.threshold = 20
+                        }
+                        ui.add(egui::Slider::new(&mut s.threshold, 1..=100).text("× 10 мс"));
+                        if s.extra == 0 || s.layer >= 3 {
+                            ui.label("Выбери второе действие и основной профиль.");
+                            return;
+                        }
+                        [24, s.target, s.extra, s.threshold]
+                    }
+                    7 | 8 => {
+                        ui.label("Вторая клавиша");
+                        choose(ui, "pair", &mut s.target, false, false);
+                        if s.layer >= 3
+                            || s.target == s.selected
+                            || !(4..=115).contains(&s.target)
+                            || !(4..=115).contains(&s.selected)
+                        {
+                            ui.label("Нужны две разные обычные клавиши в основном профиле.");
+                            return;
+                        }
+                        ui.label("Повторный выбор той же пары вернёт заводские назначения.");
+                        if ui.button("Создать / снять пару").clicked() {
+                            s.confirm = Some(Job::Pair(
+                                s.layer,
+                                s.selected,
+                                s.target,
+                                if s.assign == 7 { 22 } else { 23 },
+                            ))
+                        }
+                        return;
+                    }
+                    _ => base,
+                };
+                ui.add_space(10.);
+                if ui.button("Записать назначение").clicked() {
+                    s.confirm = Some(Job::Key(s.layer, pos as u8, value))
+                }
+            },
+            |s, ui| {
+                s.board(ui);
+                ui.separator();
+                let c = &mut s.data.config;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(if c.mac { "macOS" } else { "Windows" });
+                    if let Some(h) = hz {
+                        ui.label(format!("USB приёмника · {h} Гц"));
+                    }
+                    ui.label("Частота радио неизвестна");
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Сон через");
+                    ui.add(
+                        egui::DragValue::new(&mut c.sleep)
+                            .range(0..=64800)
+                            .suffix(" с"),
+                    );
+                    ui.label("Подавление дребезга");
+                    ui.add(egui::DragValue::new(&mut c.debounce).range(0..=10));
+                });
+                let j = Job::Timing(c.debounce, c.sleep);
+                if ui.button("Применить параметры").clicked() {
+                    s.run(ui, j)
+                }
+            },
+        );
+    }
+}

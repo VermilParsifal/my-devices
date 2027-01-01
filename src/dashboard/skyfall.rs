@@ -1,8 +1,11 @@
 use super::*;
+mod layout;
 mod radio;
+mod studio;
 
 #[derive(Default)]
 pub(super) struct Panel {
+    studio: studio::Studio,
     receiver: Presence,
     sample: radio::Sample,
     pending: Option<Receiver<radio::Sample>>,
@@ -139,89 +142,15 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) -> bool {
-        let back = ui
-            .horizontal_wrapped(|ui| {
-                let back = ui.button("← Устройства").clicked();
-                title(ui, "HATOR Skyfall 100 Wireless");
-                if ui
-                    .add_enabled(self.pending.is_none(), egui::Button::new("Обновить"))
-                    .clicked()
-                {
-                    self.refresh();
-                    ui.ctx().request_repaint();
-                }
-                back
-            })
-            .inner;
-        ui.add_space(GUTTER);
-        let (label, color) = match self.presence(self.receiver) {
-            Presence::Connected => ("Подключена · 2,4 ГГц", READY),
-            Presence::Receiver if self.pending.is_some() => ("Чтение данных…", MUTED),
-            Presence::Receiver => ("Приёмник подключён, клавиатура не отвечает", SUN),
-            Presence::Absent => ("Приёмник не подключён", MUTED),
-            _ => ("Поиск приёмника…", MUTED),
+        let text = match (self.trend.connected_from(), self.level()) {
+            (Some(v), _) => format!("Вероятно, заряжается · было {v}%"),
+            (_, Some(100)) => "100% или питание".into(),
+            (_, Some(v)) => format!("{v}%"),
+            _ if self.sample.receiver.is_empty() => "Нет приёмника".into(),
+            _ => "Нет связи".into(),
         };
-        ui.colored_label(color, label);
-        if let Some(error) = self.sample.error {
-            ui.colored_label(SUN, error);
-        }
-        ui.add_space(GUTTER);
-        let cols = if ui.available_width() >= 640. { 2 } else { 1 };
-        grid(ui, 2, cols, |ui, i, width| {
-            panel().show(ui, |ui| {
-                ui.set_min_width((width - 28.).max(0.));
-                ui.set_min_height(128.);
-                if i == 0 {
-                    if let Some(before) = self.trend.connected_from() {
-                        ui.horizontal(|ui| {
-                            bolt(ui, 22.);
-                            ui.label(RichText::new("Вероятно, заряжается").strong().color(SUN));
-                        });
-                        ui.add_space(6.);
-                        ui.colored_label(MUTED, "До подключения");
-                        ui.label(RichText::new(format!("{before}%")).size(30.).strong());
-                        ui.label("Текущий заряд неизвестен");
-                        return;
-                    }
-                    ui.colored_label(MUTED, "Заряд клавиатуры");
-                    let level = self.level();
-                    let text = level.map_or_else(|| "—".into(), |v| format!("{v}%"));
-                    let color = if matches!(level, Some(0..=15)) {
-                        SUN
-                    } else {
-                        TEXT
-                    };
-                    ui.label(RichText::new(text).size(30.).strong().color(color));
-                    if let Some(v) = level {
-                        ui.add(
-                            egui::ProgressBar::new(f32::from(v) / 100.)
-                                .desired_height(6.)
-                                .fill(if v <= 15 { SUN } else { READY }),
-                        );
-                    }
-                    ui.add_space(6.);
-                    ui.label(match level {
-                        Some(100) => "Полный заряд или внешнее питание",
-                        Some(_) => "Вероятно, от аккумулятора",
-                        None => "Нет данных",
-                    });
-                } else {
-                    ui.colored_label(MUTED, "USB-опрос приёмника");
-                    let text = self
-                        .sample
-                        .hz
-                        .map_or_else(|| "—".into(), |hz| format!("{hz} Гц"));
-                    ui.label(RichText::new(text).size(30.).strong().color(TEXT));
-                    if let Some(hz) = self.sample.hz {
-                        ui.label(format!("Интервал {} мс", 1000 / hz));
-                    }
-                    ui.colored_label(MUTED, "Частота радиоканала неизвестна.");
-                }
-            });
-        });
-        ui.add_space(6.);
-        ui.colored_label(MUTED, "Статус зарядки приблизительный. При подключении блока питания приёмник сразу показывает 100%. Фактический заряд можно проверить после отключения кабеля.");
-        back
+        self.studio
+            .show(ui, text, self.sample.hz, self.sample.error)
     }
 }
 

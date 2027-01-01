@@ -1,0 +1,527 @@
+use super::*;
+use layout::{ROWS, index, label, standard};
+use serde::{Deserialize, Serialize};
+use std::fs;
+mod keyboard;
+mod macros;
+#[cfg(test)]
+mod tests;
+const EFFECTS: [&str; 23] = [
+    "Выключено",
+    "Статичный",
+    "Дыхание",
+    "Спектр",
+    "Волна",
+    "Рябь",
+    "Звёздный свет",
+    "Змейка",
+    "Тень",
+    "Горная гряда",
+    "Синусоида",
+    "Фонтан цветов",
+    "Цветы",
+    "Свой рисунок",
+    "Двойной удар",
+    "Спираль",
+    "Цветная сетка",
+    "Снегопад",
+    "Метеор",
+    "Следы клавиш",
+    "Музыка",
+    "Свет и тень",
+    "Ритм",
+];
+const MAIN: [u8; 21] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 19, 12, 14, 15, 16, 17, 18, 1, 2, 3, 13, 22, 21,
+];
+const SIDE: [u8; 6] = [4, 5, 0, 1, 2, 3];
+const LAYERS: [&str; 5] = [
+    "Профиль 1",
+    "Профиль 2",
+    "Профиль 3",
+    "Fn · Windows",
+    "Fn · macOS",
+];
+type Rgb = [u8; 3];
+type Binding = [u8; 4];
+type Pic = Vec<Rgb>;
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Light {
+    pub mode: u8,
+    pub option: u8,
+    pub bright: u8,
+    pub speed: u8,
+    pub rgb: Rgb,
+    pub rainbow: bool,
+}
+impl Default for Light {
+    fn default() -> Self {
+        Self {
+            mode: 1,
+            option: 0,
+            bright: 4,
+            speed: 2,
+            rgb: [30, 204, 240],
+            rainbow: false,
+        }
+    }
+}
+impl Light {
+    fn options(&self) -> &'static [&'static str] {
+        match self.mode {
+            4 => &["Вправо", "Влево", "Вниз", "Вверх"],
+            7 => &["Зигзаг", "По контуру"],
+            11 => &["Наружу", "Внутрь"],
+            12 => &["Вправо", "Влево"],
+            15 => &["Против часовой", "По часовой"],
+            13 => &[
+                "Рисунок 1",
+                "Рисунок 2",
+                "Рисунок 3",
+                "Рисунок 4",
+                "Рисунок 5",
+            ],
+            22 => &["Вертикально", "Раздельно", "Пересечение"],
+            _ => &[],
+        }
+    }
+    pub fn validate(&self, side: bool) -> Result<(), &'static str> {
+        if !(if side { &SIDE[..] } else { &MAIN[..] }).contains(&self.mode) && self.mode != 0
+            || self.bright > 4
+            || self.speed > 4
+            || self.option as usize >= self.options().len().max(1)
+        {
+            Err("Неизвестные параметры света.")
+        } else {
+            Ok(())
+        }
+    }
+    pub fn decode(p: &[u8; 64]) -> Self {
+        let mut rgb = [p[5], p[6], p[7]];
+        if rgb == [250; 3] {
+            rgb = [255; 3]
+        }
+        let f = p[4] & 15;
+        Self {
+            mode: p[1],
+            option: p[4] >> 4,
+            bright: p[3],
+            speed: if p[0] == 135 {
+                4u8.saturating_sub(p[2])
+            } else {
+                p[2]
+            },
+            rgb,
+            rainbow: if p[1] == 22 { f == 0 } else { f == 8 },
+        }
+    }
+    pub fn header(self, side: bool) -> [u8; 8] {
+        let [r, g, b] = if self.mode == 13 {
+            [0, 200, 200]
+        } else if self.rgb == [255; 3] && !self.rainbow {
+            [250; 3]
+        } else {
+            self.rgb
+        };
+        let flags = match self.mode {
+            13 | 21 => 0,
+            22 => {
+                if self.rainbow {
+                    0
+                } else {
+                    4
+                }
+            }
+            3 if side => 8,
+            _ if self.rainbow => 8,
+            _ => 7,
+        };
+        [
+            if side { 8 } else { 7 },
+            self.mode,
+            if side { self.speed } else { 4 - self.speed },
+            self.bright,
+            (self.option << 4) | flags,
+            r,
+            g,
+            b,
+        ]
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub(super) struct Config {
+    pub profile: u8,
+    pub independent: bool,
+    pub debounce: u8,
+    pub sleep: u16,
+    pub mac: bool,
+    pub lights: [Light; 2],
+}
+impl Config {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.profile >= 3 || self.debounce > 10 || self.sleep > 64800 {
+            return Err("Параметры вне диапазона Skyfall.");
+        }
+        self.lights[0].validate(false)?;
+        self.lights[1].validate(true)
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Sequence {
+    #[serde(default = "missing_slot")]
+    slot: u8,
+    name: String,
+    repeat: u16,
+    steps: Vec<Step>,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Step {
+    key: u8,
+    down: bool,
+    ms: u16,
+    x: i8,
+    y: i8,
+}
+#[derive(Clone, Serialize, Deserialize)]
+struct Workspace {
+    config: Config,
+    pics: [Pic; 5],
+    macros: Vec<Sequence>,
+    gallery: Vec<(String, Pic)>,
+    names: [String; 3],
+    #[serde(default)]
+    snapshots: [Vec<Binding>; 5],
+}
+impl Default for Workspace {
+    fn default() -> Self {
+        Self {
+            config: Config::default(),
+            pics: std::array::from_fn(|_| vec![[0; 3]; 126]),
+            macros: vec![],
+            gallery: vec![],
+            snapshots: Default::default(),
+            names: std::array::from_fn(|i| LAYERS[i].into()),
+        }
+    }
+}
+fn missing_slot() -> u8 {
+    255
+}
+impl Workspace {
+    fn valid(&self) -> bool {
+        self.config.validate().is_ok()
+            && self.pics.iter().all(|p| p.len() == 126)
+            && self.gallery.iter().all(|(_, p)| p.len() == 126)
+            && self
+                .snapshots
+                .iter()
+                .all(|v| v.is_empty() || v.len() == 128)
+            && self.macros.len() <= 16
+    }
+    fn path() -> PathBuf {
+        PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap_or_default())
+            .join("my-devices/Skyfall")
+    }
+    fn save(&self, path: PathBuf) -> std::io::Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(tmp, path)
+    }
+    fn load(path: PathBuf) -> Option<Self> {
+        let mut v: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        let mut used = [false; 16];
+        for (i, m) in v.macros.iter_mut().enumerate() {
+            if m.slot == 255 {
+                m.slot = i as u8
+            }
+            let seen = used.get_mut(m.slot as usize)?;
+            if *seen {
+                return None;
+            }
+            *seen = true;
+        }
+        v.valid().then_some(v)
+    }
+}
+pub(super) enum Job {
+    Read,
+    Reset,
+    Switch(u8),
+    Zone(bool, Light),
+    Sync(bool),
+    Timing(u8, u16),
+    ReadKeys(u8),
+    Pair(u8, u8, u8, u8),
+    Key(u8, u8, Binding),
+    Macro(u8, Sequence),
+    Picture(u8, Pic),
+    ReadPic(u8),
+}
+pub(super) enum Output {
+    Settings(Config),
+    Keys(u8, Vec<Binding>),
+    Key(u8, u8, Binding),
+    Picture(u8, Pic),
+    Saved,
+}
+#[derive(Default)]
+pub(super) struct Studio {
+    data: Workspace,
+    loaded: bool,
+    tab: usize,
+    sub: usize,
+    layer: u8,
+    slot: usize,
+    brush: Rgb,
+    selected: u8,
+    assign: usize,
+    target: u8,
+    extra: u8,
+    modifier: u8,
+    threshold: u8,
+    media: usize,
+    seq: usize,
+    repeat_mode: u8,
+    record: Option<Instant>,
+    delay: u16,
+    held: Vec<u8>,
+    maps: [Vec<Binding>; 5],
+    pending: Option<Receiver<Result<Output, &'static str>>>,
+    confirm: Option<Job>,
+    message: String,
+    problem: bool,
+    name: String,
+    initialized: bool,
+    preview: Option<(u8, f64)>,
+}
+impl Studio {
+    fn run(&mut self, ui: &Ui, job: Job) {
+        if self.pending.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pending = Some(rx);
+        self.message = "Обмен с клавиатурой…".into();
+        self.problem = false;
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(radio::execute(job));
+            ctx.request_repaint();
+        });
+    }
+    fn save(&mut self) {
+        if self
+            .data
+            .save(Workspace::path().join("studio.json"))
+            .is_err()
+        {
+            self.problem = true;
+            self.message = "Ошибка сохранения библиотеки".into()
+        }
+    }
+    fn update(&mut self, ui: &Ui) {
+        if !self.loaded {
+            self.loaded = true;
+            self.selected = 4;
+            self.target = 4;
+            self.delay = 50;
+            self.brush = [30, 204, 240];
+            self.data = Workspace::load(Workspace::path().join("studio.json")).unwrap_or_default();
+            self.message = "Локальный эскиз · прочитай настройки клавиатуры".into();
+        }
+        let Some(rx) = &self.pending else { return };
+        let res = match rx.try_recv() {
+            Ok(r) => r,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                return;
+            }
+            _ => Err("Обмен прервался"),
+        };
+        self.pending = None;
+        self.problem = res.is_err();
+        self.message = match res {
+            Err(e) => e.into(),
+            Ok(out) => {
+                match out {
+                    Output::Settings(c) => {
+                        self.layer = c.profile;
+                        self.slot = c.lights[0].option.min(4) as usize;
+                        self.data.config = c;
+                        self.maps = Default::default()
+                    }
+                    Output::Keys(l, k) => {
+                        self.maps[l as usize] = k;
+                    }
+                    Output::Key(l, i, v) => {
+                        if let Some(x) = self.maps[l as usize].get_mut(i as usize) {
+                            *x = v
+                        }
+                    }
+                    Output::Picture(i, p) => self.data.pics[i as usize] = p,
+                    Output::Saved => {}
+                }
+                "Данные подтверждены".into()
+            }
+        };
+        self.save();
+    }
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        text: String,
+        hz: Option<u32>,
+        error: Option<&str>,
+    ) -> bool {
+        self.update(ui);
+        if !self.initialized && hz.is_some() && !cfg!(test) {
+            self.initialized = true;
+            self.run(ui, Job::Read);
+        }
+        if self.record.is_some() {
+            self.macros(ui);
+            return false;
+        }
+        let mut back = false;
+        let width = ui.available_width();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 18.;
+            back = ui
+                .add(egui::Button::new("← Устройства").min_size(vec2(0., 32.)))
+                .clicked();
+            for (i, t) in ["Подсветка", "Клавиатура", "Макросы", "Профили"]
+                .iter()
+                .enumerate()
+            {
+                let active = self.tab == i;
+                let r = ui.add(
+                    egui::Button::new(
+                        RichText::new(format!("       {t}"))
+                            .size(16.)
+                            .color(if active { SUN } else { MUTED }),
+                    )
+                    .frame(false)
+                    .min_size(vec2(0., 38.)),
+                );
+                let c = pos2(r.rect.left() + 9., r.rect.center().y);
+                let p = ui.painter();
+                let stroke = Stroke::new(1.3, if active { SUN } else { MUTED });
+                match i {
+                    0 | 3 => {
+                        p.circle_stroke(c, if i == 0 { 4. } else { 6. }, stroke);
+                        for n in 0..8 {
+                            let d = Vec2::angled(n as f32 * std::f32::consts::FRAC_PI_4);
+                            p.line_segment([c + d * 6., c + d * 9.], stroke);
+                        }
+                        if i == 3 {
+                            p.circle_stroke(c, 2., stroke);
+                        }
+                    }
+                    1 => {
+                        p.rect_stroke(
+                            Rect::from_center_size(c, vec2(17., 11.)),
+                            2,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
+                        for n in -2..=2 {
+                            p.circle_filled(c + vec2(2.6 * n as f32, -1.5), 0.8, stroke.color);
+                        }
+                        p.line_segment([c + vec2(-4., 2.), c + vec2(4., 2.)], stroke);
+                    }
+                    _ => {
+                        for n in -1..=1 {
+                            let y = n as f32 * 4.;
+                            p.line_segment([c + vec2(-7., y), c + vec2(7., y)], stroke);
+                            p.circle_filled(
+                                c + vec2(if n == 0 { 3. } else { -3. }, y),
+                                2.,
+                                stroke.color,
+                            );
+                        }
+                    }
+                }
+                if active {
+                    ui.painter()
+                        .hline(r.rect.x_range(), r.rect.bottom(), Stroke::new(2., SUN));
+                }
+                if r.clicked() {
+                    self.tab = i;
+                    self.sub = 0;
+                    self.record = None;
+                    self.confirm = None;
+                    self.save()
+                }
+            }
+
+            ui.label(RichText::new(format!("Skyfall 100  ·  {text}")).color(MUTED));
+        });
+        ui.separator();
+        ui.add_enabled_ui(self.pending.is_none() && self.confirm.is_none(), |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt("sky-h")
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    ui.set_width(width.max(730.));
+                    match self.tab {
+                        0 => self.lighting(ui),
+                        1 => self.keys(ui, hz),
+                        2 => self.macros(ui),
+                        _ => self.profiles(ui),
+                    }
+                });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .button("Прочитать настройки")
+                    .on_hover_text("Заменит локальные параметры света и сна данными клавиатуры")
+                    .clicked()
+                {
+                    self.run(ui, Job::Read)
+                }
+                if ui.button("Сохранить на ПК").clicked() {
+                    self.message = "Сохранено на ПК".into();
+                    self.problem = false;
+                    self.save()
+                }
+                if self.pending.is_some() {
+                    ui.spinner();
+                }
+
+                if width > 620. {
+                    ui.add_space(width - 535.);
+                }
+                if ui.button("Сбросить до заводских настроек").clicked()
+                {
+                    self.confirm = Some(Job::Reset)
+                }
+            });
+        });
+        if !self.message.is_empty() {
+            ui.colored_label(if self.problem { SUN } else { MUTED }, &self.message);
+        }
+        if let Some(e) = error {
+            ui.colored_label(SUN, e);
+        }
+        if self.confirm.is_some() {
+            egui::Window::new("Подтверждение записи").anchor(Align2::CENTER_CENTER,Vec2::ZERO).collapsible(false).resizable(false).show(ui.ctx(),|ui|{
+ui.label(match self.confirm.as_ref().unwrap(){
+Job::Pair(_,a,b,_)=>format!("Изменить пару {} и {}? Обе клавиши будут записаны.",label(*a),label(*b)),
+Job::Reset=>"Сбросить клавиатуру? Прежние назначения, макросы и цвета могут быть потеряны.".to_owned(),
+Job::Macro(i,_)=>format!("Перезаписать макрос №{} в памяти клавиатуры?",i+1),
+Job::Key(l,i,_)=>format!("Изменить назначение в «{}»? Позиция {}.",LAYERS[*l as usize],i+1),
+Job::Picture(i,_)=>format!("Заменить рисунок №{} на клавиатуре и включить его?",i+1),
+_=>"Записать настройки?".to_owned()});
+ui.label("Перед записью закрой SyncHUB.");
+ui.horizontal(|ui|{if ui.button("Отмена").clicked(){self.confirm=None}if ui.button("Подтвердить").clicked(){let j=self.confirm.take().unwrap();self.run(ui,j)}});
+});
+        }
+        if back {
+            self.initialized = false;
+            self.record = None;
+            self.save()
+        }
+        back
+    }
+}

@@ -1,5 +1,8 @@
 //! HTK3100UA on the HATOR 1K receiver. Only the vendor feature collection
-//! participates. No key reports, configuration writes or firmware commands.
+//! participates. Battery polling shares the configuration transaction lock.
+mod settings;
+pub(super) use settings::execute;
+static BUS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use crate::devices;
 use std::fs::{File, OpenOptions};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
@@ -162,6 +165,7 @@ mod tests {
 }
 
 pub(super) fn read(previous: &Sample) -> Sample {
+    let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = Sample::default();
     let Some(ids) = devices::connected_ids() else {
         return result;

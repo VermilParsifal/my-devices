@@ -114,7 +114,11 @@ impl Dashboard {
             gamepad,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
-            page: Page::Devices,
+            page: if std::env::args().any(|arg| arg == "--keyboard") {
+                Page::Keyboard
+            } else {
+                Page::Devices
+            },
             monitor_tx,
             updates,
             snapshot: Snapshot::default(),
