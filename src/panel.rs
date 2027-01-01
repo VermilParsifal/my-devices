@@ -142,8 +142,8 @@ impl Strip {
         let keyboard_width = match keyboard {
             _ if !icons.has(Item::Keyboard) => 0,
             Link::Absent => 0,
-            Link::Receiver => CONTROL_WIDTH,
-            Link::Active(_) => BATTERY_WIDTH,
+            Link::Receiver | Link::Active(Power::ChargingWithoutLevel) => CONTROL_WIDTH,
+            Link::Active(Power::Level(_)) => BATTERY_WIDTH,
         };
         let start = keyboard_left + keyboard_width;
         let mut width = start + i32::from(headset) * BATTERY_WIDTH;
@@ -916,7 +916,7 @@ fn paint(hwnd: HWND) {
                     glyph,
                 ),
                 Link::Active(Power::ChargingWithoutLevel) => {
-                    device(left, glyph, ICON, true, ICON, "")
+                    device(left + 2, glyph, ICON, true, ICON, "")
                 }
                 Link::Active(Power::Level(b)) => device(
                     left,
@@ -1306,9 +1306,14 @@ fn mouse_sleep_wake_and_removal() {
 }
 #[test]
 fn skyfall_sleep_wake_and_unplug_move_volume_zone() {
-    let awake = Link::Active(Power::ChargingWithoutLevel);
+    let awake = Link::Active(Power::Level(Battery {
+        percent: 42,
+        charging: false,
+    }));
     for (keyboard, size) in [
         (Link::Receiver, CONTROL_WIDTH),
+        (awake, BATTERY_WIDTH),
+        (Link::Active(Power::ChargingWithoutLevel), CONTROL_WIDTH),
         (awake, BATTERY_WIDTH),
         (Link::Absent, 0),
     ] {
@@ -1321,6 +1326,14 @@ fn skyfall_sleep_wake_and_unplug_move_volume_zone() {
             Icons::default(),
         );
         assert_eq!(strip.headset, Some(CONTROL_WIDTH + size));
+        for scale in [1., 1.25, 1.5, 2.] {
+            let width = (strip.width as f32 * scale) as i32;
+            let edge = strip.scaled(CONTROL_WIDTH + size, width);
+            assert_eq!(strip.keyboard_hit(edge - 1, width), size > 0);
+            assert!(!strip.keyboard_hit(edge, width));
+            assert_eq!(strip.zone(edge, width), None);
+            assert_eq!(strip.zone(edge + 2, width), Some(WheelTarget::Volume));
+        }
         let x = CONTROL_WIDTH + 16;
         assert_eq!(strip.keyboard_hit(x, strip.width), size > 0);
         assert_eq!(
