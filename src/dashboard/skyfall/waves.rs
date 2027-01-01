@@ -39,10 +39,12 @@ impl Pulses {
     pub fn clear(&mut self) {
         *self = Self::default();
     }
+    fn completed(&self, fx: &Effects, now: f64) -> usize {
+        let lifetime = fx.lifetime() as f64;
+        self.items.partition_point(|&(_, t, _)| now - t >= lifetime)
+    }
     pub fn expire(&mut self, fx: &Effects, now: f64) {
-        let n = self
-            .items
-            .partition_point(|&(_, t, _)| now - t >= fx.lifetime() as f64);
+        let n = self.completed(fx, now);
         if n > 0 {
             if fx.kind == Kind::Flood {
                 self.base = Some(self.items[n - 1].2);
@@ -229,8 +231,14 @@ impl Effects {
             )); 126];
         }
         let s = self.style();
-        let bg = hits
-            .base
+        // A flood may finish during the receiver handshake after expire().
+        // Use the render timestamp for both the background and active fronts.
+        let (finished, active) = hits.items.split_at(hits.completed(self, time));
+        let bg = finished
+            .last()
+            .filter(|_| self.kind == Kind::Flood)
+            .map(|hit| hit.2)
+            .or(hits.base)
             .unwrap_or(if s.dark { [0; 3] } else { s.background });
         let mut frame = [bg; 126];
         for h in keys() {
@@ -238,9 +246,9 @@ impl Effects {
             let [x, y] = points[i];
             let mut strength = 0f32;
             let mut color = s.color;
-            for &(origin, start, chosen) in &hits.items {
+            for &(origin, start, chosen) in active {
                 let age = (time - start) as f32;
-                if age < 0. || age > self.lifetime() {
+                if age < 0. {
                     continue;
                 }
                 let [a, b] = points[origin];

@@ -1150,6 +1150,29 @@ mod wave_tests {
         assert!(!restored.valid());
     }
     #[test]
+    fn flood_stays_filled_across_receiver_wait() {
+        let mut fx = Effects::default();
+        fx.kind = Kind::Flood;
+        fx.flood.speed = 16;
+        *fx.brightness_mut() = 50;
+        let p = centers();
+        let mut hits = waves::Pulses::default();
+        hits.base = Some([255, 175, 24]);
+        hits.push(&fx, pixel(4), 0.);
+        let end = fx.lifetime() as f64;
+        // Input is sampled before the F7 handshake, rendering follows it.
+        hits.expire(&fx, end - 0.002);
+        let settled = fx.render(&p, end + 0.002, &hits);
+        assert_eq!(settled[pixel(4)], fx.dim(fx.flood.colors[0]));
+        hits.push(&fx, pixel(89), end - 0.001);
+        let overlapping = fx.render(&p, end + 0.002, &hits);
+        hits.expire(&fx, end + 0.002);
+        assert_eq!(overlapping, fx.render(&p, end + 0.002, &hits));
+        assert_eq!(overlapping[pixel(4)], settled[pixel(4)]);
+        assert_ne!(overlapping[pixel(89)], settled[pixel(89)]);
+    }
+
+    #[test]
     fn flood_replaces_background_in_order() {
         let mut fx = Effects::default();
         fx.kind = Kind::Flood;
