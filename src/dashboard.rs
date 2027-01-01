@@ -14,13 +14,13 @@ use crate::monitors::{
 };
 use crate::panel::{Icons, Item};
 use crate::tray::{Event, Tray};
-mod akko;
 mod deck;
 mod fifine;
 mod headphones;
 mod kiyo;
 mod models;
 mod pulsar;
+mod skyfall;
 mod transfer;
 use crate::microphone;
 
@@ -50,7 +50,7 @@ enum Page {
 
 pub struct Dashboard {
     deck: deck::Editor,
-    keyboard: akko::Editor,
+    keyboard: skyfall::Panel,
     camera: kiyo::CameraPage,
     transfer: transfer::Transfer,
     mouse: pulsar::Editor,
@@ -181,8 +181,11 @@ impl Dashboard {
             .add(egui::Button::new("Обновить").min_size(vec2(100.0, 32.0)))
             .clicked()
         {
-            if self.page == Page::Devices && self.headset.is_some() {
-                self.headphones.refresh(ui.ctx());
+            if self.page == Page::Devices {
+                self.keyboard.refresh();
+                if self.headset.is_some() {
+                    self.headphones.refresh(ui.ctx());
+                }
             }
             self.refresh();
         }
@@ -399,11 +402,13 @@ impl Dashboard {
                     && mouse.is_none()
                 {
                     Presence::Receiver
+                } else if matches!(DEVICES[index].kind, Kind::Keyboard) {
+                    self.keyboard.presence(presence)
                 } else {
                     presence
                 };
                 let battery = if matches!(DEVICES[index].kind, Kind::Keyboard) {
-                    self.snapshot.akko_charge.map(|percent| {
+                    self.keyboard.level().map(|percent| {
                         crate::battery::Power::Level(crate::battery::Battery {
                             percent,
                             charging: false,
@@ -427,8 +432,7 @@ impl Dashboard {
                 ) {
                     if matches!(DEVICES[index].kind, Kind::Keyboard) {
                         self.page = Page::Keyboard;
-                        self.keyboard
-                            .open(ui.ctx(), matches!(presence, Presence::Connected));
+                        self.keyboard.refresh();
                     } else if matches!(DEVICES[index].kind, Kind::Deck) {
                         self.page = Page::Deck;
                     } else if matches!(DEVICES[index].kind, Kind::Mouse) {
@@ -539,6 +543,15 @@ impl eframe::App for Dashboard {
             self.camera.close();
         }
         if !self.hidden && !self.quitting {
+            if matches!(self.page, Page::Keyboard | Page::Devices) {
+                let receiver = DEVICES
+                    .iter()
+                    .zip(&self.snapshot.devices)
+                    .find(|(device, _)| matches!(device.kind, Kind::Keyboard))
+                    .map(|(_, state)| *state)
+                    .unwrap_or_default();
+                self.keyboard.poll(context, receiver);
+            }
             self.headphones
                 .poll(context, self.page == Page::Devices, self.headset.is_some());
             if Instant::now() >= self.next_refresh {
@@ -626,12 +639,7 @@ impl eframe::App for Dashboard {
                                     if !self.hidden && self.deck.show(ui) { self.back_to_devices(); }
                                 }
                                 Page::Keyboard => {
-                                    let connection = DEVICES.iter().zip(&self.snapshot.devices)
-                                        .find(|(device, _)| matches!(device.kind, Kind::Keyboard))
-                                        .map(|(_, state)| *state).unwrap_or_default();
-                                    if !self.hidden
-                                        && self.keyboard.show(ui, self.snapshot.akko_charge, connection)
-                                    {
+                                    if !self.hidden && self.keyboard.show(ui) {
                                         self.back_to_devices()
                                     }
                                 }
@@ -915,7 +923,8 @@ fn device_card(
         ui.horizontal(|ui| match (device.kind, presence) {
             (Kind::Gamepad, Presence::Receiver) => status_label(ui, "На док-станции", SUN),
             (Kind::Mouse, Presence::Receiver) => status_label(ui, "В режиме сна", SUN),
-            (Kind::Keyboard, Presence::Receiver) => status_label(ui, "Приёмник 2,4 ГГц", SUN),
+            (Kind::Keyboard, Presence::Receiver) => status_label(ui, "Виден приёмник", SUN),
+            (Kind::Keyboard, Presence::Connected) => status_label(ui, "Подключено · 2,4 ГГц", READY),
             _ => status(ui, presence),
         });
         if (matches!(device.kind, Kind::Gamepad)
@@ -931,6 +940,9 @@ fn device_card(
                     };
                     if matches!(device.kind, Kind::Gamepad) {
                         return gamepad::charge_label(b.percent, b.charging);
+                    }
+                    if matches!(device.kind, Kind::Keyboard) && b.percent == 100 {
+                        return "100% или внешнее питание".to_owned();
                     }
                     format!(
                         "Заряд {}%{}",
@@ -967,12 +979,7 @@ fn device_card(
                 },
             ));
         } else if matches!(device.kind, Kind::Keyboard) {
-            let detail = if matches!(presence, Presence::Connected) {
-                "USB · Настройки клавиатуры"
-            } else {
-                "Настройка по USB · Fn + U"
-            };
-            ui.label(RichText::new(detail).size(11.).color(MUTED));
+            ui.label(RichText::new("Заряд и частота опроса").size(11.).color(MUTED));
         } else if matches!(device.kind, Kind::Microphone) {
             let (text, color) = fifine::summary(mic);
             ui.label(RichText::new(text).size(11.).color(color));
@@ -1023,7 +1030,6 @@ fn device_card(
 fn status(ui: &mut Ui, presence: Presence) {
     let (text, color) = match presence {
         Presence::Connected => ("Обнаружено", READY),
-        Presence::Bluetooth => ("Подключено · Bluetooth", READY),
         Presence::XInput => ("Подключён", READY),
         Presence::Receiver => ("Виден приёмник", SUN),
         Presence::Absent => ("Нет подключения", MUTED),
@@ -1401,7 +1407,7 @@ mod tests {
 
     #[test]
     fn interactive_device_cards_open_settings() {
-        for (index, expected) in [(1, true), (2, true), (3, true), (4, true), (0, false)] {
+        for (index, expected) in [(1, true), (2, true), (3, true), (4, true), (0, true), (7, false)] {
             let ctx = Context::default();
             let mut clicked = false;
             for pressed in [None, Some(true), Some(false)] {

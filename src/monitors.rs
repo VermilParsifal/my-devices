@@ -40,7 +40,6 @@ pub struct Snapshot {
     pub displays: [Display; DISPLAY_COUNT],
     pub layout: Vec<Placement>,
     pub devices: Vec<Presence>,
-    pub akko_charge: Option<u8>,
 }
 
 #[derive(Clone)]
@@ -102,7 +101,6 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
     let mut displays = [(); DISPLAY_COUNT].map(|()| Screen::default());
     let mut layout = Vec::new();
     let mut presence = Vec::new();
-    let mut akko_charge = None;
     let mut last_scan = Instant::now();
     let mut retry_at: Option<Instant> = None;
     let mut retry = 0;
@@ -144,10 +142,10 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
         }
         if refresh || wheel_on_old_snapshot {
             (displays, layout) = discover();
-            (presence, akko_charge) = devices::scan_with_charge();
+            presence = devices::scan();
             last_scan = Instant::now();
         } else if batch.iter().any(|c| matches!(c, Command::Devices)) {
-            (presence, akko_charge) = devices::scan_with_charge();
+            presence = devices::scan();
         }
         let mut desired = displays.each_ref().map(Screen::percent);
         let mut feedback = None;
@@ -187,7 +185,6 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
             displays: displays.each_ref().map(Screen::snapshot),
             layout: layout.clone(),
             devices: presence.clone(),
-            akko_charge,
         };
         if let Some(value) = update.panel_brightness() {
             PANEL_LEVEL.store(value, Ordering::Relaxed);

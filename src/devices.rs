@@ -28,7 +28,6 @@ pub enum Presence {
     #[default]
     Unknown,
     Connected,
-    Bluetooth,
     XInput,
     Receiver,
     Absent,
@@ -43,7 +42,7 @@ pub struct Device {
 }
 
 enum Detection {
-    Akko,
+    Skyfall,
     Ajazz,
     Usb(&'static str),
     Pnp(&'static str),
@@ -55,11 +54,11 @@ enum Detection {
 
 pub const DEVICES: &[Device] = &[
     Device {
-        name: "Akko 3098B",
+        name: "HATOR Skyfall 100 Wireless",
         category: "Клавиатура",
         detail: "",
         kind: Kind::Keyboard,
-        detect: Detection::Akko,
+        detect: Detection::Skyfall,
     },
     Device {
         name: "HATOR Pulsar 2 Pro Wireless",
@@ -161,173 +160,21 @@ pub const DEVICES: &[Device] = &[
     },
 ];
 
-#[cfg(test)]
 pub fn scan() -> Vec<Presence> {
-    scan_with_charge().0
+    scan_ids(connected_ids())
 }
 
-fn akko_ble_connected(name: &str, flags: u32) -> bool {
-    // bthdef.h BDIF_LE_CONNECTED. Paired nodes retain BatteryLife offline.
-    flags & 0x0100_0000 != 0
-        && matches!(
-            name.to_ascii_uppercase().as_str(),
-            "AKKO 3098-1" | "AKKO 3098-2" | "AKKO 3098-3"
-        )
-}
-
-pub fn scan_with_charge() -> (Vec<Presence>, Option<u8>) {
-    use windows_sys::Win32::Devices::{
-        DeviceAndDriverInstallation::{CM_Get_DevNode_PropertyW, CM_Locate_DevNodeW},
-        Properties::{
-            DEVPKEY_Device_BusReportedDeviceDesc, DEVPKEY_Device_FriendlyName, DEVPROP_TYPE_BYTE,
-            DEVPROP_TYPE_STRING, DEVPROP_TYPE_UINT32, DEVPROPKEY,
-        },
-    };
-    let mut ids = connected_ids();
-    let mut usb_charge = None;
-    let mut ble_connected = false;
-    let mut ble_charge = None;
-    // The VID/PID also belong to unrelated keyboards. Check the USB product
-    // string here, then the board number and firmware in the HID editor.
-    if let Some(ids) = &mut ids {
-        ids.retain(|id| {
-            let ble = id.starts_with(r"BTHLE\DEV_");
-            let expected = if ble {
-                None
-            } else if id.starts_with(r"USB\VID_3151&PID_4002") {
-                Some("AKKO Multi-modes Keyboard-B")
-            } else if id.starts_with(r"USB\VID_25A7&PID_FA19") {
-                Some("Akko 2.4G wireless Keyboard")
-            } else {
-                return true;
-            };
-            let mut node = 0;
-            let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
-            if unsafe { CM_Locate_DevNodeW(&mut node, wide.as_ptr(), 0) } != CR_SUCCESS {
-                return ble;
-            }
-            let mut kind = 0;
-            let mut name = [0u16; 128];
-            let mut size = size_of_val(&name) as u32;
-            if unsafe {
-                CM_Get_DevNode_PropertyW(
-                    node,
-                    if ble {
-                        &DEVPKEY_Device_FriendlyName
-                    } else {
-                        &DEVPKEY_Device_BusReportedDeviceDesc
-                    },
-                    &mut kind,
-                    name.as_mut_ptr().cast(),
-                    &mut size,
-                    0,
-                )
-            } != CR_SUCCESS
-                || kind != DEVPROP_TYPE_STRING
-                || expected.is_some_and(|product| !from_wide(&name).eq_ignore_ascii_case(product))
-            {
-                return ble;
-            }
-            let prop = if ble {
-                let flags_key = DEVPROPKEY {
-                    fmtid: windows_sys::core::GUID::from_u128(
-                        0x2bd67d8b_8beb_48d5_87e0_6cda3428040a,
-                    ),
-                    pid: 3, // DEVPKEY_Bluetooth_DeviceFlags
-                };
-                let mut flags = [0u8; 4];
-                size = 4;
-                if unsafe {
-                    CM_Get_DevNode_PropertyW(
-                        node,
-                        &flags_key,
-                        &mut kind,
-                        flags.as_mut_ptr(),
-                        &mut size,
-                        0,
-                    )
-                } != CR_SUCCESS
-                    || kind != DEVPROP_TYPE_UINT32
-                    || size != 4
-                    || !akko_ble_connected(&from_wide(&name), u32::from_le_bytes(flags))
-                {
-                    return true;
-                }
-                ble_connected = true;
-                DEVPROPKEY {
-                    fmtid: windows_sys::core::GUID::from_u128(
-                        0x104ea319_6ee2_4701_bd47_8ddbf425bbe5,
-                    ),
-                    pid: 2,
-                }
-            } else {
-                DEVPROPKEY {
-                    fmtid: windows_sys::core::GUID::from_u128(
-                        0x49cd1f76_5626_4b17_a4e8_18b4aa1a2213,
-                    ),
-                    pid: 10,
-                }
-            };
-            let mut level = 0;
-            size = 1;
-            if unsafe { CM_Get_DevNode_PropertyW(node, &prop, &mut kind, &mut level, &mut size, 0) }
-                == CR_SUCCESS
-                && kind == DEVPROP_TYPE_BYTE
-                && size == 1
-                && level <= 100
-            {
-                if ble {
-                    ble_charge = Some(level);
-                } else {
-                    usb_charge = Some(level);
-                }
-            }
-            true
-        });
-    }
-    let mut found = scan_ids(ids);
-    if ble_connected {
-        for (device, state) in DEVICES.iter().zip(&mut found) {
-            if matches!(device.detect, Detection::Akko) {
-                *state = Presence::Bluetooth;
-            }
-        }
-        return (found, ble_charge);
-    }
-    (found, usb_charge)
-}
-
-#[test]
-fn akko_ignores_disconnected_or_unrelated_ble_nodes() {
-    for slot in 1..=3 {
-        let name = format!("Akko 3098-{slot}");
-        assert!(akko_ble_connected(&name, 30642215));
-        assert!(!akko_ble_connected(&name, 30642215 & !0x0100_0000));
-    }
-    assert!(!akko_ble_connected("AKKO 3098-20", 30642215));
-}
-
-#[test]
-#[ignore = "requires a connected Akko 3098 BLE keyboard"]
-fn live_akko_ble() {
-    let (states, charge) = scan_with_charge();
-    assert!(states.iter().any(|s| matches!(s, Presence::Bluetooth)));
-    println!("Akko BLE {charge:?}");
-    assert!(charge.is_some());
-}
 fn scan_ids(ids: Option<Vec<String>>) -> Vec<Presence> {
     DEVICES
         .iter()
         .map(|device| {
             let present = match device.detect {
-                Detection::Akko => {
-                    let cable = matches_prefix(&ids, r"USB\VID_3151&PID_4002");
-                    if cable == Some(false)
-                        && matches_prefix(&ids, r"USB\VID_25A7&PID_FA19") == Some(true)
-                    {
-                        return Presence::Receiver;
-                    }
-                    cable
+                Detection::Skyfall => {
+                    return match ids.as_deref() {
+                        None => Presence::Unknown,
+                        Some(ids) if skyfall_receiver(ids).is_some() => Presence::Receiver,
+                        Some(_) => Presence::Absent,
+                    };
                 }
                 // OSD1 shares its VID/PID with unrelated development boards.
                 Detection::Ajazz => ids.as_ref().map(|ids| {
@@ -393,7 +240,15 @@ fn matches_prefix(ids: &Option<Vec<String>>, prefix: &str) -> Option<bool> {
         .map(|ids| ids.iter().any(|id| id.starts_with(prefix)))
 }
 
-fn connected_ids() -> Option<Vec<String>> {
+pub(crate) fn skyfall_receiver(ids: &[String]) -> Option<&str> {
+    let mut receivers = ids
+        .iter()
+        .filter(|id| id.starts_with(r"USB\VID_379A&PID_1807\"));
+    let first = receivers.next()?;
+    receivers.next().is_none().then_some(first)
+}
+
+pub(crate) fn connected_ids() -> Option<Vec<String>> {
     for _ in 0..2 {
         let mut length = 0;
         let flags = CM_GETIDLIST_FILTER_PRESENT;
@@ -469,6 +324,19 @@ fn ajazz_detects_both_firmwares_and_excludes_shared_pid() {
 }
 
 #[test]
+fn skyfall_needs_one_matching_receiver() {
+    let mut ids = vec![
+        r"USB\VID_379A&PID_1807&MI_02\1".to_owned(),
+        r"USB\VID_379A&PID_6300\1".to_owned(),
+    ];
+    assert!(skyfall_receiver(&ids).is_none());
+    ids.push(r"USB\VID_379A&PID_1807\1".to_owned());
+    assert_eq!(skyfall_receiver(&ids), Some(ids[2].as_str()));
+    ids.push(r"USB\VID_379A&PID_1807\2".to_owned());
+    assert!(skyfall_receiver(&ids).is_none());
+}
+
+#[test]
 fn peripheral_detection_ignores_port_suffix() {
     for port in ["7&123&0&1", "9&OTHER&0&4"] {
         for (pid, state) in [
@@ -477,7 +345,7 @@ fn peripheral_detection_ignores_port_suffix() {
             ("310B", Presence::XInput),
         ] {
             let ids = [
-                "25A7&PID_FA19",
+                "379A&PID_1807",
                 "258A&PID_002F",
                 "379A&PID_6300",
                 "3142&PID_0C66",
@@ -491,7 +359,7 @@ fn peripheral_detection_ignores_port_suffix() {
             let found = scan_ids(Some(ids));
             for (i, dev) in DEVICES.iter().enumerate() {
                 match dev.detect {
-                    Detection::Akko => assert!(matches!(found[i], Presence::Receiver)),
+                    Detection::Skyfall => assert!(matches!(found[i], Presence::Receiver)),
                     Detection::Usb(_) | Detection::Ajazz => {
                         assert!(matches!(found[i], Presence::Connected), "{}", dev.name)
                     }

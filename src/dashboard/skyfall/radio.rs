@@ -1,0 +1,285 @@
+//! HTK3100UA on the HATOR 1K receiver. Only the vendor feature collection
+//! participates. No key reports, configuration writes or firmware commands.
+use crate::devices;
+use std::fs::{File, OpenOptions};
+use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+use std::{ptr, thread, time::Duration};
+use windows_sys::Win32::{
+    Devices::{DeviceAndDriverInstallation::*, HumanInterfaceDevice::*, Properties::*, Usb::*},
+    System::IO::DeviceIoControl,
+};
+use windows_sys::core::GUID;
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct Sample {
+    pub level: Option<u8>,
+    pub hz: Option<u32>,
+    pub error: Option<&'static str>,
+    receiver: String,
+}
+
+fn interface(guid: &GUID, instance: *const u16, prefix: &str) -> Option<String> {
+    let mut size = 0;
+    let flags = CM_GET_DEVICE_INTERFACE_LIST_PRESENT;
+    unsafe {
+        if CM_Get_Device_Interface_List_SizeW(&mut size, guid, instance, flags) != CR_SUCCESS
+            || size == 0
+        {
+            return None;
+        }
+        let mut list = vec![0; size as usize];
+        if CM_Get_Device_Interface_ListW(guid, instance, list.as_mut_ptr(), size, flags)
+            != CR_SUCCESS
+        {
+            return None;
+        }
+        let mut paths = list
+            .split(|v| *v == 0)
+            .filter(|s| !s.is_empty())
+            .map(|s| String::from_utf16_lossy(s))
+            .filter(|s| s.to_ascii_lowercase().starts_with(prefix));
+        let path = paths.next()?;
+        paths.next().is_none().then_some(path)
+    }
+}
+
+fn open() -> Option<File> {
+    unsafe {
+        let mut guid = std::mem::zeroed();
+        HidD_GetHidGuid(&mut guid);
+        let path = interface(&guid, ptr::null(), r"\\?\hid#vid_379a&pid_1807&mi_02#")?;
+        let file = OpenOptions::new().access_mode(0).open(path).ok()?;
+        let handle = file.as_raw_handle();
+        let mut name = [0u16; 128];
+        if HidD_GetProductString(handle, name.as_mut_ptr().cast(), size_of_val(&name) as u32) == 0
+            || devices::from_wide(&name) != "Hator 2.4G 1K"
+        {
+            return None;
+        }
+        let mut data = 0;
+        if HidD_GetPreparsedData(handle, &mut data) == 0 {
+            return None;
+        }
+        let mut caps = std::mem::zeroed();
+        let status = HidP_GetCaps(data, &mut caps);
+        HidD_FreePreparsedData(data);
+        (status == HIDP_STATUS_SUCCESS
+            && (caps.UsagePage, caps.Usage, caps.FeatureReportByteLength) == (0xffff, 2, 65))
+            .then_some(file)
+    }
+}
+
+fn request(file: &File, command: &[u8], reply: bool) -> Option<[u8; 64]> {
+    let mut packet = [0u8; 65];
+    packet[1..=command.len()].copy_from_slice(command);
+    let h = file.as_raw_handle();
+    thread::sleep(Duration::from_millis(10));
+    if unsafe { HidD_SetFeature(h, packet.as_ptr().cast(), 65) } == 0 {
+        return None;
+    }
+    if reply {
+        thread::sleep(Duration::from_millis(15));
+        packet.fill(0);
+        if unsafe { HidD_GetFeature(h, packet.as_mut_ptr().cast(), 65) } == 0 {
+            return None;
+        }
+    }
+    packet[1..].try_into().ok()
+}
+
+fn battery(data: &[u8; 64]) -> Option<u8> {
+    // F7 bytes 0..6 are live. Later bytes can echo the previous exchange.
+    (matches!(data[6], 1 | 3) && data[3] == 0 && data[1] <= 100).then_some(data[1])
+}
+
+fn verify(file: &File, status: &[u8; 64]) -> Option<bool> {
+    if status[0] != 0 || status[5] != 1 {
+        return None;
+    }
+    // Route a model query to the keyboard, then collect its radio reply.
+    request(file, &[0xf6, 10], false)?;
+    request(file, &[0x8f, 0, 0, 0, 0, 0, 0, !0x8f], false)?;
+    for _ in 0..5 {
+        thread::sleep(Duration::from_millis(100));
+        let next = request(file, &[0xf7], true)?;
+        battery(&next)?;
+        if next[0] == 1 {
+            let data = request(file, &[0xfc], true)?;
+            return (data[0] == 0x8f)
+                .then(|| u32::from_le_bytes(data[1..5].try_into().unwrap()) == 3057);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn radio_status_requires_online_keyboard() {
+        let mut s = [0u8; 64];
+        s[1] = 85;
+        s[2] = 33;
+        assert_eq!(battery(&s), None);
+        s[6] = 1;
+        assert_eq!(battery(&s), Some(85));
+        s[3] = 1;
+        assert_eq!(battery(&s), None);
+        s[3] = 0;
+        s[6] = 3;
+        s[1] = 101;
+        assert_eq!(battery(&s), None);
+    }
+
+    #[test]
+    fn descriptor_checks_endpoint_and_size() {
+        let mut b = [0u8; 46];
+        b[12..16].copy_from_slice(&[0x9a, 0x37, 7, 0x18]);
+        b[23] = 1;
+        b[27] = 1;
+        b[31] = 1;
+        b[35..42].copy_from_slice(&[7, 5, 0x81, 3, 8, 0, 1]);
+        assert_eq!(parse_rate(&b), Some(1000));
+        assert_eq!(parse_rate(&b[..45]), None);
+        b[37] = 0x82;
+        assert_eq!(parse_rate(&b), None);
+        b[37] = 0x81;
+        b[12] = 0;
+        assert_eq!(parse_rate(&b), None);
+    }
+
+    #[test]
+    #[ignore = "requires an active HTK3100UA and its radio receiver"]
+    fn live_skyfall() {
+        let first = read(&Sample::default());
+        println!("{first:?}");
+        assert!(first.level.is_some());
+        assert_eq!(first.hz, Some(1000));
+        let second = read(&first);
+        println!("{second:?}");
+        assert!(second.level.is_some());
+    }
+}
+
+pub(super) fn read(previous: &Sample) -> Sample {
+    let mut result = Sample::default();
+    let Some(ids) = devices::connected_ids() else {
+        return result;
+    };
+    let Some(id) = devices::skyfall_receiver(&ids) else {
+        return result;
+    };
+    result.receiver = id.to_owned();
+    let known = id == previous.receiver;
+    result.hz = if known && previous.hz.is_some() {
+        previous.hz
+    } else {
+        usb_rate(id)
+    };
+    let Some(file) = open() else {
+        result.error = Some("Не удалось открыть служебный интерфейс приёмника.");
+        return result;
+    };
+    let Some(status) = request(&file, &[0xf7], true) else {
+        result.error = Some("Приёмник не ответил. Повтори чтение.");
+        return result;
+    };
+    if let Some(level) = battery(&status) {
+        if !known || previous.level.is_none() {
+            match verify(&file, &status) {
+                Some(true) => (),
+                Some(false) => {
+                    result.error = Some("Приёмник сообщает другую модель клавиатуры.");
+                    return result;
+                }
+                None => {
+                    result.error = Some(
+                        "Не удалось подтвердить модель. Если открыт SyncHUB, закрой его и повтори чтение.",
+                    );
+                    return result;
+                }
+            }
+        }
+        result.level = Some(level);
+    }
+    result
+}
+
+// Query the active interrupt endpoint of this specific receiver's parent hub.
+// This describes USB scheduling. It does not measure wireless key latency.
+fn usb_rate(id: &str) -> Option<u32> {
+    unsafe {
+        let wide: Vec<_> = id.encode_utf16().chain([0]).collect();
+        let (mut node, mut parent, mut kind, mut port) = (0, 0, 0, 0u32);
+        let mut len = 4;
+        let mut parent_id = [0; 256];
+        if CM_Locate_DevNodeW(&mut node, wide.as_ptr(), 0) != CR_SUCCESS
+            || CM_Get_Parent(&mut parent, node, 0) != CR_SUCCESS
+            || CM_Get_Device_IDW(parent, parent_id.as_mut_ptr(), 256, 0) != CR_SUCCESS
+            || CM_Get_DevNode_PropertyW(
+                node,
+                &DEVPKEY_Device_Address,
+                &mut kind,
+                ptr::addr_of_mut!(port).cast(),
+                &mut len,
+                0,
+            ) != CR_SUCCESS
+            || kind != DEVPROP_TYPE_UINT32
+            || len != 4
+            || port == 0
+        {
+            return None;
+        }
+        let path = interface(&GUID_DEVINTERFACE_USB_HUB, parent_id.as_ptr(), "")?;
+        let hub = OpenOptions::new().access_mode(0).open(path).ok()?;
+        let mut data = [0u8; 1024];
+        let mut count = 0;
+        if DeviceIoControl(
+            hub.as_raw_handle(),
+            IOCTL_USB_GET_NODE_CONNECTION_INFORMATION_EX,
+            ptr::addr_of!(port).cast(),
+            4,
+            data.as_mut_ptr().cast(),
+            data.len() as u32,
+            &mut count,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return None;
+        }
+        parse_rate(data.get(..count as usize)?)
+    }
+}
+
+fn parse_rate(data: &[u8]) -> Option<u32> {
+    type Info = USB_NODE_CONNECTION_INFORMATION_EX;
+    const FIRST: usize = std::mem::offset_of!(Info, PipeList);
+    if data.len() < size_of::<Info>() {
+        return None;
+    }
+    // Packed Windows structures contain only integer fields.
+    let info = unsafe { ptr::read_unaligned(data.as_ptr().cast::<Info>()) };
+    if info.ConnectionStatus != DeviceConnected
+        || info.DeviceDescriptor.idVendor != 0x379a
+        || info.DeviceDescriptor.idProduct != 0x1807
+        || info.Speed as i32 != UsbFullSpeed
+        || info.NumberOfOpenPipes as usize > (data.len() - FIRST) / size_of::<USB_PIPE_INFO>()
+    {
+        return None;
+    }
+    for pipe in data[FIRST..]
+        .chunks_exact(size_of::<USB_PIPE_INFO>())
+        .take(info.NumberOfOpenPipes as usize)
+    {
+        let ep = unsafe { ptr::read_unaligned(pipe.as_ptr().cast::<USB_PIPE_INFO>()) }
+            .EndpointDescriptor;
+        if ep.bEndpointAddress == 0x81
+            && ep.bmAttributes & 3 == 3
+            && ep.wMaxPacketSize == 8
+            && matches!(ep.bInterval, 1 | 2 | 4 | 8)
+        {
+            return Some(1000 / u32::from(ep.bInterval));
+        }
+    }
+    None
+}

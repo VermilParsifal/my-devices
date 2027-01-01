@@ -38,6 +38,8 @@ function Read-DeviceSettings([string]$Archive) {
             $bytes = $data[$name]
             $hash = [BitConverter]::ToString($sha.ComputeHash($bytes)).Replace('-','')
             if ($hash -ne $manifest.sha256.$name) { throw "Checksum mismatch $name" }
+            # Accept older archives, but leave the retired keyboard's local copies untouched.
+            if ($name -eq 'settings/Akko/profiles.json') { continue }
             if ($name -eq 'settings/mic-tray-icon') {
                 if ($bytes.Length -gt 32) { throw 'Invalid microphone icon preference' }
                 $pref = $utf.GetString($bytes).Trim()
