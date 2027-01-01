@@ -32,10 +32,10 @@ void press(State *s, u8 key) {
     if (++s->cursor >= s->count) s->cursor = 0;
     if (s->random) {
         s->seed = s->seed * 1664525u + 1013904223u;
-        unsigned i = (s->seed >> 16) % 3;
+        unsigned i = ((s->seed >> 16) * 3u) >> 16;
         color = (RGB){{0,0,0}};
         color.c[i] = 255;
-        color.c[(i+1)%3] = s->seed >> 24;
+        color.c[i==2 ? 0 : i+1] = s->seed >> 24;
     }
     s->hits[s->used++] = (Hit){0, key, color};
 }
@@ -59,10 +59,36 @@ void tick(State *s, const Point *pos, RGB *out, u8 linked) {
             if (++s->cursor >= s->count) s->cursor = 0;
         }
     }
+    // Compute timing once per event, not once per LED.
+    u16 parameter[LIMIT];
+    unsigned gain = s->brightness*256u/100;
+    for (int j = 0; j < s->used; ++j) {
+        unsigned age = s->hits[j].age;
+        if (s->mode == SHADOW) {
+            parameter[j] = age < s->attack ? age*256u/s->attack :
+                (s->attack+s->decay-age)*256u/s->decay;
+        } else {
+            parameter[j] = age*s->speed/25;
+        }
+    }
+    // A full-board shadow has the same intensity everywhere.
+    if (!s->used || (s->mode == SHADOW && !s->radius)) {
+        unsigned best = 0;
+        RGB c = bg;
+        for (int j = 0; j < s->used; ++j) {
+            if (parameter[j] >= best) {
+                best = parameter[j];
+                c = s->hits[j].color;
+            }
+        }
+        RGB solid = blend(black, blend(bg,c,best), gain);
+        for (int i = 0; i < (linked ? LEDS : KEYS); ++i) out[i] = solid;
+        goto advance;
+    }
     for (int i = 0; i < (linked ? LEDS : KEYS); ++i) {
         RGB c = bg;
         unsigned best = 0;
-        for (int j = 0; j < s->used; ++j) {
+        for (int j = s->used - 1; j >= 0; --j) {
             const Hit *h = &s->hits[j];
             Point p = pos[h->key];
             int dx = p.x-pos[i].x, dy = p.y-pos[i].y;
@@ -70,13 +96,11 @@ void tick(State *s, const Point *pos, RGB *out, u8 linked) {
             if (s->mode != FLOOD && s->radius && d2 > 16*s->radius*s->radius) continue;
             unsigned w;
             if (s->mode == SHADOW) {
-                if (h->age >= s->attack+s->decay) continue;
-                w = h->age < s->attack ? h->age*256u/s->attack :
-                    (s->attack+s->decay-h->age)*256u/s->decay;
+                w = parameter[j];
             } else {
-                int r = h->age*s->speed/25;
+                int r = parameter[j];
                 if (s->mode == FLOOD) {
-                    if (d2 <= r*r) c = h->color;
+                    if (d2 <= r*r) { c = h->color; break; }
                     continue;
                 }
                 if (d2 > (r+6)*(r+6) || (r>6 && d2 < (r-6)*(r-6))) continue;
@@ -84,17 +108,40 @@ void tick(State *s, const Point *pos, RGB *out, u8 linked) {
                 while (d*d < d2) ++d;
                 w = 256 - 40*(d>r ? d-r : r-d);
             }
-            if (w >= best) {
+            if (w > best) {
                 best = w;
-                c = blend(bg,h->color,w);
+                c = h->color;
+                if (w == 256) break;
             }
         }
-        out[i] = blend(black,c,s->brightness*256u/100);
+        if (s->mode == SHADOW || s->mode == RIPPLE) c = blend(bg,c,best);
+        out[i] = blend(black,c,gain);
     }
+advance:
     for (int j = 0; j < s->used; ++j) ++s->hits[j].age;
     while (s->used && (s->mode == SHADOW ?
         s->hits[0].age >= s->attack+s->decay : s->hits[0].age*s->speed >= 2600)) pop(s);
 }
+
+#ifdef EMULATOR
+// Minimal software helpers for an isolated, freestanding Thumb test.
+void __aeabi_memcpy(void *dst, const void *src, unsigned n) {
+    u8 *d = dst;
+    const u8 *p = src;
+    while (n--) *d++ = *p++;
+}
+unsigned __aeabi_uidiv(unsigned a, unsigned b) {
+    unsigned q = 0;
+    for (int i = 31; i >= 0; --i) {
+        if ((a >> i) >= b) {
+            a -= b << i;
+            q |= 1u << i;
+        }
+    }
+    return q;
+}
+_Static_assert(sizeof(State)==160, "Check test memory layout");
+#endif
 
 #ifdef HOST_TEST
 #include <assert.h>
