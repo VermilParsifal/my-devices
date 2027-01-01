@@ -25,6 +25,7 @@ pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
 pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
 pub(crate) const MOUSE_SYNC: u32 = WM_APP + 7;
 pub(crate) const PAD_SETTINGS: u32 = WM_APP + 8;
+pub(crate) const KEYBOARD_SETTINGS: u32 = WM_APP + 9;
 use crate::headset::audio::Change;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
@@ -56,6 +57,7 @@ const MENU_GAMEPAD: usize = 3;
 const PAD_BASE: usize = 10;
 
 pub enum Event {
+    KeyboardSettings,
     MouseSync,
     Gamepad,
     GamepadSettings,
@@ -441,6 +443,9 @@ unsafe extern "system" fn window_proc(
         MOUSE_SYNC => {
             with_state(|state| state.notify(Event::MouseSync));
         }
+        KEYBOARD_SETTINGS => {
+            with_state(|state| state.notify(Event::KeyboardSettings));
+        }
         MIC_TOGGLE | SOUND_TOGGLE | LIGHT_TOGGLE => {
             with_state(|state| match message {
                 LIGHT_TOGGLE => {
@@ -504,6 +509,9 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam == RECT_TIMER => {
             with_state(|state| {
                 state.panel.update_mouse(state.mouse.power());
+                if let Ok(keyboard) = crate::panel::SKYFALL.try_lock() {
+                    state.panel.update_keyboard(*keyboard);
+                }
                 state.panel.sync_mic(state.mic.status(), false);
                 state.update_levels();
                 if let Some(sample) = state

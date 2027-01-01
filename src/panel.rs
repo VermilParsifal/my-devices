@@ -29,6 +29,7 @@ pub enum Item {
     Mic = 4,
     Camera = 5,
     Tray = 6,
+    Keyboard = 7,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,23 +42,31 @@ impl Default for Icons {
 }
 
 impl Icons {
-    const ALL: Self = Self(0x7f);
+    const ALL: Self = Self(u8::MAX);
     pub fn decode(value: &str) -> Self {
         match value.trim() {
             "0" => Self(0),
             "1" => Self::ALL,
             s => s
-                .strip_prefix("icons=")
+                .strip_prefix("icons2=")
                 .and_then(|s| s.parse::<u8>().ok())
-                .map(|bits| Self::from_bits(bits as usize))
+                .map(Self)
+                .or_else(|| {
+                    // Add Skyfall to existing panels without turning on a disabled strip.
+                    let mut icons = Self(s.strip_prefix("icons=")?.parse::<u8>().ok()? & 0x7f);
+                    if icons.any_panel() {
+                        icons.toggle(Item::Keyboard);
+                    }
+                    Some(icons)
+                })
                 .unwrap_or_default(),
         }
     }
     pub fn encode(self) -> String {
-        format!("icons={}\n", self.0)
+        format!("icons2={}\n", self.0)
     }
     pub fn from_bits(bits: usize) -> Self {
-        Self(bits as u8 & Self::ALL.0)
+        Self(bits as u8)
     }
     pub fn bits(self) -> usize {
         self.0.into()
@@ -91,6 +100,8 @@ struct Strip {
     pad: PadState,
     mouse: Option<i32>,
     mouse_active: bool,
+    keyboard: Option<i32>,
+    keyboard_width: i32,
     headset: Option<i32>,
     sun: Option<i32>,
     mic: Option<i32>,
@@ -100,9 +111,16 @@ struct Strip {
 impl Strip {
     #[cfg(test)]
     fn new(pad: PadState, headset: bool, mouse: Link<Power>) -> Self {
-        Self::layout(pad, headset, mouse, 0, Icons::default())
+        Self::layout(pad, headset, mouse, Link::Absent, 0, Icons::default())
     }
-    fn layout(pad: PadState, headset: bool, mouse: Link<Power>, camera: i32, icons: Icons) -> Self {
+    fn layout(
+        pad: PadState,
+        headset: bool,
+        mouse: Link<Power>,
+        keyboard: Link<Battery>,
+        camera: i32,
+        icons: Icons,
+    ) -> Self {
         let pad = if icons.has(Item::Gamepad) {
             pad
         } else {
@@ -115,12 +133,19 @@ impl Strip {
         };
         let headset = headset && icons.has(Item::Headset);
         let mouse_left = Self::pad_width(pad);
-        let start = mouse_left
+        let keyboard_left = mouse_left
             + match mouse {
                 Link::Absent => 0,
                 Link::Receiver => CONTROL_WIDTH,
                 Link::Active(_) => BATTERY_WIDTH,
             };
+        let keyboard_width = match keyboard {
+            _ if !icons.has(Item::Keyboard) => 0,
+            Link::Absent => 0,
+            Link::Receiver => CONTROL_WIDTH,
+            Link::Active(_) => BATTERY_WIDTH,
+        };
+        let start = keyboard_left + keyboard_width;
         let mut width = start + i32::from(headset) * BATTERY_WIDTH;
         let mut control = |visible: bool| {
             visible.then(|| {
@@ -133,6 +158,8 @@ impl Strip {
             pad,
             mouse: (mouse != Link::Absent).then_some(mouse_left),
             mouse_active: matches!(mouse, Link::Active(_)),
+            keyboard: (keyboard_width > 0).then_some(keyboard_left),
+            keyboard_width,
             headset: headset.then_some(start),
             sun: control(icons.has(Item::Brightness)),
             mic: control(icons.has(Item::Mic)),
@@ -161,6 +188,7 @@ impl Strip {
             PAD.get(),
             HEADSET.get().is_some(),
             MOUSE.get(),
+            KEYBOARD.get(),
             CAMERA.get(),
             ICONS.get(),
         )
@@ -175,6 +203,13 @@ impl Strip {
                     ..self.scaled(left + BATTERY_WIDTH, width))
                     .contains(&x)
             })
+    }
+    fn keyboard_hit(&self, x: i32, width: i32) -> bool {
+        self.keyboard.is_some_and(|left| {
+            (self.scaled(left + i32::from(left > 0), width)
+                ..self.scaled(left + self.keyboard_width, width))
+                .contains(&x)
+        })
     }
     fn zone(&self, x: i32, width: i32) -> Option<WheelTarget> {
         let px = |n| self.scaled(n, width);
@@ -193,7 +228,11 @@ impl Strip {
     }
 }
 
+// The dashboard already reads Skyfall. The tray timer only copies its latest state.
+pub(crate) static SKYFALL: std::sync::Mutex<Link<Battery>> = std::sync::Mutex::new(Link::Absent);
+
 thread_local! {
+    static KEYBOARD: Cell<Link<Battery>> = const { Cell::new(Link::Absent) };
     static ICONS: Cell<Icons> = const { Cell::new(Icons::ALL) };
     static SUN_LEVEL:Cell<u32>=const{Cell::new(50)};
     static CAMERA:Cell<i32>=const{Cell::new(0)};
@@ -211,6 +250,7 @@ thread_local! {
 pub struct Panel {
     pub icons: Icons,
     mouse: Link<Power>,
+    keyboard: Link<Battery>,
     hwnd: HWND,
     sample: PadState,
     headset: Option<Battery>,
@@ -226,6 +266,12 @@ impl Panel {
     pub fn update_mouse(&mut self, level: Link<Power>) {
         if self.mouse != level {
             self.mouse = level;
+            self.update(self.sample);
+        }
+    }
+    pub fn update_keyboard(&mut self, level: Link<Battery>) {
+        if self.keyboard != level {
+            self.keyboard = level;
             self.update(self.sample);
         }
     }
@@ -287,12 +333,14 @@ impl Panel {
         }
         PAD.set(PadState::Absent);
         MOUSE.set(Link::Absent);
+        KEYBOARD.set(Link::Absent);
         LEVELS.set([None; 2]);
         MIC_PREVIEW.set(None);
         HEADSET.set(None);
         *self = Self {
             icons: self.icons,
             mouse: self.mouse,
+            keyboard: self.keyboard,
             sample: self.sample,
             headset: self.headset,
             ..Self::default()
@@ -322,6 +370,7 @@ impl Panel {
                 self.sample,
                 self.headset.is_some(),
                 self.mouse,
+                self.keyboard,
                 camera,
                 self.icons,
             );
@@ -422,6 +471,7 @@ impl Panel {
         unsafe {
             PAD.set(sample);
             MOUSE.set(self.mouse);
+            KEYBOARD.set(self.keyboard);
             HEADSET.set(self.headset);
             let strip = Strip::current();
             let mut parts = Vec::new();
@@ -438,6 +488,17 @@ impl Panel {
                     Link::Absent => label(None),
                 };
                 parts.push(format!("Pulsar {status}"));
+            }
+            if strip.keyboard.is_some() {
+                let status = match self.keyboard {
+                    Link::Active(b) if b.charging => {
+                        format!("вероятно, зарядка · было {}%", b.percent)
+                    }
+                    Link::Active(b) if b.percent == 100 => "100% или внешнее питание".into(),
+                    Link::Active(b) => label(Some(b)),
+                    _ => "виден приёмник".into(),
+                };
+                parts.push(format!("Skyfall {status}"));
             }
             if strip.headset.is_some() {
                 parts.push(format!("HATOR {}", label(self.headset)));
@@ -511,6 +572,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                     if !owner.is_null() {
                         PostMessageW(owner, crate::tray::MOUSE_SYNC, 0, 0);
+                    }
+                } else if strip.keyboard_hit(x, rect.right) {
+                    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+                    if !owner.is_null() {
+                        PostMessageW(owner, crate::tray::KEYBOARD_SETTINGS, 0, 0);
                     }
                 } else if let Some(target) = strip.zone(x, rect.right) {
                     let message = match target {
@@ -836,6 +902,28 @@ fn paint(hwnd: HWND) {
             };
             device(left, "\u{e962}", ICON, battery.charging(), color, &text);
         }
+        if let Some(left) = strip.keyboard {
+            let glyph = "\u{e765}";
+            match KEYBOARD.get() {
+                Link::Receiver => draw(
+                    left,
+                    left + CONTROL_WIDTH,
+                    17,
+                    w!("Segoe MDL2 Assets"),
+                    ICON,
+                    glyph,
+                ),
+                Link::Active(b) => device(
+                    left,
+                    glyph,
+                    ICON,
+                    b.charging,
+                    battery_color(Some(b)),
+                    &label(Some(b)),
+                ),
+                Link::Absent => (),
+            }
+        }
         if let Some(left) = strip.headset {
             let tint = if MUTED.get() { MUTED_RED } else { ICON };
             let (color, text) = volume.map_or_else(
@@ -855,6 +943,7 @@ fn paint(hwnd: HWND) {
         for x in strip
             .mouse
             .into_iter()
+            .chain(strip.keyboard)
             .chain(strip.headset)
             .chain(strip.sun)
             .chain(strip.mic)
@@ -1174,16 +1263,53 @@ fn mouse_sleep_wake_and_removal() {
     }
 }
 #[test]
+fn skyfall_sleep_wake_and_unplug_move_volume_zone() {
+    let awake = Link::Active(Battery {
+        percent: 88,
+        charging: true,
+    });
+    for (keyboard, size) in [
+        (Link::Receiver, CONTROL_WIDTH),
+        (awake, BATTERY_WIDTH),
+        (Link::Absent, 0),
+    ] {
+        let strip = Strip::layout(
+            PadState::Absent,
+            true,
+            Link::Receiver,
+            keyboard,
+            0,
+            Icons::default(),
+        );
+        assert_eq!(strip.headset, Some(CONTROL_WIDTH + size));
+        let x = CONTROL_WIDTH + 16;
+        assert_eq!(strip.keyboard_hit(x, strip.width), size > 0);
+        assert_eq!(
+            strip.zone(x, strip.width),
+            (size == 0).then_some(WheelTarget::Volume)
+        );
+        assert_eq!(strip.zone(x + size, strip.width), Some(WheelTarget::Volume));
+    }
+}
+
+#[test]
 fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
     assert_eq!(Icons::decode("0\n").bits(), 0);
     assert_eq!(Icons::decode("1\n"), Icons::default());
-    for bits in 0..=127 {
+    assert_eq!(Icons::decode("icons=127"), Icons::default());
+    assert_eq!(Icons::decode("icons=64").bits(), 64);
+    assert_eq!(Icons::decode("icons=2").bits(), 130);
+    for bits in 0..=255 {
         let icons = Icons::from_bits(bits);
         assert_eq!(Icons::decode(&icons.encode()), icons);
         let strip = Strip::layout(
             test_pad(),
             true,
             Link::Active(Power::ChargingWithoutLevel),
+            Link::Active(Battery {
+                percent: 88,
+                charging: false,
+            }),
             1,
             icons,
         );
@@ -1193,6 +1319,7 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
             for (item, size, zone) in [
                 (Item::Gamepad, BATTERY_WIDTH, None),
                 (Item::Mouse, BATTERY_WIDTH, None),
+                (Item::Keyboard, BATTERY_WIDTH, None),
                 (Item::Headset, BATTERY_WIDTH, Some(WheelTarget::Volume)),
                 (
                     Item::Brightness,
@@ -1208,18 +1335,27 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
                 if offset > 0 {
                     let divider = strip.scaled(offset, width);
                     assert_eq!(strip.zone(divider, width), None);
+                    assert!(!strip.keyboard_hit(divider, width));
                     assert!(!strip.mouse_hit(divider, width) && !strip.camera_hit(divider, width));
                 }
                 let x = strip.scaled(offset + size / 2, width);
                 assert_eq!(strip.zone(x, width), zone);
                 assert_eq!(strip.pad_hit(x, width), matches!(item, Item::Gamepad));
+                assert_eq!(strip.keyboard_hit(x, width), matches!(item, Item::Keyboard));
                 assert_eq!(strip.mouse_hit(x, width), matches!(item, Item::Mouse));
                 assert_eq!(strip.camera_hit(x, width), matches!(item, Item::Camera));
                 offset += size;
             }
             assert_eq!(offset, strip.width);
         }
-        let idle = Strip::layout(PadState::Absent, false, Link::Absent, 0, icons);
+        let idle = Strip::layout(
+            PadState::Absent,
+            false,
+            Link::Absent,
+            Link::Absent,
+            0,
+            icons,
+        );
         assert_eq!(
             idle.width,
             CONTROL_WIDTH
@@ -1317,7 +1453,14 @@ fn independent_level_timeouts() {
 
 #[test]
 fn camera_is_click_only_and_does_not_steal_mic_wheel() {
-    let strip = Strip::layout(PadState::Absent, false, Link::Absent, 2, Icons::default());
+    let strip = Strip::layout(
+        PadState::Absent,
+        false,
+        Link::Absent,
+        Link::Absent,
+        2,
+        Icons::default(),
+    );
     for width in [strip.width, strip.width * 2] {
         assert!(strip.camera_hit(width - 1, width));
         assert_eq!(strip.zone(width - 1, width), None);

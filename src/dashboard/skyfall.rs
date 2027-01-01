@@ -92,17 +92,23 @@ impl Panel {
         }
         self.trend.observe(next.level, Instant::now());
         self.sample = next;
+        self.receiver = if self.sample.receiver.is_empty() {
+            Presence::Absent
+        } else {
+            Presence::Receiver
+        };
+        use crate::mouse::Link;
+        let state = match self.power() {
+            Some(crate::battery::Power::Level(b)) => Link::Active(b),
+            _ if matches!(self.receiver, Presence::Receiver) => Link::Receiver,
+            _ => Link::Absent,
+        };
+        if let Ok(mut current) = crate::panel::SKYFALL.lock() {
+            *current = state;
+        }
     }
 
-    pub(super) fn poll(&mut self, ctx: &Context, receiver: Presence) {
-        self.receiver = receiver;
-        if !matches!(receiver, Presence::Receiver) {
-            *self = Self {
-                receiver,
-                ..Default::default()
-            };
-            return;
-        }
+    pub(super) fn poll(&mut self, ctx: &Context) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(sample) => self.accept(sample),

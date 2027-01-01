@@ -469,6 +469,12 @@ impl eframe::App for Dashboard {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::MouseSync => self.mouse.sync_default(),
+                Event::KeyboardSettings => {
+                    self.stop_mic_monitor();
+                    self.show(context);
+                    self.page = Page::Keyboard;
+                    self.keyboard.refresh();
+                }
                 Event::Gamepad => {
                     self.show(context);
                     self.open_gamepad();
@@ -538,13 +544,7 @@ impl eframe::App for Dashboard {
             self.camera.close();
         }
         if !self.quitting {
-            let receiver = DEVICES
-                .iter()
-                .zip(&self.snapshot.devices)
-                .find(|(device, _)| matches!(device.kind, Kind::Keyboard))
-                .map(|(_, state)| *state)
-                .unwrap_or_default();
-            self.keyboard.poll(context, receiver);
+            self.keyboard.poll(context);
         }
         if !self.hidden && !self.quitting {
             self.headphones
@@ -1283,7 +1283,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
     let note = if count == 0 {
         "Все значки на плашке скрыты".into()
     } else {
-        format!("Выбрано значков на плашке · {count} из 6")
+        format!("Выбрано значков на плашке · {count} из 7")
     };
     p.text(
         r.min + vec2(36., 21.),
@@ -1327,6 +1327,11 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
             "Заряд Pulsar. Клик применяет выбранную ступень DPI.",
         ),
         (
+            Item::Keyboard,
+            "Клавиатура",
+            "Заряд Skyfall. Молния показывает вероятную зарядку, рядом заряд до подключения. Клик открывает клавиатуру.",
+        ),
+        (
             Item::Headset,
             "Наушники",
             "Заряд HATOR. Колесо меняет громкость, клик переключает звук.",
@@ -1347,7 +1352,13 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
             "Появляется, когда приложение использует Virtual Kiyo. Клик переключает заставку.",
         ),
     ];
-    let columns = if ui.available_width() >= 780. { 6 } else { 3 };
+    let columns = if ui.available_width() >= 875. {
+        7
+    } else if ui.available_width() >= 500. {
+        4
+    } else {
+        3
+    };
     for row in items.chunks(columns) {
         ui.columns(columns, |cols| {
             for (col, &(item, label, tip)) in cols.iter_mut().zip(row) {
