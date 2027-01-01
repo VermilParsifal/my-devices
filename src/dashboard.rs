@@ -408,12 +408,7 @@ impl Dashboard {
                     presence
                 };
                 let battery = if matches!(DEVICES[index].kind, Kind::Keyboard) {
-                    self.keyboard.level().map(|percent| {
-                        crate::battery::Power::Level(crate::battery::Battery {
-                            percent,
-                            charging: false,
-                        })
-                    })
+                    self.keyboard.power()
                 } else if matches!(DEVICES[index].kind, Kind::Mouse) {
                     mouse.map(|s| s.battery)
                 } else if matches!(DEVICES[index].kind, Kind::Headset) {
@@ -542,16 +537,16 @@ impl eframe::App for Dashboard {
         {
             self.camera.close();
         }
+        if !self.quitting {
+            let receiver = DEVICES
+                .iter()
+                .zip(&self.snapshot.devices)
+                .find(|(device, _)| matches!(device.kind, Kind::Keyboard))
+                .map(|(_, state)| *state)
+                .unwrap_or_default();
+            self.keyboard.poll(context, receiver);
+        }
         if !self.hidden && !self.quitting {
-            if matches!(self.page, Page::Keyboard | Page::Devices) {
-                let receiver = DEVICES
-                    .iter()
-                    .zip(&self.snapshot.devices)
-                    .find(|(device, _)| matches!(device.kind, Kind::Keyboard))
-                    .map(|(_, state)| *state)
-                    .unwrap_or_default();
-                self.keyboard.poll(context, receiver);
-            }
             self.headphones
                 .poll(context, self.page == Page::Devices, self.headset.is_some());
             if Instant::now() >= self.next_refresh {
@@ -573,7 +568,12 @@ impl eframe::App for Dashboard {
         }
         if (matches!(
             self.page,
-            Page::Displays | Page::Headset | Page::Microphone | Page::Camera | Page::Keyboard | Page::Deck
+            Page::Displays
+                | Page::Headset
+                | Page::Microphone
+                | Page::Camera
+                | Page::Keyboard
+                | Page::Deck
         ) || (self.page == Page::Mouse && !self.mouse.recording())
             || (self.page == Page::Gamepad && !self.gamepad.recording()))
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -636,7 +636,9 @@ impl eframe::App for Dashboard {
                                     }
                                 }
                                 Page::Deck => {
-                                    if !self.hidden && self.deck.show(ui) { self.back_to_devices(); }
+                                    if !self.hidden && self.deck.show(ui) {
+                                        self.back_to_devices();
+                                    }
                                 }
                                 Page::Keyboard => {
                                     if !self.hidden && self.keyboard.show(ui) {
@@ -924,7 +926,9 @@ fn device_card(
             (Kind::Gamepad, Presence::Receiver) => status_label(ui, "На док-станции", SUN),
             (Kind::Mouse, Presence::Receiver) => status_label(ui, "В режиме сна", SUN),
             (Kind::Keyboard, Presence::Receiver) => status_label(ui, "Виден приёмник", SUN),
-            (Kind::Keyboard, Presence::Connected) => status_label(ui, "Подключено · 2,4 ГГц", READY),
+            (Kind::Keyboard, Presence::Connected) => {
+                status_label(ui, "Подключено · 2,4 ГГц", READY)
+            }
             _ => status(ui, presence),
         });
         if (matches!(device.kind, Kind::Gamepad)
@@ -940,6 +944,9 @@ fn device_card(
                     };
                     if matches!(device.kind, Kind::Gamepad) {
                         return gamepad::charge_label(b.percent, b.charging);
+                    }
+                    if matches!(device.kind, Kind::Keyboard) && b.charging {
+                        return format!("Возможно, зарядка · было {}%", b.percent);
                     }
                     if matches!(device.kind, Kind::Keyboard) && b.percent == 100 {
                         return "100% или внешнее питание".to_owned();
@@ -971,15 +978,28 @@ fn device_card(
                 }
                 _ => {}
             }
-            ui.label(RichText::new(label).size(11.0).color(
-                if battery.is_some_and(crate::battery::Power::charging) {
-                    READY
-                } else {
-                    MUTED
-                },
-            ));
+            if matches!(device.kind, Kind::Keyboard)
+                && battery.is_some_and(crate::battery::Power::charging)
+            {
+                ui.horizontal(|ui| {
+                    skyfall::bolt(ui, 14.);
+                    ui.label(RichText::new(label).size(11.).color(SUN));
+                });
+            } else {
+                ui.label(RichText::new(label).size(11.0).color(
+                    if battery.is_some_and(crate::battery::Power::charging) {
+                        READY
+                    } else {
+                        MUTED
+                    },
+                ));
+            }
         } else if matches!(device.kind, Kind::Keyboard) {
-            ui.label(RichText::new("Заряд и частота опроса").size(11.).color(MUTED));
+            ui.label(
+                RichText::new("Заряд и частота опроса")
+                    .size(11.)
+                    .color(MUTED),
+            );
         } else if matches!(device.kind, Kind::Microphone) {
             let (text, color) = fifine::summary(mic);
             ui.label(RichText::new(text).size(11.).color(color));
@@ -1407,7 +1427,14 @@ mod tests {
 
     #[test]
     fn interactive_device_cards_open_settings() {
-        for (index, expected) in [(1, true), (2, true), (3, true), (4, true), (0, true), (7, false)] {
+        for (index, expected) in [
+            (1, true),
+            (2, true),
+            (3, true),
+            (4, true),
+            (0, true),
+            (7, false),
+        ] {
             let ctx = Context::default();
             let mut clicked = false;
             for pressed in [None, Some(true), Some(false)] {

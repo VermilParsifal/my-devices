@@ -15,7 +15,7 @@ pub(super) struct Sample {
     pub level: Option<u8>,
     pub hz: Option<u32>,
     pub error: Option<&'static str>,
-    receiver: String,
+    pub(super) receiver: String,
 }
 
 fn interface(guid: &GUID, instance: *const u16, prefix: &str) -> Option<String> {
