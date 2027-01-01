@@ -195,7 +195,7 @@ fn geometry(mut key: impl FnMut(u8, f32, f32, f32, f32)) {
         }
     }
 }
-fn centers() -> [waves::Point; 126] {
+pub(super) fn centers() -> [waves::Point; 126] {
     let mut points = [[0.; 2]; 126];
     geometry(|h, x, y, w, t| {
         if !matches!(h, 152..=154) {
@@ -289,7 +289,7 @@ impl Studio {
         }
         let custom = self.tab == 0 && self.sub == 4;
         let colors = custom.then(|| {
-            if let Some(frame) = self.monitor.lock().ok().and_then(|v| *v) {
+            if let Some(frame) = self.monitor.lock().ok().and_then(|v| v.frame) {
                 return frame;
             }
             self.hits
@@ -509,18 +509,14 @@ impl Studio {
         }
         ui.separator();
         if ui.button("Запустить на клавиатуре").clicked() {
-            let (tx, rx) = std::sync::mpsc::channel();
+            s.data.resume_effect = true;
+            s.problem = false;
             s.save();
-            s.stream = Some(tx);
-            s.run(
-                ui,
-                Job::Custom(
-                    s.data.waves.clone(),
-                    s.monitor.clone(),
-                    Box::new(centers()),
-                    rx,
-                ),
-            );
+            if s.problem {
+                s.data.resume_effect = false;
+            } else {
+                s.start_effect(ui.ctx());
+            }
         }
     }
     fn effect_preview(s: &mut Self, ui: &mut Ui) {
@@ -532,7 +528,7 @@ impl Studio {
             }
             ui.weak("После запуска эффект реагирует на клавиши Windows со всех клавиатур. Fn и аппаратные команды могут быть недоступны. Ввод не сохраняется.");
         }
-        ui.weak("Передача по 2,4 ГГц, без записи в память. Закрой SyncHUB. На клавиатуре анимация может идти ступенчато.");
+        ui.weak("Эффект работает по 2,4 ГГц, пока открыт my-devices, в том числе в трее. После выхода возобновится при следующем запуске. «Остановить» отключает автозапуск эффекта.");
     }
 
     fn split(

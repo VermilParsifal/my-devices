@@ -556,6 +556,7 @@ impl Studio {
             {
                 if let Some(d) = Workspace::load(path) {
                     self.data = d;
+                    self.data.resume_effect = false;
                     self.seq = 0;
                     self.message = "Импортировано в редактор".into()
                 } else {

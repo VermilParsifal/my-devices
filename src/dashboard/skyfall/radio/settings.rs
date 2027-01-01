@@ -249,8 +249,8 @@ fn valid_block(cmd: u8, p: &Packet) -> bool {
     }
     true
 }
-pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
-    let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
+const VERSION: &str = "Для настройки требуется HTK3100UA v104.";
+fn checked_link() -> Res<Link> {
     let l = Link(open().ok_or(ERR)?);
     match verify(&l.0, &l.status()?) {
         Some(true) => (),
@@ -259,13 +259,46 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
     }
     let id = l.simple(143)?;
     if id[1..5] != 3057u32.to_le_bytes() || id[7..9] != [4, 1] {
-        return Err("Для настройки требуется HTK3100UA v104.");
+        return Err(VERSION);
     }
+    Ok(l)
+}
+pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
     if let Job::Custom(fx, monitor, points, stop) = job {
-        drop(_guard);
-        live::play(&l, fx, monitor, *points, stop)?;
-        return Ok(Output::Saved);
+        if !fx.valid() {
+            return Err("Проверь настройки эффекта.");
+        }
+        loop {
+            if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return Ok(Output::Saved);
+            }
+            let link = {
+                let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
+                checked_link()
+            };
+            let result = link.and_then(|l| live::play(&l, &fx, &monitor, &points, &stop));
+            if let Ok(mut cache) = LIVE_LEVEL.lock() {
+                *cache = None;
+            }
+            if let Ok(mut view) = monitor.lock() {
+                *view = Default::default();
+            }
+            match result {
+                Ok(()) => return Ok(Output::Saved),
+                Err(e) if e == OTHER_MODEL || e == VERSION => return Err(e),
+                Err(_) => {
+                    if !matches!(
+                        stop.recv_timeout(Duration::from_millis(800)),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    ) {
+                        return Ok(Output::Saved);
+                    }
+                }
+            }
+        }
     }
+    let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
+    let l = checked_link()?;
     if let Job::Stream(light, microphone, stop) = job {
         let old = l.simple(135)?;
         if l.simple(135)?[1..8] != old[1..8] {

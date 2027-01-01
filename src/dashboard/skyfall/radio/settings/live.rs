@@ -44,12 +44,23 @@ fn chunks(frame: &Frame, last: Option<&Frame>) -> Vec<Packet> {
     }
     result
 }
+// Apply each changed band immediately. Prioritise the new key, then
+// service the oldest dirty band. A split RGB triple can span two pages.
+fn choose(dirty: &[Packet], key: Option<usize>, ages: &[Instant; 7]) -> usize {
+    let oldest = || (0..7).min_by_key(|i| ages[*i]).unwrap();
+    let preferred = key.map(|i| (i * 3 + 1) / 56);
+    dirty
+        .iter()
+        .map(|p| p[2] as usize)
+        .min_by_key(|&i| (Some(i) != preferred, ages[i]))
+        .unwrap_or_else(oldest)
+}
 pub(super) fn play(
     l: &Link,
-    fx: Effects,
-    monitor: Monitor,
-    points: [Point; 126],
-    stop: Receiver<()>,
+    fx: &Effects,
+    monitor: &Monitor,
+    points: &[Point; 126],
+    stop: &Receiver<()>,
 ) -> Res<()> {
     if !fx.valid() {
         return Err("Проверь настройки эффекта.");
@@ -60,9 +71,17 @@ pub(super) fn play(
     let mut hits = Vec::new();
     let clock = Instant::now();
     let mut last = None;
-    let mut refreshed = clock;
+
+    let mut ages = [clock; 7];
+    let mut priority = None;
+    let mut pending_since = None;
     let mut epoch = crate::session::generation();
+    let idle = fx.render(points, 0., &[]);
     let mut sent = clock;
+    #[cfg(test)]
+    let mut pulse = 0;
+    #[cfg(test)]
+    let mut sends = 0;
     'frames: loop {
         if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
             return Ok(());
@@ -70,19 +89,30 @@ pub(super) fn play(
         if epoch != crate::session::generation() || crate::session::locked(epoch) {
             epoch = crate::session::generation();
             last = None;
+            priority = None;
+            pending_since = None;
             hits.clear();
             if let Ok(mut view) = monitor.lock() {
-                *view = None;
+                *view = Default::default();
             }
             thread::sleep(Duration::from_millis(60));
             continue;
         }
-        let mut sample = |hits: &mut Vec<(usize, f64)>| {
+        let mut sample = |hits: &mut Vec<(usize, f64)>, priority: &mut Option<usize>| {
             if fx.kind == Kind::Breath || crate::session::generation() != epoch {
                 return;
             }
             let now = clock.elapsed().as_secs_f64();
             hits.retain(|&(_, start)| now - start < fx.lifetime() as f64);
+            #[cfg(test)]
+            if std::env::var_os("SKY_TEST_BANDS").is_some() {
+                if now > 0.5 + pulse as f64 * 0.61 {
+                    pulse += 1;
+                    hits.push((pixel(10), now));
+                    *priority = Some(pixel(10));
+                }
+                return;
+            }
             for (key, pos, held) in &mut inputs {
                 let down = unsafe { GetAsyncKeyState(*key) } < 0;
                 if down && !*held {
@@ -90,57 +120,140 @@ pub(super) fn play(
                         hits.remove(0);
                     }
                     hits.push((*pos, now));
+                    *priority = Some(*pos);
                 }
                 *held = down;
             }
         };
-        sample(&mut hits);
-        let frame = fx.render(&points, clock.elapsed().as_secs_f64(), &hits);
-        let full = refreshed.elapsed() >= Duration::from_secs(2) || last.is_none();
-        let mut packets = chunks(&frame, if full { None } else { last.as_ref() });
-        if packets.is_empty() {
-            if sent.elapsed() < Duration::from_millis(120) {
-                thread::sleep(Duration::from_millis(6));
+        sample(&mut hits, &mut priority);
+        // Wait before rendering: do not queue an animation computed while
+        // the previous packet was still in flight.
+        if hits.is_empty()
+            && fx.kind != Kind::Breath
+            && last.is_some()
+            && last.as_ref() == Some(&idle)
+            && sent.elapsed() < Duration::from_millis(110)
+        {
+            thread::sleep(Duration::from_millis(2));
+            continue;
+        }
+
+        let mut frame;
+        loop {
+            if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                return Ok(());
+            }
+            sample(&mut hits, &mut priority);
+            if crate::session::generation() != epoch {
+                continue 'frames;
+            }
+            let Ok(_lock) = BUS.try_lock() else {
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            let s = exchange(&l.0, &[247], true, 0, 0).ok_or(ERR)?;
+            let level = battery(&s).ok_or(ERR)?;
+            if let Ok(mut cache) = LIVE_LEVEL.lock() {
+                *cache = Some((Instant::now(), level));
+            }
+            if s[0] != 0 || s[5] != 1 {
+                drop(_lock);
+                if pending_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2)
+                {
+                    return Err(ERR);
+                }
+                thread::sleep(Duration::from_millis(if s[0] != 0 { 15 } else { 2 }));
                 continue;
             }
-            packets.push(packet(&[15, 1, 0, 56, 1], &frame.as_flattened()[..56]));
-        }
-        for p in packets {
-            let wait = Instant::now();
-            loop {
-                if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
-                    return Ok(());
-                }
-                sample(&mut hits);
-                if crate::session::generation() != epoch {
-                    continue 'frames;
-                }
-                if wait.elapsed() > Duration::from_secs(2) {
-                    return Err("Нет связи для эффекта. Разбуди клавиатуру и запусти снова.");
-                }
-                let Ok(_lock) = BUS.try_lock() else {
-                    thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let s = exchange(&l.0, &[247], true, 1, 1).ok_or(ERR)?;
-                battery(&s).ok_or(ERR)?;
-                if s[0] != 0 {
-                    return Err("Приёмник занят. Закрой SyncHUB.");
-                }
-                if s[5] == 1 {
+            pending_since = None;
+            let now = clock.elapsed().as_secs_f64();
+            // The first shadow sample would otherwise round down to black.
+            let ahead = if priority.is_some() && fx.kind == Kind::Shadow {
+                0.018
+            } else {
+                0.
+            };
+            frame = fx.render(points, now + ahead, &hits);
+            if last.is_none() || fx.kind == Kind::Breath {
+                // Initialise all pages together. Breathing must be phase-locked.
+
+                let pages = chunks(&frame, None);
+                for p in pages {
                     if crate::session::generation() != epoch {
                         continue 'frames;
                     }
-                    exchange(&l.0, &p, false, 1, 1).ok_or(ERR)?;
-                    break;
+                    if p[2] != 0 {
+                        let start = Instant::now();
+                        loop {
+                            if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+                            {
+                                return Ok(());
+                            }
+                            if crate::session::generation() != epoch {
+                                continue 'frames;
+                            }
+                            sample(&mut hits, &mut priority);
+                            thread::sleep(Duration::from_millis(2));
+                            let st = exchange(&l.0, &[247], true, 0, 0).ok_or(ERR)?;
+                            battery(&st).ok_or(ERR)?;
+                            if st[0] == 0 && st[5] == 1 {
+                                break;
+                            }
+                            if start.elapsed() > Duration::from_secs(2) {
+                                return Err(ERR);
+                            }
+                        }
+                    }
+                    exchange(&l.0, &p, false, 0, 0).ok_or(ERR)?;
                 }
+                ages.fill(Instant::now());
+            } else {
+                let old = last.as_ref().unwrap();
+                let dirty = chunks(&frame, Some(old));
+                let key = priority.take();
+                if dirty.is_empty() && sent.elapsed() < Duration::from_millis(110) {
+                    drop(_lock);
+                    thread::sleep(Duration::from_millis(3));
+                    continue 'frames;
+                }
+                let page = choose(&dirty, key, &ages);
+                let start = page * 56;
+                let end = (start + 56).min(378);
+                let mut next = *old;
+                next.as_flattened_mut()[start..end]
+                    .copy_from_slice(&frame.as_flattened()[start..end]);
+                let p = packet(
+                    &[15, 1, page as u8, 56, 1],
+                    &frame.as_flattened()[start..end],
+                );
+                if crate::session::generation() != epoch {
+                    continue 'frames;
+                }
+                exchange(&l.0, &p, false, 0, 0).ok_or(ERR)?;
+                #[cfg(test)]
+                {
+                    sends += 1;
+                }
+                if let Some(i) = key
+                    && (i * 3 + 1) / 56 == page
+                    && next[i] != old[i]
+                    && let Some((_, start)) = hits.last()
+                {
+                    let ms = (clock.elapsed().as_secs_f64() - start) * 1000.;
+                    if let Ok(mut view) = monitor.lock() {
+                        view.latency_ms = Some(ms);
+                    }
+                    #[cfg(test)]
+                    println!("pulse {pulse} ms {ms:.2} updates {sends} at {now:.3}");
+                }
+                ages[page] = Instant::now();
+                frame = next;
             }
+            break;
         }
-        if full {
-            refreshed = Instant::now();
-        }
+
         if let Ok(mut view) = monitor.lock() {
-            *view = Some(frame);
+            view.frame = Some(frame);
         }
         last = Some(frame);
         sent = Instant::now();
@@ -149,6 +262,16 @@ pub(super) fn play(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn key_priority_and_round_robin() {
+        let now = Instant::now();
+        let mut ages = [now; 7];
+        ages[2] = now - Duration::from_millis(10);
+        let all = chunks(&[[12; 3]; 126], None);
+        assert_eq!(choose(&all, Some(pixel(10)), &ages), 3);
+        assert_eq!(choose(&all, None, &ages), 2);
+        assert_eq!(choose(&[], None, &ages), 2);
+    }
     #[test]
     fn last_dirty_commits() {
         let old = [[0; 3]; 126];

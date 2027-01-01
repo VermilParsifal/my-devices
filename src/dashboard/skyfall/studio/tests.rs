@@ -198,3 +198,44 @@ fn strip_legacy_and_gallery() {
     w.strip.pop();
     assert!(!w.valid());
 }
+
+#[test]
+#[ignore = "temporary radio animation on a physical keyboard"]
+fn live_bands() {
+    assert!(std::env::var_os("SKY_TEST_BANDS").is_some());
+    crate::session::refresh();
+    assert!(!crate::session::locked(crate::session::generation()));
+    for kind in [waves::Kind::Ripple, waves::Kind::Shadow] {
+        let mut fx = waves::Effects::default();
+        fx.kind = kind;
+        fx.ripple.radius = 4;
+        fx.ripple.full = false;
+        fx.ripple.speed = 15;
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(14));
+            drop(tx);
+        });
+        let view = waves::Monitor::default();
+        println!("starting effect");
+        radio::execute(Job::Custom(
+            fx,
+            view.clone(),
+            Box::new(keyboard::centers()),
+            rx,
+        ))
+        .unwrap();
+    }
+}
+
+#[test]
+fn local_resume_is_opt_in() {
+    let mut json = serde_json::to_value(Workspace::default()).unwrap();
+    json.as_object_mut().unwrap().remove("resume_effect");
+    let mut w: Workspace = serde_json::from_value(json).unwrap();
+    assert!(!w.resume_effect);
+    w.resume_effect = true;
+    w.waves.kind = waves::Kind::Shadow;
+    let saved: Workspace = serde_json::from_slice(&serde_json::to_vec(&w).unwrap()).unwrap();
+    assert!(saved.resume_effect && saved.waves.kind == waves::Kind::Shadow);
+}

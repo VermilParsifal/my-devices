@@ -248,7 +248,21 @@ mod tests {
     }
 }
 
+// A verified animation session already polls F7. Do not probe the model
+// between two LED packets when the receiver is busy transmitting.
+static LIVE_LEVEL: std::sync::Mutex<Option<(std::time::Instant, u8)>> = std::sync::Mutex::new(None);
 pub(super) fn read(previous: &Sample) -> Sample {
+    if !previous.receiver.is_empty()
+        && let Ok(cache) = LIVE_LEVEL.lock()
+        && let Some((at, level)) = *cache
+        && at.elapsed() < Duration::from_millis(800)
+    {
+        return Sample {
+            level: Some(level),
+            error: None,
+            ..previous.clone()
+        };
+    }
     let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
     let mut result = Sample::default();
     let Some(ids) = devices::connected_ids() else {

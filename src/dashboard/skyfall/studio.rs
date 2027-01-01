@@ -235,6 +235,8 @@ struct Workspace {
     #[serde(default)]
     waves: waves::Effects,
     #[serde(default)]
+    resume_effect: bool,
+    #[serde(default)]
     presets: Vec<Preset>,
     #[serde(default)]
     effects: [Vec<Light>; 2],
@@ -255,6 +257,7 @@ impl Default for Workspace {
     fn default() -> Self {
         Self {
             waves: Default::default(),
+            resume_effect: false,
             presets: vec![],
             effects: Default::default(),
             config: Config::default(),
@@ -422,6 +425,22 @@ pub(super) struct Studio {
 }
 impl Studio {
     fn run(&mut self, ui: &Ui, job: Job) {
+        self.launch(ui.ctx(), job)
+    }
+    fn start_effect(&mut self, ctx: &Context) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.stream = Some(tx);
+        self.launch(
+            ctx,
+            Job::Custom(
+                self.data.waves.clone(),
+                self.monitor.clone(),
+                Box::new(keyboard::centers()),
+                rx,
+            ),
+        );
+    }
+    fn launch(&mut self, ctx: &Context, job: Job) {
         if self.pending.is_some() {
             return;
         }
@@ -430,7 +449,7 @@ impl Studio {
         self.pending = Some(rx);
         self.message = "Обмен с клавиатурой…".into();
         self.problem = false;
-        let ctx = ui.ctx().clone();
+        let ctx = ctx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(radio::execute(job));
             ctx.request_repaint();
@@ -446,7 +465,7 @@ impl Studio {
             self.message = "Ошибка сохранения библиотеки".into()
         }
     }
-    fn update(&mut self, ui: &Ui) {
+    pub(super) fn startup(&mut self, ctx: &Context) {
         if !self.loaded {
             self.loaded = true;
             self.selected = 4;
@@ -455,7 +474,14 @@ impl Studio {
             self.brush = [30, 204, 240];
             self.data = Workspace::load(Workspace::path().join("studio.json")).unwrap_or_default();
             self.message = "Локальный эскиз · прочитай настройки клавиатуры".into();
+            if self.data.resume_effect && !cfg!(test) {
+                self.sub = 4;
+                self.start_effect(ctx);
+            }
         }
+    }
+    fn update(&mut self, ui: &Ui) {
+        self.startup(ui.ctx());
         let Some(rx) = &self.pending else { return };
         let res = match rx.try_recv() {
             Ok(r) => r,
@@ -521,6 +547,10 @@ impl Studio {
                 if ui.button("Остановить и вернуть подсветку").clicked()
                 {
                     self.stream.take();
+                    if self.data.resume_effect {
+                        self.data.resume_effect = false;
+                        self.save();
+                    }
                 }
             });
         }
@@ -631,7 +661,7 @@ impl Studio {
                     self.problem = false;
                     self.save()
                 }
-                if self.pending.is_some() {
+                if self.pending.is_some() && self.stream.is_none() {
                     ui.spinner();
                 }
 
@@ -644,7 +674,24 @@ impl Studio {
                 }
             });
         });
-        if !self.message.is_empty() {
+        if self.data.resume_effect && self.stream.is_some() {
+            let state = self
+                .monitor
+                .lock()
+                .ok()
+                .map(|v| (v.frame.is_some(), v.latency_ms));
+            let (connected, latency) = state.unwrap_or_default();
+            ui.label(if connected {
+                "Эффект активен · возобновится при запуске my-devices"
+            } else {
+                "Ожидаю клавиатуру · подключение повторится автоматически"
+            });
+            if let Some(ms) = latency {
+                ui.weak(format!(
+                    "Последнее нажатие · Windows → отправка области клавиши  {ms:.1} мс"
+                ));
+            }
+        } else if !self.message.is_empty() {
             ui.colored_label(if self.problem { SUN } else { MUTED }, &self.message);
         }
         if let Some(e) = error {
@@ -668,7 +715,9 @@ ui.horizontal(|ui|{if ui.button("Отмена").clicked(){self.confirm=None}if u
 });
         }
         if back {
-            self.stream.take();
+            if !self.data.resume_effect {
+                self.stream.take();
+            }
             self.deferred = None;
             self.live = false;
             self.initialized = false;

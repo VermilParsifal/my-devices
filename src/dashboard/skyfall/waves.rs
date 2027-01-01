@@ -2,7 +2,12 @@
 use super::layout::{ROWS, index};
 use serde::{Deserialize, Serialize};
 pub type Color = [u8; 3];
-pub type Monitor = std::sync::Arc<std::sync::Mutex<Option<Frame>>>;
+#[derive(Default)]
+pub struct Display {
+    pub frame: Option<Frame>,
+    pub latency_ms: Option<f64>,
+}
+pub type Monitor = std::sync::Arc<std::sync::Mutex<Display>>;
 pub type Frame = [Color; 126];
 pub type Point = [f32; 2];
 

@@ -180,6 +180,7 @@ impl Panel {
     }
 
     pub(super) fn poll(&mut self, ctx: &Context) {
+        self.studio.startup(ctx);
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
                 Ok(sample) => self.accept(sample),
