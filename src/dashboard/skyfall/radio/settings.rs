@@ -70,28 +70,38 @@ fn independent(o: &Packet) -> Res<bool> {
         _ => Err("Неизвестный режим синхронизации."),
     }
 }
-struct Link(File);
+struct Link {
+    file: File,
+    wired: bool,
+}
 impl Link {
     fn status(&self) -> Res<Packet> {
-        let s = request(&self.0, &[247], true).ok_or(ERR)?;
+        let s = request(&self.file, &[247], true).ok_or(ERR)?;
         battery(&s).ok_or(ERR)?;
         Ok(s)
     }
     fn send(&self, p: Packet) -> Res<()> {
+        if self.wired {
+            request(&self.file, &p, false).ok_or(ERR)?;
+            return Ok(());
+        }
         let s = self.status()?;
         if s[0] != 0 || s[5] != 1 {
             return Err("Приёмник занят. Повтори операцию.");
         }
         thread::sleep(Duration::from_millis(70));
-        request(&self.0, &p, false).ok_or(ERR)?;
+        request(&self.file, &p, false).ok_or(ERR)?;
         Ok(())
     }
     fn read(&self, h: &[u8]) -> Res<Packet> {
+        if self.wired {
+            return request(&self.file, &packet(h, &[]), true).ok_or(ERR);
+        }
         self.send(packet(h, &[]))?;
         for _ in 0..6 {
             thread::sleep(Duration::from_millis(105));
             if self.status()?[0] == 1 {
-                return request(&self.0, &[252], true).ok_or(ERR);
+                return request(&self.file, &[252], true).ok_or(ERR);
             }
         }
         Err(ERR)
@@ -250,9 +260,23 @@ fn valid_block(cmd: u8, p: &Packet) -> bool {
     true
 }
 const VERSION: &str = "Для настройки требуется HTK3100UA v104.";
+pub(super) fn verify_usb(file: &File) -> Res<()> {
+    let id = request(file, &packet(&[143], &[]), true).ok_or(ERR)?;
+    if id[..10] != [143, 241, 11, 0, 0, 6, 0, 4, 1, 0] {
+        return Err(VERSION);
+    }
+    Ok(())
+}
 fn checked_link() -> Res<Link> {
-    let l = Link(open().ok_or(ERR)?);
-    match verify(&l.0, &l.status()?) {
+    let ids = devices::connected_ids().ok_or(ERR)?;
+    if ids.iter().any(|id| id.starts_with(devices::SKYFALL_USB)) {
+        devices::skyfall_usb(&ids).ok_or(ERR)?;
+        let file = open(true).ok_or(ERR)?;
+        verify_usb(&file)?;
+        return Ok(Link { file, wired: true });
+    }
+    let l = Link { file: open(false).ok_or(ERR)?, wired: false };
+    match verify(&l.file, &l.status()?) {
         Some(true) => (),
         Some(false) => return Err(OTHER_MODEL),
         None => return Err("Нет ответа на запрос модели. Операция отменена."),
@@ -319,7 +343,8 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         let result = reactive::play(&l, light.mode, microphone, stop);
         let _lock = BUS.lock().unwrap_or_else(|e| e.into_inner());
         // The last live frame may still be travelling over the receiver.
-        for _ in 0..12 {
+        let attempts = if l.wired { 0 } else { 12 };
+        for _ in 0..attempts {
             let s = l.status()?;
             if s[0] == 0 && s[5] == 1 {
                 break;
@@ -520,4 +545,18 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         _ => return Err("Некорректные параметры."),
     }
     Ok(Output::Settings(l.config()?))
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires wired Skyfall 100 v104, reads only"]
+fn skyfall_usb_read_only() {
+    let sample = super::read(&Sample::default());
+    println!("{sample:?}");
+    assert!(sample.wired() && sample.error.is_none() && sample.level.is_none());
+    let _guard = BUS.lock().unwrap();
+    let l = checked_link().unwrap();
+    assert!(l.wired);
+    let c = l.config().unwrap();
+    println!("main {} side {} independent {}", c.lights[0].mode, c.lights[1].mode, c.independent);
 }

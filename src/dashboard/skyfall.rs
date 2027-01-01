@@ -110,6 +110,7 @@ pub(super) fn bolt(ui: &mut Ui, size: f32) {
 impl Panel {
     pub(super) fn power(&self) -> Option<crate::battery::Power> {
         use crate::battery::{Battery, Power};
+        if self.sample.wired() { return None; }
         if self.trend.connected_from().is_some() {
             return Some(Power::ChargingWithoutLevel);
         }
@@ -215,6 +216,7 @@ impl Panel {
         let text = match self.power() {
             Some(Power::ChargingWithoutLevel) => "Заряжается".into(),
             Some(Power::Level(b)) => format!("{}%", b.percent),
+            _ if self.sample.wired() => "USB".into(),
             _ if self.sample.receiver.is_empty() => "Нет приёмника".into(),
             _ => "Нет связи".into(),
         };
@@ -223,7 +225,7 @@ impl Panel {
             text,
             self.sample.hz,
             self.sample.error,
-            self.sample.level.is_some(),
+            self.sample.level.is_some() || (self.sample.wired() && self.sample.error.is_none()),
         )
     }
 }

@@ -493,7 +493,7 @@ impl Panel {
                 let status = match self.keyboard {
                     Link::Active(Power::ChargingWithoutLevel) => "Заряжается".into(),
                     Link::Active(Power::Level(b)) => label(Some(b)),
-                    _ => "виден приёмник".into(),
+                    _ => "без данных о заряде".into(),
                 };
                 parts.push(format!("Skyfall {status}"));
             }

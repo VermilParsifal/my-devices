@@ -613,7 +613,7 @@ impl Studio {
         }
         if self.stream.is_some() {
             ui.horizontal(|ui| {
-                ui.label("Эффект с ПК · 2,4 ГГц");
+                ui.label("Эффект с ПК");
                 if ui.button("Остановить и вернуть подсветку").clicked()
                 {
                     self.stream.take();

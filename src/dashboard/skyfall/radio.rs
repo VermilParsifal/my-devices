@@ -1,4 +1,4 @@
-//! HTK3100UA on the HATOR 1K receiver. Only the vendor feature collection
+//! HTK3100UA over USB or the HATOR 1K receiver. Only the vendor feature collection
 //! participates. Battery polling shares the configuration transaction lock.
 mod settings;
 pub(super) use settings::execute;
@@ -46,16 +46,27 @@ fn interface(guid: &GUID, instance: *const u16, prefix: &str) -> Option<String> 
     }
 }
 
-fn open() -> Option<File> {
+impl Sample {
+    pub fn wired(&self) -> bool {
+        self.receiver.starts_with(devices::SKYFALL_USB)
+    }
+}
+
+fn open(wired: bool) -> Option<File> {
     unsafe {
         let mut guid = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
-        let path = interface(&guid, ptr::null(), r"\\?\hid#vid_379a&pid_1807&mi_02#")?;
+        let (prefix, product) = if wired {
+            (r"\\?\hid#vid_379a&pid_1813&mi_02#", "SKYFALL 100 WL")
+        } else {
+            (r"\\?\hid#vid_379a&pid_1807&mi_02#", "Hator 2.4G 1K")
+        };
+        let path = interface(&guid, ptr::null(), prefix)?;
         let file = OpenOptions::new().access_mode(0).open(path).ok()?;
         let handle = file.as_raw_handle();
         let mut name = [0u16; 128];
         if HidD_GetProductString(handle, name.as_mut_ptr().cast(), size_of_val(&name) as u32) == 0
-            || devices::from_wide(&name) != "Hator 2.4G 1K"
+            || devices::from_wide(&name) != product
         {
             return None;
         }
@@ -252,7 +263,8 @@ mod tests {
 // between two LED packets when the receiver is busy transmitting.
 static LIVE_LEVEL: std::sync::Mutex<Option<(std::time::Instant, u8)>> = std::sync::Mutex::new(None);
 pub(super) fn read(previous: &Sample) -> Sample {
-    if !previous.receiver.is_empty()
+    if !previous.wired()
+        && !previous.receiver.is_empty()
         && let Ok(cache) = LIVE_LEVEL.lock()
         && let Some((at, level)) = *cache
         && at.elapsed() < Duration::from_millis(800)
@@ -268,7 +280,7 @@ pub(super) fn read(previous: &Sample) -> Sample {
     let Some(ids) = devices::connected_ids() else {
         return result;
     };
-    let Some(id) = devices::skyfall_receiver(&ids) else {
+    let Some(id) = devices::skyfall_usb(&ids).or_else(|| devices::skyfall_receiver(&ids)) else {
         return result;
     };
     result.receiver = id.to_owned();
@@ -278,7 +290,14 @@ pub(super) fn read(previous: &Sample) -> Sample {
     } else {
         usb_rate(id)
     };
-    let Some(file) = open() else {
+    if result.wired() {
+        result.error = open(true)
+            .ok_or("Не удалось открыть Skyfall по USB.")
+            .and_then(|file| settings::verify_usb(&file))
+            .err();
+        return result;
+    }
+    let Some(file) = open(false) else {
         result.error = Some("Не удалось открыть служебный интерфейс приёмника.");
         return result;
     };
@@ -365,7 +384,7 @@ fn parse_rate(data: &[u8]) -> Option<u32> {
     let info = unsafe { ptr::read_unaligned(data.as_ptr().cast::<Info>()) };
     if info.ConnectionStatus != DeviceConnected
         || info.DeviceDescriptor.idVendor != 0x379a
-        || info.DeviceDescriptor.idProduct != 0x1807
+        || !matches!(info.DeviceDescriptor.idProduct, 0x1807 | 0x1813)
         || info.Speed as i32 != UsbFullSpeed
         || info.NumberOfOpenPipes as usize > (data.len() - FIRST) / size_of::<USB_PIPE_INFO>()
     {

@@ -194,19 +194,21 @@ pub(super) fn play(
                 thread::sleep(Duration::from_millis(2));
                 continue;
             };
-            let s = exchange(&l.0, &[247], true, 0, 0).ok_or(ERR)?;
-            let level = battery(&s).ok_or(ERR)?;
-            if let Ok(mut cache) = LIVE_LEVEL.lock() {
-                *cache = Some((Instant::now(), level));
-            }
-            if s[0] != 0 || s[5] != 1 {
-                drop(_lock);
-                if pending_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2)
-                {
-                    return Err(ERR);
+            if !l.wired {
+                let s = exchange(&l.file, &[247], true, 0, 0).ok_or(ERR)?;
+                let level = battery(&s).ok_or(ERR)?;
+                if let Ok(mut cache) = LIVE_LEVEL.lock() {
+                    *cache = Some((Instant::now(), level));
                 }
-                thread::sleep(Duration::from_millis(if s[0] != 0 { 15 } else { 2 }));
-                continue;
+                if s[0] != 0 || s[5] != 1 {
+                    drop(_lock);
+                    if pending_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(2)
+                    {
+                        return Err(ERR);
+                    }
+                    thread::sleep(Duration::from_millis(if s[0] != 0 { 15 } else { 2 }));
+                    continue;
+                }
             }
             pending_since = None;
             if sent.elapsed() > Duration::from_millis(350) {
@@ -220,7 +222,31 @@ pub(super) fn play(
                 0.
             };
             frame = fx.render(points, now + ahead, &hits);
-            if last.is_none() || fx.kind == Kind::Breath {
+            if l.wired {
+                // USB has no receiver handshake. Commit once per frame.
+                let mut pages = chunks(&frame, last.as_ref());
+                if pages.is_empty() {
+                    if sent.elapsed() < Duration::from_millis(110) {
+                        drop(_lock);
+                        thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    pages.push(chunks(&frame, None).pop().unwrap());
+                }
+                for p in pages {
+                    if crate::session::generation() != epoch {
+                        last = None;
+                        continue 'frames;
+                    }
+                    exchange(&l.file, &p, false, 1, 0).ok_or(ERR)?;
+                }
+                if priority.take().is_some()
+                    && let Some((_, start, _)) = hits.items.last()
+                    && let Ok(mut view) = monitor.lock()
+                {
+                    view.latency_ms = Some((clock.elapsed().as_secs_f64() - start) * 1000.);
+                }
+            } else if last.is_none() || fx.kind == Kind::Breath {
                 // Initialise all pages together. Breathing must be phase-locked.
 
                 let pages = chunks(&frame, None);
@@ -240,7 +266,7 @@ pub(super) fn play(
                             }
                             sample(&mut hits, &mut priority, &mut activity);
                             thread::sleep(Duration::from_millis(2));
-                            let st = exchange(&l.0, &[247], true, 0, 0).ok_or(ERR)?;
+                            let st = exchange(&l.file, &[247], true, 0, 0).ok_or(ERR)?;
                             battery(&st).ok_or(ERR)?;
                             if st[0] == 0 && st[5] == 1 {
                                 break;
@@ -250,7 +276,7 @@ pub(super) fn play(
                             }
                         }
                     }
-                    exchange(&l.0, &p, false, 0, 0).ok_or(ERR)?;
+                    exchange(&l.file, &p, false, 0, 0).ok_or(ERR)?;
                 }
                 ages.fill(Instant::now());
             } else {
@@ -275,7 +301,7 @@ pub(super) fn play(
                 if crate::session::generation() != epoch {
                     continue 'frames;
                 }
-                exchange(&l.0, &p, false, 0, 0).ok_or(ERR)?;
+                exchange(&l.file, &p, false, 0, 0).ok_or(ERR)?;
                 #[cfg(test)]
                 {
                     sends += 1;
@@ -303,6 +329,9 @@ pub(super) fn play(
         }
         last = Some(frame);
         sent = Instant::now();
+        if l.wired {
+            thread::sleep(Duration::from_millis(8));
+        }
     }
 }
 #[cfg(test)]

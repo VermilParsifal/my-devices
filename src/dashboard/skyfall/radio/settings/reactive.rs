@@ -99,8 +99,10 @@ pub(super) fn play(l: &Link, mode: u8, microphone: bool, stop: Receiver<()>) -> 
         };
         ticks = ticks.wrapping_add(1);
         let Ok(_guard) = BUS.try_lock() else { continue };
-        let status = l.status()?;
-        if status[0] != 0 || status[5] != 1 {
+        if !l.wired && {
+            let status = l.status()?;
+            status[0] != 0 || status[5] != 1
+        } {
             misses += 1;
             if misses >= 15 {
                 return Err("Приёмник занят. Трансляция остановлена.");
@@ -109,7 +111,7 @@ pub(super) fn play(l: &Link, mode: u8, microphone: bool, stop: Receiver<()>) -> 
         }
         misses = 0;
         if crate::session::generation() == epoch {
-            request(&l.0, &frame, false).ok_or(ERR)?;
+            request(&l.file, &frame, false).ok_or(ERR)?;
             #[cfg(test)]
             {
                 let level = if mode == 21 {

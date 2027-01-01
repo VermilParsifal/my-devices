@@ -930,6 +930,9 @@ fn device_card(
             (Kind::Gamepad, Presence::Receiver) => status_label(ui, "На док-станции", SUN),
             (Kind::Mouse, Presence::Receiver) => status_label(ui, "В режиме сна", SUN),
             (Kind::Keyboard, Presence::Receiver) => status_label(ui, "Виден приёмник", SUN),
+            (Kind::Keyboard, Presence::Connected) if battery.is_none() => {
+                status_label(ui, "Подключено · USB", READY)
+            }
             (Kind::Keyboard, Presence::Connected) => {
                 status_label(ui, "Подключено · 2,4 ГГц", READY)
             }

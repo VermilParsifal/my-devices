@@ -8,7 +8,7 @@
 
 ## Какая именно прошивка
 
-[Карточка модели](https://hator.com/products/skyfall-100-wireless) и [ПО HATOR](https://hator.com/pages/software-download). В установленном SyncHUB 3.2.11 файл index.789ebafd.js связывает HTK3100UA с ID 3057, yc3123_fl_k2507mxc_soc и Common104_K2507M. Проводной идентификатор из каталога 3151:5002, у проверенного приёмника 379A:1807. Название контроллера взято из ПО. Маркировка микросхемы и ревизия платы визуально не проверялись. Одного совпадения YC3123 или USB ID недостаточно.
+[Карточка модели](https://hator.com/products/skyfall-100-wireless) и [ПО HATOR](https://hator.com/pages/software-download). В установленном SyncHUB 3.2.11 файл index.789ebafd.js связывает HTK3100UA с ID 3057, yc3123_fl_k2507mxc_soc и Common104_K2507M. В каталоге указан 3151:5002. Реальный проводной экземпляр в штатном режиме определился как SKYFALL 100 WL, 379A:1813, а приёмник как 379A:1807. Идентификатор загрузчика не проверялся. Название контроллера взято из ПО. Маркировка микросхемы и ревизия платы визуально не проверялись. Одного совпадения YC3123 или USB ID недостаточно.
 
 Сервер HATOR по запросу dev_id 3057 к [API версий](https://firmware.hator.io/api/v2/get_fw_version) вернул HTK3100UA, v104, минимальную версию приложения 3.2.4. Повторно скачанный [штатный пакет](https://firmware.hator.io/download/fw_upgrade_file/3057_v104) и результат распаковки raw DEFLATE побайтово совпали с ранее изученными файлами. Копии лежат вне target в ~/HATOR-backup/HTK3100UA-3057-v104 вместе с metadata.json и SHA256SUMS.txt.
 

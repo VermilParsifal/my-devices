@@ -172,6 +172,7 @@ fn scan_ids(ids: Option<Vec<String>>) -> Vec<Presence> {
                 Detection::Skyfall => {
                     return match ids.as_deref() {
                         None => Presence::Unknown,
+                        Some(ids) if skyfall_usb(ids).is_some() => Presence::Connected,
                         Some(ids) if skyfall_receiver(ids).is_some() => Presence::Receiver,
                         Some(_) => Presence::Absent,
                     };
@@ -240,6 +241,12 @@ fn matches_prefix(ids: &Option<Vec<String>>, prefix: &str) -> Option<bool> {
         .map(|ids| ids.iter().any(|id| id.starts_with(prefix)))
 }
 
+pub(crate) const SKYFALL_USB: &str = r"USB\VID_379A&PID_1813\";
+pub(crate) fn skyfall_usb(ids: &[String]) -> Option<&str> {
+    let mut cables = ids.iter().filter(|id| id.starts_with(SKYFALL_USB));
+    let first = cables.next()?;
+    cables.next().is_none().then_some(first)
+}
 pub(crate) fn skyfall_receiver(ids: &[String]) -> Option<&str> {
     let mut receivers = ids
         .iter()
@@ -321,6 +328,17 @@ fn ajazz_detects_both_firmwares_and_excludes_shared_pid() {
         Presence::Absent
     ));
     assert!(matches!(scan_ids(None)[i], Presence::Unknown));
+}
+
+#[test]
+fn skyfall_usb_requires_a_unique_composite_device() {
+    let mut ids = vec![r"USB\VID_379A&PID_1813&MI_02\1".to_owned()];
+    assert!(skyfall_usb(&ids).is_none());
+    ids.push(format!("{SKYFALL_USB}1"));
+    assert_eq!(skyfall_usb(&ids), Some(ids[1].as_str()));
+    assert!(skyfall_receiver(&ids).is_none());
+    ids.push(format!("{SKYFALL_USB}2"));
+    assert!(skyfall_usb(&ids).is_none());
 }
 
 #[test]
