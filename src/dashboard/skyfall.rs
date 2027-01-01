@@ -11,6 +11,45 @@ pub(super) struct Panel {
     pending: Option<Receiver<radio::Sample>>,
     last: Option<Instant>,
     trend: ChargeTrend,
+    low: std::cell::OnceCell<Option<LowBattery>>,
+}
+
+// Keep evidence of a flat battery across radio loss and app restarts.
+// Never use the marker as a live reading when only the receiver is online.
+const LOW_LIMIT: u8 = 5;
+const LOW_WINDOW: Duration = Duration::from_secs(8 * 3600);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LowBattery {
+    receiver: String,
+    level: u8,
+    at: std::time::SystemTime,
+}
+
+impl LowBattery {
+    fn recent(&self, receiver: &str, now: std::time::SystemTime) -> Option<u8> {
+        (self.level <= LOW_LIMIT
+            && !receiver.is_empty()
+            && self.receiver == receiver
+            && now
+                .duration_since(self.at)
+                .is_ok_and(|age| age < LOW_WINDOW))
+        .then_some(self.level)
+    }
+}
+
+fn low_path() -> Option<std::path::PathBuf> {
+    if cfg!(test) {
+        return None;
+    }
+    Some(
+        std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+            .join("my-devices/Skyfall/low-battery.json"),
+    )
+}
+
+fn read_low() -> Option<LowBattery> {
+    serde_json::from_slice(&std::fs::read(low_path()?).ok()?).ok()
 }
 
 // v104 sends 100 for both charging and full. Only a sustained jump from
@@ -23,13 +62,16 @@ struct ChargeTrend {
 }
 
 impl ChargeTrend {
-    fn observe(&mut self, level: Option<u8>, now: Instant) {
+    fn observe(&mut self, level: Option<u8>, now: Instant, recent_low: Option<u8>) {
         if level.is_none()
             || self
                 .last
                 .is_some_and(|t| now.duration_since(t) > DEVICE_INTERVAL * 3)
         {
             *self = Self::default();
+        }
+        if level == Some(100) && self.before.is_none() {
+            self.before = recent_low;
         }
         match level {
             None => return,
@@ -93,7 +135,32 @@ impl Panel {
         if next.receiver != self.sample.receiver {
             self.trend = ChargeTrend::default();
         }
-        self.trend.observe(next.level, Instant::now());
+        let now = std::time::SystemTime::now();
+        let low = self.low.get_or_init(read_low);
+        let previous = low.as_ref().and_then(|v| v.recent(&next.receiver, now));
+        if let Some(v) = next.level.filter(|&v| v < 100 && !next.receiver.is_empty()) {
+            let level = (v <= LOW_LIMIT).then_some(v);
+            if level != previous || (level.is_none() && low.is_some()) {
+                let marker = level.map(|level| LowBattery {
+                    receiver: next.receiver.clone(),
+                    level,
+                    at: now,
+                });
+                if let Some(path) = low_path() {
+                    if let Some(m) = &marker {
+                        if let Ok(bytes) = serde_json::to_vec(m) {
+                            let _ = std::fs::create_dir_all(path.parent().unwrap());
+                            let _ = std::fs::write(path, bytes);
+                        }
+                    } else {
+                        let _ = std::fs::remove_file(path);
+                    }
+                }
+                self.low.take();
+                let _ = self.low.set(marker);
+            }
+        }
+        self.trend.observe(next.level, Instant::now(), previous);
         self.sample = next;
         self.receiver = if self.sample.receiver.is_empty() {
             Presence::Absent
@@ -205,21 +272,70 @@ mod tests {
         let mut t = ChargeTrend::default();
         let mut now = Instant::now();
         for v in [98, 100, 100, 100, 28, 100, 100, 100] {
-            t.observe(Some(v), now);
+            t.observe(Some(v), now, None);
             now += DEVICE_INTERVAL;
         }
         assert_eq!(t.connected_from(), Some(28));
         now += DEVICE_INTERVAL * 4;
         for v in [100, 100, 100, 99, 100, 100, 100, 20, 100] {
-            t.observe(Some(v), now);
+            t.observe(Some(v), now, None);
             assert_eq!(t.connected_from(), None);
             now += DEVICE_INTERVAL;
         }
-        t.observe(None, now);
+        t.observe(None, now, None);
         for _ in 0..3 {
-            t.observe(Some(100), now);
+            t.observe(Some(100), now, None);
             assert_eq!(t.connected_from(), None);
         }
+    }
+
+    #[test]
+    fn flat_battery_then_power_after_radio_loss_and_restart() {
+        use crate::battery::Power;
+        let sample = |level| radio::Sample {
+            level,
+            receiver: "receiver-A".into(),
+            ..Default::default()
+        };
+        let mut panel = Panel::default();
+        panel.accept(sample(Some(1)));
+        panel.accept(sample(None));
+        assert_eq!(panel.power(), None);
+        let saved = serde_json::to_vec(panel.low.get().unwrap()).unwrap();
+        let mut restarted = Panel::default();
+        assert!(
+            restarted
+                .low
+                .set(serde_json::from_slice(&saved).unwrap())
+                .is_ok()
+        );
+        for p in [&mut panel, &mut restarted] {
+            for _ in 0..3 {
+                p.accept(sample(Some(100)));
+            }
+            assert_eq!(p.power(), Some(Power::ChargingWithoutLevel));
+            p.accept(sample(Some(17)));
+            assert!(p.low.get().unwrap().is_none());
+            p.accept(sample(None));
+            for _ in 0..3 {
+                p.accept(sample(Some(100)));
+            }
+            assert!(matches!(p.power(), Some(Power::Level(_))));
+        }
+    }
+
+    #[test]
+    fn low_marker_expires_and_is_receiver_specific() {
+        let at = std::time::SystemTime::now();
+        let marker = LowBattery {
+            receiver: "A".into(),
+            level: 0,
+            at,
+        };
+        assert_eq!(marker.recent("A", at), Some(0));
+        assert_eq!(marker.recent("B", at), None);
+        assert_eq!(marker.recent("A", at + LOW_WINDOW), None);
+        assert_eq!(marker.recent("A", at - Duration::from_secs(1)), None);
     }
 
     #[test]
@@ -229,10 +345,10 @@ mod tests {
         p.sample.hz = Some(1000);
         p.sample.level = Some(100);
         for width in [350., 900., 350.] {
-            p.trend.observe(Some(42), Instant::now());
+            p.trend.observe(Some(42), Instant::now(), None);
             if width == 350. {
                 for _ in 0..3 {
-                    p.trend.observe(Some(100), Instant::now());
+                    p.trend.observe(Some(100), Instant::now(), None);
                 }
             }
             let mut output = Context::default().run_ui(
