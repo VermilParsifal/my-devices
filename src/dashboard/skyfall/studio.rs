@@ -2,7 +2,7 @@ use super::*;
 use layout::{ROWS, index, label, standard};
 use serde::{Deserialize, Serialize};
 use std::fs;
-mod keyboard;
+pub(super) mod keyboard;
 mod macros;
 #[cfg(test)]
 mod tests;
@@ -14,7 +14,7 @@ const EFFECTS: [&str; 23] = [
     "Волна",
     "Рябь",
     "Звёздный свет",
-    "Змейка",
+    "Поток",
     "Тень",
     "Горная гряда",
     "Синусоида",
@@ -22,11 +22,11 @@ const EFFECTS: [&str; 23] = [
     "Цветы",
     "Свой рисунок",
     "Двойной удар",
-    "Спираль",
+    "Волна-спираль",
     "Цветная сетка",
     "Снегопад",
     "Метеор",
-    "Следы клавиш",
+    "Отпечатки шагов",
     "Музыка",
     "Свет и тень",
     "Ритм",
@@ -45,7 +45,7 @@ const LAYERS: [&str; 5] = [
 type Rgb = [u8; 3];
 type Binding = [u8; 4];
 type Pic = Vec<Rgb>;
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub(super) struct Light {
     pub mode: u8,
     pub option: u8,
@@ -60,7 +60,7 @@ impl Default for Light {
             mode: 1,
             option: 0,
             bright: 4,
-            speed: 2,
+            speed: 0,
             rgb: [30, 204, 240],
             rainbow: false,
         }
@@ -102,6 +102,17 @@ impl Light {
             rgb = [255; 3]
         }
         let f = p[4] & 15;
+        if f < 7 && !matches!(p[1], 13 | 21 | 22) {
+            rgb = [
+                [255, 0, 0],
+                [255, 128, 0],
+                [255, 255, 0],
+                [0, 255, 0],
+                [0, 255, 255],
+                [0, 0, 255],
+                [255, 0, 255],
+            ][f as usize];
+        }
         Self {
             mode: p[1],
             option: p[4] >> 4,
@@ -153,13 +164,42 @@ pub(super) struct Config {
     pub profile: u8,
     pub independent: bool,
     pub debounce: u8,
-    pub sleep: u16,
+    #[serde(default)]
+    pub timers: Option<Timers>,
     pub mac: bool,
     pub lights: [Light; 2],
 }
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+pub(super) struct Timers {
+    pub bluetooth: u16,
+    pub radio: u16,
+    pub sleep: u16,
+}
+impl Timers {
+    pub fn valid(self) -> bool {
+        self.bluetooth <= 64800 && self.radio <= 64800 && (10..=64800).contains(&self.sleep)
+    }
+    pub fn decode(p: &[u8; 64]) -> Self {
+        let word = |i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
+        Self {
+            bluetooth: word(8),
+            radio: word(10),
+            sleep: word(12),
+        }
+    }
+    pub fn patch(self, p: &mut [u8; 64]) {
+        for (dst, value) in
+            p[8..14]
+                .chunks_exact_mut(2)
+                .zip([self.bluetooth, self.radio, self.sleep])
+        {
+            dst.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+}
 impl Config {
     pub fn validate(&self) -> Result<(), &'static str> {
-        if self.profile >= 3 || self.debounce > 10 || self.sleep > 64800 {
+        if self.profile >= 3 || self.debounce > 10 || self.timers.is_some_and(|t| !t.valid()) {
             return Err("Параметры вне диапазона Skyfall.");
         }
         self.lights[0].validate(false)?;
@@ -183,7 +223,18 @@ struct Step {
     y: i8,
 }
 #[derive(Clone, Serialize, Deserialize)]
+struct Preset {
+    name: String,
+    date: String,
+    layer: u8,
+    bindings: Vec<Binding>,
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct Workspace {
+    #[serde(default)]
+    presets: Vec<Preset>,
+    #[serde(default)]
+    effects: [Vec<Light>; 2],
     config: Config,
     pics: [Pic; 5],
     macros: Vec<Sequence>,
@@ -195,6 +246,8 @@ struct Workspace {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            presets: vec![],
+            effects: Default::default(),
             config: Config::default(),
             pics: std::array::from_fn(|_| vec![[0; 3]; 126]),
             macros: vec![],
@@ -208,14 +261,48 @@ fn missing_slot() -> u8 {
     255
 }
 impl Workspace {
+    fn select_effect(&mut self, side: bool, mode: u8) {
+        let index = side as usize;
+        let cache = &mut self.effects[index];
+        let prev = self.config.lights[index];
+        cache.retain(|v| v.mode != prev.mode);
+        cache.push(prev);
+        let next = cache
+            .iter()
+            .find(|v| v.mode == mode)
+            .copied()
+            .unwrap_or(Light {
+                mode,
+                option: 0,
+                bright: if mode == 0 { 0 } else { 4 },
+                speed: if matches!(mode, 0 | 1 | 13 | 21 | 22) {
+                    0
+                } else if side {
+                    1
+                } else {
+                    2
+                },
+                rgb: prev.rgb,
+                rainbow: !matches!(mode, 0 | 1 | 13 | 21),
+            });
+        self.config.lights[index] = next;
+    }
     fn valid(&self) -> bool {
-        self.config.validate().is_ok()
+        self.effects
+            .iter()
+            .enumerate()
+            .all(|(i, list)| list.len() <= 23 && list.iter().all(|v| v.validate(i == 1).is_ok()))
+            && self.config.validate().is_ok()
             && self.pics.iter().all(|p| p.len() == 126)
             && self.gallery.iter().all(|(_, p)| p.len() == 126)
             && self
                 .snapshots
                 .iter()
                 .all(|v| v.is_empty() || v.len() == 128)
+            && self
+                .presets
+                .iter()
+                .all(|p| p.layer < 5 && p.bindings.len() == 128)
             && self.macros.len() <= 16
     }
     fn path() -> PathBuf {
@@ -250,8 +337,10 @@ pub(super) enum Job {
     Switch(u8),
     Zone(bool, Light),
     Sync(bool),
-    Timing(u8, u16),
+    Timing(u8, Timers),
     ReadKeys(u8),
+    Restore(u8, Vec<Binding>),
+    ReadMacro(u8),
     Pair(u8, u8, u8, u8),
     Key(u8, u8, Binding),
     Macro(u8, Sequence),
@@ -260,10 +349,12 @@ pub(super) enum Job {
 }
 pub(super) enum Output {
     Settings(Config),
+    Sync(bool),
+    Zone(bool, Light),
     Keys(u8, Vec<Binding>),
-    Key(u8, u8, Binding),
     Picture(u8, Pic),
     Saved,
+    Sequence(Sequence),
 }
 #[derive(Default)]
 pub(super) struct Studio {
@@ -274,6 +365,10 @@ pub(super) struct Studio {
     layer: u8,
     slot: usize,
     brush: Rgb,
+    pipette: bool,
+    live: bool,
+    deferred: Option<(bool, Instant)>,
+    fixed: bool,
     selected: u8,
     assign: usize,
     target: u8,
@@ -282,6 +377,8 @@ pub(super) struct Studio {
     threshold: u8,
     media: usize,
     seq: usize,
+    read_slot: u8,
+    preset_name: String,
     repeat_mode: u8,
     record: Option<Instant>,
     delay: u16,
@@ -300,6 +397,7 @@ impl Studio {
         if self.pending.is_some() {
             return;
         }
+        self.deferred = None;
         let (tx, rx) = std::sync::mpsc::channel();
         self.pending = Some(rx);
         self.message = "Обмен с клавиатурой…".into();
@@ -345,6 +443,8 @@ impl Studio {
             Err(e) => e.into(),
             Ok(out) => {
                 match out {
+                    Output::Sync(v) => self.data.config.independent = v,
+                    Output::Zone(side, v) => self.data.config.lights[side as usize] = v,
                     Output::Settings(c) => {
                         self.layer = c.profile;
                         self.slot = c.lights[0].option.min(4) as usize;
@@ -354,12 +454,16 @@ impl Studio {
                     Output::Keys(l, k) => {
                         self.maps[l as usize] = k;
                     }
-                    Output::Key(l, i, v) => {
-                        if let Some(x) = self.maps[l as usize].get_mut(i as usize) {
-                            *x = v
+                    Output::Picture(i, p) => self.data.pics[i as usize] = p,
+                    Output::Sequence(m) => {
+                        if let Some(i) = self.data.macros.iter().position(|v| v.slot == m.slot) {
+                            self.data.macros[i] = m;
+                            self.seq = i;
+                        } else {
+                            self.seq = self.data.macros.len();
+                            self.data.macros.push(m);
                         }
                     }
-                    Output::Picture(i, p) => self.data.pics[i as usize] = p,
                     Output::Saved => {}
                 }
                 "Данные подтверждены".into()
@@ -449,6 +553,7 @@ impl Studio {
                 }
                 if r.clicked() {
                     self.tab = i;
+                    self.deferred = None;
                     self.sub = 0;
                     self.record = None;
                     self.confirm = None;
@@ -509,8 +614,11 @@ impl Studio {
             egui::Window::new("Подтверждение записи").anchor(Align2::CENTER_CENTER,Vec2::ZERO).collapsible(false).resizable(false).show(ui.ctx(),|ui|{
 ui.label(match self.confirm.as_ref().unwrap(){
 Job::Pair(_,a,b,_)=>format!("Изменить пару {} и {}? Обе клавиши будут записаны.",label(*a),label(*b)),
+Job::Restore(l,_)=>format!("Перезаписать назначения «{}»? Макросы и рисунки в памяти сохранятся. При обрыве часть клавиш может измениться.",LAYERS[*l as usize]),
+Job::ReadMacro(i)=>format!("Прочитать слот №{} и заменить его локальную копию? Данные будут сохранены на этом ПК.",i+1),
 Job::Reset=>"Сбросить клавиатуру? Прежние назначения, макросы и цвета могут быть потеряны.".to_owned(),
 Job::Macro(i,_)=>format!("Перезаписать макрос №{} в памяти клавиатуры?",i+1),
+Job::Key(l,i,_) if *l<3 && matches!(*i,65|96|102)=>format!("Изменить {} в «{}»? Новое назначение заменит штатную функцию. Для возврата выбери «Стандартная».",match i {65=>"Fn2",96=>"M1",_=>"M2"},LAYERS[*l as usize]),
 Job::Key(l,i,_)=>format!("Изменить назначение в «{}»? Позиция {}.",LAYERS[*l as usize],i+1),
 Job::Picture(i,_)=>format!("Заменить рисунок №{} на клавиатуре и включить его?",i+1),
 _=>"Записать настройки?".to_owned()});
@@ -519,6 +627,8 @@ ui.horizontal(|ui|{if ui.button("Отмена").clicked(){self.confirm=None}if u
 });
         }
         if back {
+            self.deferred = None;
+            self.live = false;
             self.initialized = false;
             self.record = None;
             self.save()

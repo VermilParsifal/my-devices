@@ -1,5 +1,53 @@
 use super::*;
 impl Sequence {
+    pub(in crate::dashboard::skyfall) fn decode(
+        slot: u8,
+        data: &[u8],
+    ) -> Result<Self, &'static str> {
+        let err = "Повреждённый или неизвестный формат макроса.";
+        let mut bytes = data.iter().copied();
+        let mut next = || bytes.next().ok_or(err);
+        let repeat = u16::from_le_bytes([next()?, next()?]);
+        let mut steps = vec![];
+        while steps.len() <= 124 {
+            let key = next()?;
+            if key == 0 {
+                break;
+            }
+            let flags = next()?;
+            let (x, y) = if key == 249 {
+                (next()? as i8, next()? as i8)
+            } else {
+                (0, 0)
+            };
+            let ms = if flags & 127 == 0 {
+                u16::from_le_bytes([next()?, next()?])
+            } else {
+                (flags & 127) as u16
+            };
+            steps.push(Step {
+                key,
+                down: flags & 128 != 0,
+                ms,
+                x,
+                y,
+            });
+        }
+        if steps.is_empty() {
+            return Err("Слот пуст.");
+        }
+        let m = Self {
+            slot,
+            name: format!("Макрос {}", slot + 1),
+            repeat,
+            steps,
+        };
+        if !data.starts_with(&m.encode()?) {
+            return Err(err);
+        }
+        Ok(m)
+    }
+
     pub(in crate::dashboard::skyfall) fn encode(&self) -> Result<Vec<u8>, &'static str> {
         if self.steps.is_empty() || self.repeat == 0 {
             return Err("Добавь события и число повторов");
@@ -50,7 +98,7 @@ fn usage(k: egui::Key) -> Option<u8> {
         Delete => Some(76),
         Insert => Some(73),
         Escape => None,
-        _ => (4..=78).find(|&id| label(id) == k.name()),
+        _ => (4..=78).chain(104..=115).find(|&id| label(id) == k.name()),
     }
 }
 impl Studio {
@@ -115,7 +163,9 @@ impl Studio {
                 } else {
                     self.held.retain(|v| *v != key)
                 }
-                if let Some(prev) = m.steps.last_mut() {
+                if !self.fixed
+                    && let Some(prev) = m.steps.last_mut()
+                {
                     prev.ms = self.record.unwrap().elapsed().as_millis().clamp(1, 65535) as u16;
                 }
                 m.steps.push(Step {
@@ -133,7 +183,7 @@ impl Studio {
                 m.steps.push(Step {
                     key,
                     down: false,
-                    ms: 50,
+                    ms: self.delay,
                     x: 0,
                     y: 0,
                 })
@@ -154,6 +204,16 @@ impl Studio {
                     ui.set_width(198.);
                     ui.set_min_height(355.);
                     ui.heading("Мои макросы");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.read_slot)
+                                .range(1..=16)
+                                .prefix("№ "),
+                        );
+                        if ui.button("Прочитать слот").clicked() {
+                            self.confirm = Some(Job::ReadMacro(self.read_slot.max(1) - 1));
+                        }
+                    });
                     for (i, m) in self.data.macros.iter().enumerate() {
                         ui.selectable_value(
                             &mut self.seq,
@@ -183,6 +243,7 @@ impl Studio {
             });
             ui.vertical(|ui| {
                 if self.data.macros.is_empty() {
+                    self.board(ui);
                     ui.label("Создай макрос, затем запиши действия или добавь их вручную.");
                     return;
                 }
@@ -235,7 +296,7 @@ impl Studio {
                     }
                 });
                 ui.horizontal(|ui| {
-                    ui.label("Задержка");
+                    ui.checkbox(&mut self.fixed, "Фиксировать интервал");
                     ui.add(
                         egui::DragValue::new(&mut self.delay)
                             .range(1..=65535)
@@ -337,6 +398,79 @@ impl Studio {
             }
         });
         ui.add_space(20.);
+        ui.heading("Профили назначений");
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("preset-layer")
+                .selected_text(LAYERS[self.layer as usize])
+                .show_ui(ui, |ui| {
+                    for (i, name) in LAYERS.iter().enumerate() {
+                        ui.selectable_value(&mut self.layer, i as u8, *name);
+                    }
+                });
+            if ui.button("Прочитать слой").clicked() {
+                self.run(ui, Job::ReadKeys(self.layer));
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut self.preset_name)
+                    .hint_text("Название профиля")
+                    .char_limit(30)
+                    .desired_width(155.),
+            );
+            if ui
+                .add_enabled(
+                    self.maps[self.layer as usize].len() == 128
+                        && !self.preset_name.trim().is_empty(),
+                    egui::Button::new("Создать"),
+                )
+                .clicked()
+            {
+                let mut t: windows_sys::Win32::Foundation::SYSTEMTIME =
+                    unsafe { std::mem::zeroed() };
+                unsafe {
+                    windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut t);
+                }
+                self.data.presets.push(Preset {
+                    name: std::mem::take(&mut self.preset_name),
+                    date: format!(
+                        "{:02}.{:02}.{} {:02}:{:02}",
+                        t.wDay, t.wMonth, t.wYear, t.wHour, t.wMinute
+                    ),
+                    layer: self.layer,
+                    bindings: self.maps[self.layer as usize].clone(),
+                });
+                self.save();
+            }
+        });
+        let mut remove = None;
+        egui::Grid::new("saved-profiles")
+            .striped(true)
+            .show(ui, |ui| {
+                for t in ["Название профиля", "Создан", "Слой", "Запись", "Действия"]
+                {
+                    ui.label(t);
+                }
+                ui.end_row();
+                for (i, p) in self.data.presets.iter_mut().enumerate() {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut p.name)
+                            .char_limit(30)
+                            .desired_width(165.),
+                    );
+                    ui.label(&p.date);
+                    ui.label(LAYERS[p.layer as usize]);
+                    if ui.button("Записать").clicked() {
+                        self.confirm = Some(Job::Restore(p.layer, p.bindings.clone()));
+                    }
+                    if ui.button("Удалить").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        if let Some(i) = remove {
+            self.data.presets.remove(i);
+            self.save();
+        }
         ui.heading("Копии назначений");
         ui.label("Прочитай нужный слой во вкладке «Клавиатура», затем сохрани его здесь. Восстановление — по одной клавише.");
         ui.horizontal_wrapped(|ui| {

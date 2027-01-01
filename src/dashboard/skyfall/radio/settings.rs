@@ -2,6 +2,30 @@
 mod tests {
     use super::*;
     #[test]
+    fn verified_side_and_bindings() {
+        let mut p = [0; 64];
+        p[0] = 137;
+        assert_eq!(independent(&p), Ok(false));
+        p[3] = 1;
+        assert_eq!(independent(&p), Ok(true));
+        let mut base = vec![[0; 4]; 128];
+        for (i, v) in [
+            (65, [10, 36, 0, 0]),
+            (96, [13, 6, 0, 0]),
+            (102, [13, 6, 1, 0]),
+        ] {
+            base[i] = v;
+        }
+        let mut mapped = base.clone();
+        for (i, h) in [(65, 104), (96, 105), (102, 106)] {
+            mapped[i] = [0, 0, h, 0];
+        }
+        assert_eq!(changes(0, &base, &mapped).unwrap(), vec![65, 96, 102]);
+        assert_eq!(changes(0, &mapped, &base).unwrap(), vec![65, 96, 102]);
+        mapped[59] = [0, 0, 4, 0];
+        assert!(changes(0, &base, &mapped).is_err());
+    }
+    #[test]
     fn reject_unrelated_replies() {
         for head in [[135, 1, 4, 4, 7, 30, 204, 240], [0, 84, 0, 0, 1, 1, 1, 0]] {
             let mut p = [0; 64];
@@ -20,7 +44,7 @@ mod tests {
         assert_eq!(l[8], 14);
     }
 }
-use super::super::studio::{Config, Job, Light, Output};
+use super::super::studio::{Config, Job, Light, Output, Sequence, Timers, keyboard::safe_binding};
 use super::*;
 type Packet = [u8; 64];
 type Res<T> = Result<T, &'static str>;
@@ -35,6 +59,14 @@ fn packet(head: &[u8], payload: &[u8]) -> Packet {
     p[8..8 + payload.len()].copy_from_slice(payload);
     check(&mut p);
     p
+}
+// HTK3100UA v104: 00 follows the keys, 01 renders the independent strip.
+fn independent(o: &Packet) -> Res<bool> {
+    match o[3] {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err("Неизвестный режим синхронизации."),
+    }
 }
 struct Link(File);
 impl Link {
@@ -105,10 +137,10 @@ impl Link {
         let t = self.simple(145)?;
         let mut c = Config {
             profile: p,
-            independent: o[3] == 0,
+            independent: independent(&o)?,
             debounce: d,
             mac: o[1] == 1,
-            sleep: u16::from_le_bytes([t[10], t[11]]),
+            timers: Some(Timers::decode(&t)),
             ..Default::default()
         };
         for i in 0..2 {
@@ -117,6 +149,36 @@ impl Link {
         }
         c.validate()?;
         Ok(c)
+    }
+    fn layer(&self, layer: u8) -> Res<Vec<[u8; 4]>> {
+        let mut map = Vec::new();
+        for page in 0..8 {
+            for v in self.key_block(layer, page)?.chunks_exact(4) {
+                map.push(v.try_into().unwrap());
+            }
+        }
+        Ok(map)
+    }
+    fn bind(&self, layer: u8, pos: u8, v: [u8; 4]) -> Res<()> {
+        let prev = self.key_block(layer, pos / 16)?;
+        let x = usize::from(pos % 16) * 4;
+        if matches!(prev[x], 22 | 23) {
+            return Err("Сперва сними назначенную пару.");
+        }
+        if prev[x..x + 4] != v {
+            let p = if layer < 3 {
+                packet(&[10, layer, pos, 0, 0, 1, 0], &v)
+            } else {
+                packet(&[16, layer - 3, 0, pos], &v)
+            };
+            self.write(p)?;
+            let mut expected = prev;
+            expected[x..x + 4].copy_from_slice(&v);
+            if self.key_block(layer, pos / 16)? != expected {
+                return Err("Проверка блока клавиш после записи не прошла.");
+            }
+        }
+        Ok(())
     }
     fn upload(&self, cmd: u8, slot: u8, bytes: &[u8]) -> Res<()> {
         let count = bytes.len().div_ceil(56);
@@ -141,6 +203,27 @@ impl Link {
         }
         Ok(())
     }
+}
+fn changes(layer: u8, current: &[[u8; 4]], map: &[[u8; 4]]) -> Res<Vec<usize>> {
+    use super::super::layout::{ROWS, index, standard};
+    let mut result = vec![];
+    for (i, (&prev, &v)) in current.iter().zip(map).enumerate() {
+        if prev == v {
+            continue;
+        }
+        let base = standard(layer, i);
+        if !ROWS.iter().flat_map(|r| r.iter()).any(|&h| index(h) == i)
+            || (i == 59 && layer < 3 && v != base)
+            || !safe_binding(v, base)
+            || !safe_binding(prev, base)
+        {
+            return Err(
+                "Есть системная клавиша, пара или неизвестное назначение. Слой не изменён.",
+            );
+        }
+        result.push(i);
+    }
+    Ok(result)
 }
 fn valid_block(cmd: u8, p: &Packet) -> bool {
     // A pending LED/status reply sometimes replaces a matrix block on v104.
@@ -185,36 +268,60 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
             if matches!(v.mode, 21 | 22) {
                 return Err("Реактивная подсветка SyncHUB требует USB.");
             }
+            let main = if side {
+                if !independent(&l.simple(137)?)? {
+                    return Err("Сначала отключи синхронизацию подсветки.");
+                }
+                Some(l.simple(135)?)
+            } else {
+                None
+            };
             let h = v.header(side);
             l.write(packet(&h, &[]))?;
-            if l.simple(h[0] + 128)?[1..8] != h[1..8] {
+            let reply = l.simple(h[0] + 128)?;
+            if reply[1..8] != h[1..8] {
                 return Err("Параметры подсветки не подтверждены. Перечитай настройки.");
             }
+            if let Some(old) = main {
+                if !independent(&l.simple(137)?)? || l.simple(135)?[1..8] != old[1..8] {
+                    return Err("Изменились настройки основной зоны. Перечитай подсветку.");
+                }
+            }
+            return Ok(Output::Zone(side, Light::decode(&reply)));
         }
-        Job::Sync(independent) => {
+        Job::Sync(separate) => {
             let o = l.simple(137)?;
-            if o[1] > 1 || o[2] != 0 {
+            if o[1] != 0 || o[2] != 0 {
                 return Err("Неизвестный режим Fn.");
             }
-            l.write(packet(&[9, o[2], 0, (!independent) as u8], &[]))?;
-            if (l.simple(137)?[3] == 0) != independent {
+            if independent(&o)? != separate {
+                l.write(packet(&[9, 0, 0, separate as u8], &[]))?;
+            }
+            let check = l.simple(137)?;
+            if check[1..3] != o[1..3] || independent(&check)? != separate {
                 return Err("Синхронизация не подтверждена.");
             }
+            return Ok(Output::Sync(separate));
         }
-        Job::Timing(d, s) if d <= 10 && s <= 64800 => {
+        Job::Timing(d, s) if d <= 10 && s.valid() => {
             let mut t = l.simple(145)?;
             if t[8..16] != l.simple(145)?[8..16] {
                 return Err("Таймеры различаются.");
             }
-            t[10..12].copy_from_slice(&s.to_le_bytes());
-            l.write(packet(&[17], &t[8..16]))?;
+            if Timers::decode(&t) != s {
+                s.patch(&mut t);
+                l.write(packet(&[17], &t[8..16]))?;
+            }
             if l.simple(145)?[8..16] != t[8..16] {
                 return Err("Таймер не подтверждён.");
             }
-            l.write(packet(&[6, d], &[]))?;
+            if l.simple(134)?[1] != d {
+                l.write(packet(&[6, d], &[]))?;
+            }
             if l.simple(134)?[1] != d {
                 return Err("Дребезг не подтверждён.");
             }
+            return Ok(Output::Saved);
         }
         Job::Pair(layer, a, b, kind) if layer < 3 && a != b && matches!(kind, 22 | 23) => {
             use super::super::layout::{index, standard};
@@ -251,35 +358,30 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
             }
             return Ok(Output::Keys(layer, map));
         }
-        Job::ReadKeys(layer) if layer < 5 => {
-            let mut map = vec![];
-            for i in 0..8 {
-                for v in l.key_block(layer, i)?.chunks_exact(4) {
-                    map.push(<[u8; 4]>::try_from(v).unwrap())
-                }
+        Job::ReadKeys(layer) if layer < 5 => return Ok(Output::Keys(layer, l.layer(layer)?)),
+        Job::Key(layer, pos, v) if layer < 5 && pos < 128 => {
+            l.bind(layer, pos, v)?;
+            return Ok(Output::Keys(layer, l.layer(layer)?));
+        }
+        Job::Restore(layer, map) if layer < 5 && map.len() == 128 => {
+            let current = l.layer(layer)?;
+            let changes = changes(layer, &current, &map)?;
+            for i in changes {
+                l.bind(layer, i as u8, map[i]).map_err(
+                    |_| "Запись прервана. Перечитай слой, часть назначений могла измениться.",
+                )?;
+            }
+            if l.layer(layer)? != map {
+                return Err("Слой не совпал после записи.");
             }
             return Ok(Output::Keys(layer, map));
         }
-        Job::Key(layer, pos, v) if layer < 5 && pos < 128 => {
-            let prev = l.key_block(layer, pos / 16)?;
-            let x = usize::from(pos % 16) * 4;
-            if matches!(prev[x], 22 | 23) {
-                return Err("Сперва сними назначенную пару.");
+        Job::ReadMacro(slot) if slot < 16 => {
+            let mut data = Vec::new();
+            for i in 0..4 {
+                data.extend(l.block(&[139, slot, i])?);
             }
-            if prev[x..x + 4] != v {
-                let p = if layer < 3 {
-                    packet(&[10, layer, pos, 0, 0, 1, 0], &v)
-                } else {
-                    packet(&[16, layer - 3, 0, pos], &v)
-                };
-                l.write(p)?;
-                let mut expected = prev;
-                expected[x..x + 4].copy_from_slice(&v);
-                if l.key_block(layer, pos / 16)? != expected {
-                    return Err("Проверка блока клавиш после записи не прошла.");
-                }
-            }
-            return Ok(Output::Key(layer, pos, v));
+            return Ok(Output::Sequence(Sequence::decode(slot, &data)?));
         }
         Job::Macro(slot, m) if slot < 16 => {
             l.upload(11, slot, &m.encode()?)?;

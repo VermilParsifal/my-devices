@@ -418,6 +418,7 @@ pub fn label(h: u8) -> String {
     match h {
         4..=29 => return ((b'A' + h - 4) as char).to_string(),
         30..=38 => return (h - 29).to_string(),
+        104..=115 => return format!("F{}", h - 91),
         58..=69 => return format!("F{}", h - 57),
         89..=97 => return format!("№{}", h - 88),
         39 => "0",

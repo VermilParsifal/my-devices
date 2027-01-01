@@ -54,7 +54,17 @@ fn macro_bytes() {
 }
 #[test]
 fn all_views() {
-    for (tab, sub) in [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (2, 0), (3, 0)] {
+    for (tab, sub) in [
+        (0, 0),
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (1, 0),
+        (1, 1),
+        (1, 2),
+        (2, 0),
+        (3, 0),
+    ] {
         let mut s = Studio {
             tab,
             sub,
@@ -62,6 +72,11 @@ fn all_views() {
             selected: 155,
             ..Default::default()
         };
+        s.data.config.timers = Some(Timers {
+            bluetooth: 180,
+            radio: 180,
+            sleep: 300,
+        });
         s.data.macros.push(Sequence {
             slot: 0,
             name: "Пример".to_string(),
@@ -98,4 +113,48 @@ fn live_config_and_layers() {
             _ => panic!(),
         }
     }
+}
+
+#[test]
+fn timers_preserve_hidden_field() {
+    let mut p = [0; 64];
+    p[8..16].copy_from_slice(&[180, 0, 180, 0, 44, 1, 176, 4]);
+    let mut t = Timers::decode(&p);
+    assert_eq!(
+        t,
+        Timers {
+            bluetooth: 180,
+            radio: 180,
+            sleep: 300
+        }
+    );
+    t.radio = 60;
+    t.sleep = 600;
+    t.patch(&mut p);
+    assert_eq!(&p[8..16], &[180, 0, 60, 0, 88, 2, 176, 4]);
+}
+#[test]
+fn macro_read_roundtrip() {
+    let mut data = [0; 256];
+    data[..12].copy_from_slice(&[1, 0, 104, 130, 249, 60, 255, 1, 104, 0, 255, 1]);
+    let m = Sequence::decode(3, &data).unwrap();
+    assert_eq!(m.steps[1].x, -1);
+    assert_eq!(m.steps[2].ms, 511);
+    assert_eq!(m.encode().unwrap(), data[..12]);
+    assert!(Sequence::decode(0, &data[..10]).is_err());
+    assert!(Sequence::decode(0, &[0; 256]).is_err());
+}
+
+#[test]
+fn effects_keep_own_parameters() {
+    let mut w = Workspace::default();
+    let main = w.config.lights[0];
+    w.select_effect(true, 4);
+    w.config.lights[1].speed = 3;
+    w.select_effect(true, 1);
+    assert_eq!(w.config.lights[1].speed, 0);
+    w.select_effect(true, 4);
+    assert_eq!(w.config.lights[1].speed, 3);
+    assert!(w.config.lights[0] == main);
+    assert!(w.valid());
 }
