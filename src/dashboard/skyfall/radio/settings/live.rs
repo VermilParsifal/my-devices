@@ -174,7 +174,7 @@ pub(super) fn play(
             && last.is_some()
             && (hits
                 .base
-                .map_or_else(|| last.as_ref() == Some(&idle), |c| last == Some([c; 126])))
+                .map_or_else(|| last.as_ref() == Some(&idle), |c| last == Some([fx.dim(c); 126])))
             && sent.elapsed() < Duration::from_millis(110)
         {
             thread::sleep(Duration::from_millis(2));

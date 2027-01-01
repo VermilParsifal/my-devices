@@ -478,6 +478,7 @@ impl Studio {
             }
         }
         ui.separator();
+        ui.add(egui::Slider::new(fx.brightness_mut(), 0..=100).suffix("%").text("Яркость"));
         if fx.kind == Kind::Breath {
             Self::palette(ui, &mut fx.palette);
             ui.label("Вдох и выдох на один цвет");
@@ -1077,6 +1078,37 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
 mod wave_tests {
     use super::*;
     use waves::{Effects, Kind, pixel};
+    #[test]
+    fn independent_brightness_scales_final_frame() {
+        let p = centers();
+        let mut fx = Effects::default();
+        let mut legacy = serde_json::to_value(&fx).unwrap();
+        legacy.as_object_mut().unwrap().remove("brightness");
+        fx = serde_json::from_value(legacy).unwrap();
+        for kind in [Kind::Breath, Kind::Ripple, Kind::Shadow, Kind::Flood] {
+            fx.kind = kind;
+            assert_eq!(*fx.brightness_mut(), 100);
+            let mut hits = waves::Pulses::default();
+            if kind != Kind::Breath {
+                hits.push(&fx, pixel(4), 0.);
+            }
+            let t = if kind == Kind::Breath { 1.5 } else { 0.2 };
+            let full = fx.render(&p, t, &hits);
+            assert!(full.iter().any(|c| *c != [0; 3]));
+            *fx.brightness_mut() = 50;
+            assert_eq!(fx.render(&p, t, &hits), full.map(|c| c.map(|v| v.div_ceil(2))));
+            *fx.brightness_mut() = 0;
+            assert_eq!(fx.render(&p, t, &hits), [[0; 3]; 126]);
+        }
+        fx.kind = Kind::Flood;
+        let mut hits = waves::Pulses::default();
+        hits.base = Some([255, 128, 0]);
+        *fx.brightness_mut() = 25;
+        let mut restored: Effects = serde_json::from_value(serde_json::to_value(&fx).unwrap()).unwrap();
+        assert_eq!(restored.render(&p, 0., &hits), [[64, 32, 0]; 126]);
+        *restored.brightness_mut() = 101;
+        assert!(!restored.valid());
+    }
     #[test]
     fn flood_replaces_background_in_order() {
         let mut fx = Effects::default();

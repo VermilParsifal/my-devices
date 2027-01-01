@@ -119,12 +119,17 @@ impl Default for Style {
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct Effects {
     pub kind: Kind,
+    #[serde(default = "full_brightness")]
+    brightness: [u8; 4],
     pub palette: Vec<Color>,
     pub period: u8,
     pub ripple: Style,
     pub shadow: Style,
     #[serde(default = "flood_style")]
     pub flood: Style,
+}
+fn full_brightness() -> [u8; 4] {
+    [100; 4]
 }
 fn flood_style() -> Style {
     Style {
@@ -138,6 +143,7 @@ impl Default for Effects {
     fn default() -> Self {
         Self {
             kind: Kind::Breath,
+            brightness: full_brightness(),
             palette: vec![[30, 204, 240], [200, 50, 255], [255, 155, 12]],
             period: 30,
             ripple: Style {
@@ -164,8 +170,25 @@ fn mix(a: Color, b: Color, t: f32) -> Color {
     })
 }
 impl Effects {
+    fn slot(&self) -> usize {
+        match self.kind {
+            Kind::Breath => 0,
+            Kind::Ripple => 1,
+            Kind::Shadow => 2,
+            Kind::Flood => 3,
+        }
+    }
+    pub fn brightness_mut(&mut self) -> &mut u8 {
+        let i = self.slot();
+        &mut self.brightness[i]
+    }
+    pub fn dim(&self, color: Color) -> Color {
+        let level = self.brightness[self.slot()] as u16;
+        color.map(|v| ((v as u16 * level + 50) / 100) as u8)
+    }
     pub fn valid(&self) -> bool {
-        (2..=12).contains(&self.palette.len())
+        self.brightness.iter().all(|&v| v <= 100)
+            && (2..=12).contains(&self.palette.len())
             && (12..=100).contains(&self.period)
             && self.flood.source != Source::Fixed
             && [&self.ripple, &self.shadow, &self.flood].iter().all(|v| {
@@ -199,11 +222,11 @@ impl Effects {
         if self.kind == Kind::Breath {
             let phase = time * 10. / self.period as f64;
             let color = self.palette[phase as usize % self.palette.len()];
-            return [mix(
+            return [self.dim(mix(
                 [0; 3],
                 color,
                 (phase.fract() * std::f64::consts::PI).sin().powi(2) as f32,
-            ); 126];
+            )); 126];
         }
         let s = self.style();
         let bg = hits
@@ -245,6 +268,11 @@ impl Effects {
             }
             if self.kind != Kind::Flood {
                 frame[i] = mix(bg, color, strength);
+            }
+        }
+        if self.brightness[self.slot()] != 100 {
+            for c in &mut frame {
+                *c = self.dim(*c);
             }
         }
         frame
