@@ -233,6 +233,8 @@ struct Preset {
 #[derive(Clone, Serialize, Deserialize)]
 struct Workspace {
     #[serde(default)]
+    waves: waves::Effects,
+    #[serde(default)]
     presets: Vec<Preset>,
     #[serde(default)]
     effects: [Vec<Light>; 2],
@@ -252,6 +254,7 @@ fn blank_strip() -> Pic {
 impl Default for Workspace {
     fn default() -> Self {
         Self {
+            waves: Default::default(),
             presets: vec![],
             effects: Default::default(),
             config: Config::default(),
@@ -295,10 +298,10 @@ impl Workspace {
         self.config.lights[index] = next;
     }
     fn valid(&self) -> bool {
-        self.effects
-            .iter()
-            .enumerate()
-            .all(|(i, list)| list.len() <= 23 && list.iter().all(|v| v.validate(i == 1).is_ok()))
+        self.waves.valid()
+            && self.effects.iter().enumerate().all(|(i, list)| {
+                list.len() <= 23 && list.iter().all(|v| v.validate(i == 1).is_ok())
+            })
             && self.config.validate().is_ok()
             && self.pics.iter().all(|p| p.len() == 126)
             && self.strip.len() == 38
@@ -358,6 +361,12 @@ pub(super) enum Job {
     Picture(u8, Pic),
     ReadPic(u8),
     Stream(Light, bool, std::sync::mpsc::Receiver<()>),
+    Custom(
+        waves::Effects,
+        waves::Monitor,
+        Box<[waves::Point; 126]>,
+        std::sync::mpsc::Receiver<()>,
+    ),
     ReadStrip,
     Strip(Pic),
 }
@@ -374,6 +383,8 @@ pub(super) enum Output {
 #[derive(Default)]
 pub(super) struct Studio {
     data: Workspace,
+    monitor: waves::Monitor,
+    hits: Vec<(usize, f64)>,
     loaded: bool,
     tab: usize,
     sub: usize,
@@ -455,6 +466,7 @@ impl Studio {
             _ => Err("Обмен прервался"),
         };
         self.pending = None;
+        self.monitor = Default::default();
         self.stream = None;
         self.problem = res.is_err();
         self.message = match res {

@@ -2,6 +2,7 @@ use super::*;
 mod layout;
 mod radio;
 mod studio;
+mod waves;
 
 #[derive(Default)]
 pub(super) struct Panel {

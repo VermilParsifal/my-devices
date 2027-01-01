@@ -156,6 +156,54 @@ fn strip_tint(l: Light, i: usize, now: f32) -> Color32 {
     };
     c.gamma_multiply(level * l.bright as f32 / 4.)
 }
+fn geometry(mut key: impl FnMut(u8, f32, f32, f32, f32)) {
+    for (row, keys) in ROWS.iter().enumerate() {
+        let mut x = 0.3;
+        for (col, &h) in keys.iter().enumerate() {
+            if row == 0 {
+                x = match col {
+                    1 => 2.3,
+                    5 => 6.8,
+                    9 => 11.3,
+                    13 => 15.7,
+                    16 => 19.,
+                    _ => x,
+                }
+            } else if matches!((row, col), (1, 14) | (2, 14) | (5, 8)) {
+                x = 15.7
+            } else if row == 4 && col == 12 {
+                x = 16.7
+            } else if matches!((row, col), (1, 17) | (2, 17) | (3, 13) | (4, 13) | (5, 11)) {
+                x = 19.
+            }
+            let size = match h {
+                42 | 98 => 2.,
+                43 | 49 => 1.5,
+                57 => 1.75,
+                40 => 2.25,
+                225 => 2.25,
+                229 => 2.75,
+                44 => 6.25,
+                224..=228 | 230 | 155 | 156 => 1.25,
+                150 | 151 => 0.93,
+                152..=154 => 0.56,
+                _ => 1.,
+            };
+            let y = 0.25 + row as f32 + if row > 0 { 0.2 } else { 0. };
+            key(h, x, y, size, if matches!(h, 87 | 88) { 2. } else { 1. });
+            x += size;
+        }
+    }
+}
+fn centers() -> [waves::Point; 126] {
+    let mut points = [[0.; 2]; 126];
+    geometry(|h, x, y, w, t| {
+        if !matches!(h, 152..=154) {
+            points[waves::pixel(h)] = [x + w / 2., y + t / 2.]
+        }
+    });
+    points
+}
 impl Studio {
     pub(super) fn board(&mut self, ui: &mut Ui) {
         let paint = self.tab == 0 && matches!(self.sub, 1 | 3);
@@ -239,148 +287,252 @@ impl Studio {
                 ui.painter().rect_filled(led, 2, color);
             }
         }
-        for (row, keys) in ROWS.iter().enumerate() {
-            let mut x = 0.3;
-            for (col, &h) in keys.iter().enumerate() {
-                if row == 0 {
-                    x = match col {
-                        1 => 2.3,
-                        5 => 6.8,
-                        9 => 11.3,
-                        13 => 15.7,
-                        16 => 19.,
-                        _ => x,
-                    }
-                } else if matches!((row, col), (1, 14) | (2, 14) | (5, 8)) {
-                    x = 15.7
-                } else if row == 4 && col == 12 {
-                    x = 16.7
-                } else if matches!((row, col), (1, 17) | (2, 17) | (3, 13) | (4, 13) | (5, 11)) {
-                    x = 19.
-                }
-                let size = match h {
-                    42 | 98 => 2.,
-                    43 | 49 => 1.5,
-                    57 => 1.75,
-                    40 => 2.25,
-                    225 => 2.25,
-                    229 => 2.75,
-                    44 => 6.25,
-                    224..=228 | 230 | 155 | 156 => 1.25,
-                    150 | 151 => 0.93,
-                    152..=154 => 0.56,
-                    _ => 1.,
-                };
-                let y = 0.25 + row as f32 + if row > 0 { 0.2 } else { 0. };
-                let rect = Rect::from_min_size(
-                    origin + vec2(x, y) * unit,
-                    vec2(size, if matches!(h, 87 | 88) { 2. } else { 1. }) * unit,
-                )
+        let custom = self.tab == 0 && self.sub == 4;
+        let colors = custom.then(|| {
+            if let Some(frame) = self.monitor.lock().ok().and_then(|v| *v) {
+                return frame;
+            }
+            self.hits
+                .retain(|&(_, t)| now - t <= self.data.waves.lifetime() as f64);
+            self.data.waves.render(&centers(), now, &self.hits)
+        });
+        geometry(|h, x, y, size, height| {
+            let rect = Rect::from_min_size(origin + vec2(x, y) * unit, vec2(size, height) * unit)
                 .shrink((unit * 0.05).max(1.));
-                let idx = index(h);
-                let resp = ui.interact(
-                    rect,
-                    ui.scope_id().with(("key", h)),
-                    Sense::click_and_drag(),
-                );
-                if resp.clicked()
-                    || paint
-                        && ui.rect_contains_pointer(rect)
-                        && ui.input(|i| i.pointer.primary_down())
-                {
-                    self.selected = h;
-                    self.preview = Some((h, now));
-                    if paint && self.sub == 1 {
-                        if self.pipette {
-                            self.brush = self.data.pics[self.slot][idx];
-                            self.pipette = false;
-                        } else {
-                            self.data.pics[self.slot][idx] = self.brush
-                        }
+            let idx = index(h);
+            let resp = ui.interact(
+                rect,
+                ui.scope_id().with(("key", h)),
+                Sense::click_and_drag(),
+            );
+            if resp.clicked()
+                || paint && ui.rect_contains_pointer(rect) && ui.input(|i| i.pointer.primary_down())
+            {
+                self.selected = h;
+                self.preview = Some((h, now));
+                if custom && !matches!(h, 152..=154) {
+                    self.hits.push((waves::pixel(h), now));
+                }
+                if paint && self.sub == 1 {
+                    if self.pipette {
+                        self.brush = self.data.pics[self.slot][idx];
+                        self.pipette = false;
+                    } else {
+                        self.data.pics[self.slot][idx] = self.brush
                     }
                 }
-                if paint && self.sub == 1 && resp.secondary_clicked() {
-                    self.data.pics[self.slot][idx] = [0; 3];
+            }
+            if paint && self.sub == 1 && resp.secondary_clicked() {
+                self.data.pics[self.slot][idx] = [0; 3];
+            }
+            let picture = if paint {
+                self.slot
+            } else {
+                light.option.min(4) as usize
+            };
+            let mut l = light;
+            if paint || l.mode == 13 {
+                l.rgb = self.data.pics[picture][idx];
+                l.mode = 13;
+                l.rainbow = false;
+            }
+            let mut c = tint(l, x / 22., y / 6., now as f32);
+            if matches!(l.mode, 8 | 19) {
+                let active = self.preview.is_some_and(|(v, t)| v == h && now - t < 0.55);
+                if active == (l.mode == 19) {
+                    c = OUTLINE
                 }
-                let picture = if paint {
-                    self.slot
-                } else {
-                    light.option.min(4) as usize
-                };
-                let mut l = light;
-                if paint || l.mode == 13 {
-                    l.rgb = self.data.pics[picture][idx];
-                    l.mode = 13;
-                    l.rainbow = false;
-                }
-                let mut c = tint(l, x / 22., y / 6., now as f32);
-                if matches!(l.mode, 8 | 19) {
-                    let active = self.preview.is_some_and(|(v, t)| v == h && now - t < 0.55);
-                    if active == (l.mode == 19) {
-                        c = OUTLINE
-                    }
-                }
-                let chosen = self.tab == 1 && self.selected == h;
-                let v = self.maps[self.layer as usize].get(idx).copied();
-                let changed = self.tab == 1 && v.is_some_and(|v| v != standard(self.layer, idx));
-                let disabled = self.tab == 1 && v == Some([0; 4]) && changed;
-                let fill = if chosen {
-                    SUN
-                } else if disabled {
-                    Color32::BLACK
-                } else if self.tab == 1 && h == 155 {
-                    OUTLINE
-                } else if resp.hovered() {
-                    OUTLINE
-                } else if self.tab != 0 {
+            }
+            let chosen = self.tab == 1 && self.selected == h;
+            let v = self.maps[self.layer as usize].get(idx).copied();
+            let changed = self.tab == 1 && v.is_some_and(|v| v != standard(self.layer, idx));
+            let disabled = self.tab == 1 && v == Some([0; 4]) && changed;
+            let fill = if let Some(frame) = &colors {
+                if matches!(h, 152..=154) {
                     SURFACE
-                } else if paint || l.mode == 13 {
-                    c
                 } else {
-                    SURFACE
-                };
-                let fg = if chosen
-                    || (self.tab == 0 && (paint || l.mode == 13) && fill.intensity() > 0.55)
-                {
-                    BACKGROUND
-                } else if self.tab != 0 && !changed || self.tab == 0 && (paint || l.mode == 13) {
-                    TEXT
-                } else if changed {
-                    SUN
-                } else if c.intensity() < 0.19 {
-                    MUTED
-                } else {
-                    c
-                };
-                ui.painter().rect(
-                    rect,
-                    if h == 153 { 25 } else { 4 },
-                    fill,
-                    Stroke::new(0.8, if changed { SUN } else { OUTLINE }),
-                    StrokeKind::Inside,
-                );
-                let name = if disabled {
-                    format!("×{}", label(h))
-                } else {
-                    label(h)
-                };
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    &name,
-                    FontId::proportional(
-                        (rect.width() * 1.46 / name.chars().count() as f32)
-                            .min(unit * 0.35)
-                            .clamp(6., 15.),
-                    ),
-                    fg,
-                );
-                if let Some(v) = v.filter(|_| self.tab == 1) {
-                    resp.on_hover_text(display(v));
+                    let [r, g, b] = frame[waves::pixel(h)];
+                    Color32::from_rgb(r, g, b)
                 }
-                x += size;
+            } else if chosen {
+                SUN
+            } else if disabled {
+                Color32::BLACK
+            } else if self.tab == 1 && h == 155 {
+                OUTLINE
+            } else if resp.hovered() {
+                OUTLINE
+            } else if self.tab != 0 {
+                SURFACE
+            } else if paint || l.mode == 13 {
+                c
+            } else {
+                SURFACE
+            };
+            let fg = if chosen
+                || (self.tab == 0 && (custom || paint || l.mode == 13) && fill.intensity() > 0.55)
+            {
+                BACKGROUND
+            } else if self.tab != 0 && !changed
+                || self.tab == 0 && (custom || paint || l.mode == 13)
+            {
+                TEXT
+            } else if changed {
+                SUN
+            } else if c.intensity() < 0.19 {
+                MUTED
+            } else {
+                c
+            };
+            ui.painter().rect(
+                rect,
+                if h == 153 { 25 } else { 4 },
+                fill,
+                Stroke::new(0.8, if changed { SUN } else { OUTLINE }),
+                StrokeKind::Inside,
+            );
+            let name = if disabled {
+                format!("×{}", label(h))
+            } else {
+                label(h)
+            };
+            ui.painter().text(
+                rect.center(),
+                Align2::CENTER_CENTER,
+                &name,
+                FontId::proportional(
+                    (rect.width() * 1.46 / name.chars().count() as f32)
+                        .min(unit * 0.35)
+                        .clamp(6., 15.),
+                ),
+                fg,
+            );
+            if let Some(v) = v.filter(|_| self.tab == 1) {
+                resp.on_hover_text(display(v));
+            }
+        });
+    }
+
+    fn custom_lighting(&mut self, ui: &mut Ui) {
+        self.split(ui, Self::effect_controls, Self::effect_preview);
+    }
+    fn effect_controls(s: &mut Self, ui: &mut Ui) {
+        use waves::Kind;
+        ui.heading("Эффект с ПК");
+        let fx = &mut s.data.waves;
+        for (kind, name) in [
+            (Kind::Breath, "Дыхание · палитра"),
+            (Kind::Ripple, "Круги на воде"),
+            (Kind::Shadow, "Тень 2"),
+        ] {
+            if ui.radio_value(&mut fx.kind, kind, name).changed() {
+                s.hits.clear();
             }
         }
+        ui.separator();
+        if fx.kind == Kind::Breath {
+            ui.label("Цвета по порядку");
+            let mut remove = None;
+            let removable = fx.palette.len() > 2;
+            egui::Grid::new("breath-colors")
+                .num_columns(6)
+                .show(ui, |ui| {
+                    for (i, c) in fx.palette.iter_mut().enumerate() {
+                        ui.push_id(i, |ui| {
+                            ui.color_edit_button_srgb(c);
+                        });
+                        if ui
+                            .add_enabled(removable, egui::Button::new("×"))
+                            .on_hover_text("Удалить цвет")
+                            .clicked()
+                        {
+                            remove = Some(i);
+                        }
+                        if i % 3 == 2 {
+                            ui.end_row();
+                        }
+                    }
+                });
+            if let Some(i) = remove {
+                fx.palette.remove(i);
+            }
+            if ui
+                .add_enabled(fx.palette.len() < 12, egui::Button::new("+ Цвет"))
+                .clicked()
+            {
+                fx.palette.push([255; 3]);
+            }
+            ui.label("Вдох и выдох на один цвет");
+            let mut secs = fx.period as f32 / 10.;
+            ui.add(
+                egui::Slider::new(&mut secs, 1.2..=10.)
+                    .step_by(0.1)
+                    .suffix(" с"),
+            );
+            fx.period = (secs * 10.).round() as u8;
+        } else {
+            let ripple = fx.kind == Kind::Ripple;
+            let v = if ripple {
+                &mut fx.ripple
+            } else {
+                &mut fx.shadow
+            };
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut v.dark, "Без фона");
+                ui.add_enabled_ui(!v.dark, |ui| {
+                    ui.color_edit_button_srgb(&mut v.background);
+                    ui.label("Фон");
+                });
+            });
+            ui.horizontal(|ui| {
+                ui.color_edit_button_srgb(&mut v.color);
+                ui.label(if ripple {
+                    "Цвет волны"
+                } else {
+                    "Цвет вспышки"
+                });
+            });
+            ui.checkbox(&mut v.full, "Вся клавиатура");
+            ui.add_enabled(
+                !v.full,
+                egui::Slider::new(&mut v.radius, 1..=15).text("Радиус"),
+            );
+            if ripple {
+                ui.label("Скорость волны");
+                ui.add(egui::Slider::new(&mut v.speed, 2..=16).suffix(" клавиш/с"));
+            } else {
+                ui.label("Нарастание");
+                ui.add(egui::Slider::new(&mut v.attack, 100..=3000).suffix(" мс"));
+                ui.label("Затухание");
+                ui.add(egui::Slider::new(&mut v.decay, 150..=6000).suffix(" мс"));
+            }
+        }
+        ui.separator();
+        if ui.button("Запустить на клавиатуре").clicked() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            s.save();
+            s.stream = Some(tx);
+            s.run(
+                ui,
+                Job::Custom(
+                    s.data.waves.clone(),
+                    s.monitor.clone(),
+                    Box::new(centers()),
+                    rx,
+                ),
+            );
+        }
+    }
+    fn effect_preview(s: &mut Self, ui: &mut Ui) {
+        use waves::Kind;
+        s.board(ui);
+        if s.data.waves.kind != Kind::Breath {
+            if s.stream.is_none() {
+                ui.label("Нажми на клавишу на схеме для предпросмотра.");
+            }
+            ui.weak("После запуска эффект реагирует на клавиши Windows со всех клавиатур. Fn и аппаратные команды могут быть недоступны. Ввод не сохраняется.");
+        }
+        ui.weak("Передача по 2,4 ГГц, без записи в память. Закрой SyncHUB. На клавиатуре анимация может идти ступенчато.");
     }
 
     fn split(
@@ -408,9 +560,15 @@ impl Studio {
     }
     pub(super) fn lighting(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            for (i, t) in ["Подсветка", "Редактор", "Боковая подсветка", "Галерея"]
-                .into_iter()
-                .enumerate()
+            for (i, t) in [
+                "Подсветка",
+                "Редактор",
+                "Боковая подсветка",
+                "Галерея",
+                "Свои эффекты",
+            ]
+            .into_iter()
+            .enumerate()
             {
                 tab(ui, &mut self.sub, i, t)
             }
@@ -419,6 +577,11 @@ impl Studio {
         if matches!(self.sub, 1 | 3) {
             self.deferred = None;
             self.gallery(ui);
+            return;
+        }
+        if self.sub == 4 {
+            self.deferred = None;
+            self.custom_lighting(ui);
             return;
         }
         let side = self.sub == 2;
@@ -445,6 +608,7 @@ impl Studio {
                         }
                     }
                 });
+                if !side && s.data.config.lights[0].mode==2 && ui.button("Несколько цветов…").clicked(){s.sub=4;s.data.waves.kind=waves::Kind::Breath;}
             },
             |s, ui| {
                 s.board(ui);
@@ -867,6 +1031,40 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
                     ui.colored_label(MUTED, "■ Системная Fn1");
                 });
             },
+        );
+    }
+}
+
+#[cfg(test)]
+mod wave_tests {
+    use super::*;
+    use waves::{Effects, Kind, pixel};
+    #[test]
+    fn physical_rings_and_fade() {
+        let p = centers();
+        let a = pixel(4);
+        let d = pixel(7);
+        assert_eq!(a, 64);
+        assert!((p[d][0] - p[a][0] - 2.).abs() < 1e-5);
+        let mut fx = Effects::default();
+        assert_eq!(fx.render(&p, 1.5, &[])[a], fx.palette[0]);
+        assert_eq!(fx.render(&p, 4.5, &[])[a], fx.palette[1]);
+        fx.kind = Kind::Ripple;
+        let hits = [(a, 0.)];
+        let f = fx.render(&p, 2. / 6., &hits);
+        assert_eq!(f[a], [0; 3]);
+        assert_eq!(f[d], fx.ripple.color);
+        fx.ripple.full = false;
+        fx.ripple.radius = 1;
+        assert_eq!(fx.render(&p, 2. / 6., &hits)[d], [0; 3]);
+        fx.kind = Kind::Shadow;
+        fx.shadow.dark = false;
+        assert_eq!(fx.render(&p, 0., &hits)[a], fx.shadow.background);
+        assert_eq!(fx.render(&p, 0.3, &hits)[d], fx.shadow.color);
+        assert_eq!(fx.render(&p, 1.5, &hits)[a], fx.shadow.background);
+        assert_eq!(
+            fx.render(&p, 0.3, &[(a, 0.), (pixel(44), 0.)])[pixel(44)],
+            fx.shadow.color
         );
     }
 }

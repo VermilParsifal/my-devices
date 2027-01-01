@@ -46,6 +46,7 @@ mod tests {
 }
 use super::super::studio::{Config, Job, Light, Output, Sequence, Timers, keyboard::safe_binding};
 use super::*;
+mod live;
 mod reactive;
 type Packet = [u8; 64];
 type Res<T> = Result<T, &'static str>;
@@ -259,6 +260,11 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
     let id = l.simple(143)?;
     if id[1..5] != 3057u32.to_le_bytes() || id[7..9] != [4, 1] {
         return Err("Для настройки требуется HTK3100UA v104.");
+    }
+    if let Job::Custom(fx, monitor, points, stop) = job {
+        drop(_guard);
+        live::play(&l, fx, monitor, *points, stop)?;
+        return Ok(Output::Saved);
     }
     if let Job::Stream(light, microphone, stop) = job {
         let old = l.simple(135)?;

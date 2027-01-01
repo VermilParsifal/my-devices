@@ -73,15 +73,18 @@ fn open() -> Option<File> {
 }
 
 fn request(file: &File, command: &[u8], reply: bool) -> Option<[u8; 64]> {
+    exchange(file, command, reply, 10, 15)
+}
+fn exchange(file: &File, command: &[u8], reply: bool, before: u64, after: u64) -> Option<[u8; 64]> {
     let mut packet = [0u8; 65];
     packet[1..=command.len()].copy_from_slice(command);
     let h = file.as_raw_handle();
-    thread::sleep(Duration::from_millis(10));
+    thread::sleep(Duration::from_millis(before));
     if unsafe { HidD_SetFeature(h, packet.as_ptr().cast(), 65) } == 0 {
         return None;
     }
     if reply {
-        thread::sleep(Duration::from_millis(15));
+        thread::sleep(Duration::from_millis(after));
         packet.fill(0);
         if unsafe { HidD_GetFeature(h, packet.as_mut_ptr().cast(), 65) } == 0 {
             return None;
