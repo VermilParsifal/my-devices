@@ -66,19 +66,19 @@ pub(super) fn bolt(ui: &mut Ui, size: f32) {
 
 impl Panel {
     pub(super) fn power(&self) -> Option<crate::battery::Power> {
-        let before = self.trend.connected_from();
-        Some(crate::battery::Power::Level(crate::battery::Battery {
-            percent: before.or(self.level())?,
-            charging: before.is_some(),
+        use crate::battery::{Battery, Power};
+        if self.trend.connected_from().is_some() {
+            return Some(Power::ChargingWithoutLevel);
+        }
+        // Hold the last reading while confirming the jump. Never flash 100%.
+        Some(Power::Level(Battery {
+            percent: self.trend.before.or(self.sample.level)?,
+            charging: false,
         }))
     }
 
-    pub(super) fn level(&self) -> Option<u8> {
-        self.sample.level
-    }
-
     pub(super) fn presence(&self, receiver: Presence) -> Presence {
-        if matches!(receiver, Presence::Receiver) && self.level().is_some() {
+        if matches!(receiver, Presence::Receiver) && self.sample.level.is_some() {
             Presence::Connected
         } else {
             receiver
@@ -102,7 +102,7 @@ impl Panel {
         };
         use crate::mouse::Link;
         let state = match self.power() {
-            Some(crate::battery::Power::Level(b)) => Link::Active(b),
+            Some(power) => Link::Active(power),
             _ if matches!(self.receiver, Presence::Receiver) => Link::Receiver,
             _ => Link::Absent,
         };
@@ -142,10 +142,10 @@ impl Panel {
     }
 
     pub(super) fn show(&mut self, ui: &mut Ui) -> bool {
-        let text = match (self.trend.connected_from(), self.level()) {
-            (Some(v), _) => format!("Вероятно, заряжается · было {v}%"),
-            (_, Some(100)) => "100% или питание".into(),
-            (_, Some(v)) => format!("{v}%"),
+        use crate::battery::Power;
+        let text = match self.power() {
+            Some(Power::ChargingWithoutLevel) => "Заряжается".into(),
+            Some(Power::Level(b)) => format!("{}%", b.percent),
             _ if self.sample.receiver.is_empty() => "Нет приёмника".into(),
             _ => "Нет связи".into(),
         };
@@ -161,28 +161,34 @@ mod tests {
     #[test]
     fn jump_needs_three_samples_and_unplug_restores_live_charge() {
         let mut p = Panel::default();
-        for (level, before) in [
-            (100, None),
-            (88, None),
-            (100, None),
-            (88, None),
-            (100, None),
-            (100, None),
-            (100, Some(88)),
-            (100, Some(88)),
-            (89, None),
+        use crate::battery::{Battery, Power};
+        let live = |percent| {
+            Power::Level(Battery {
+                percent,
+                charging: false,
+            })
+        };
+        let charging = Power::ChargingWithoutLevel;
+        for (level, expected) in [
+            (100, live(100)),
+            (63, live(63)),
+            (100, live(63)),
+            (63, live(63)),
+            (100, live(63)),
+            (100, live(63)),
+            (100, charging),
+            (100, charging),
+            (82, live(82)),
+            (81, live(81)),
+            (56, live(56)),
+            (100, live(56)),
+            (100, live(56)),
+            (100, charging),
         ] {
             let mut sample = radio::Sample::default();
             sample.level = Some(level);
             p.accept(sample);
-            assert_eq!(p.trend.connected_from(), before);
-            assert_eq!(
-                p.power(),
-                Some(crate::battery::Power::Level(crate::battery::Battery {
-                    percent: before.unwrap_or(level),
-                    charging: before.is_some(),
-                }))
-            );
+            assert_eq!(p.power(), Some(expected));
         }
         p.accept(Default::default());
         assert!(p.power().is_none());

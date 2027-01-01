@@ -949,12 +949,6 @@ fn device_card(
                     if matches!(device.kind, Kind::Gamepad) {
                         return gamepad::charge_label(b.percent, b.charging);
                     }
-                    if matches!(device.kind, Kind::Keyboard) && b.charging {
-                        return format!("Возможно, зарядка · было {}%", b.percent);
-                    }
-                    if matches!(device.kind, Kind::Keyboard) && b.percent == 100 {
-                        return "100% или внешнее питание".to_owned();
-                    }
                     format!(
                         "Заряд {}%{}",
                         b.percent,
@@ -1333,7 +1327,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         (
             Item::Keyboard,
             "Клавиатура",
-            "Заряд Skyfall. Молния показывает вероятную зарядку, рядом заряд до подключения. Клик открывает клавиатуру.",
+            "Заряд Skyfall. Молния показывает вероятную зарядку. Во время зарядки процент недоступен. Клик открывает клавиатуру.",
         ),
         (
             Item::Headset,

@@ -117,7 +117,7 @@ impl Strip {
         pad: PadState,
         headset: bool,
         mouse: Link<Power>,
-        keyboard: Link<Battery>,
+        keyboard: Link<Power>,
         camera: i32,
         icons: Icons,
     ) -> Self {
@@ -229,10 +229,10 @@ impl Strip {
 }
 
 // The dashboard already reads Skyfall. The tray timer only copies its latest state.
-pub(crate) static SKYFALL: std::sync::Mutex<Link<Battery>> = std::sync::Mutex::new(Link::Absent);
+pub(crate) static SKYFALL: std::sync::Mutex<Link<Power>> = std::sync::Mutex::new(Link::Absent);
 
 thread_local! {
-    static KEYBOARD: Cell<Link<Battery>> = const { Cell::new(Link::Absent) };
+    static KEYBOARD: Cell<Link<Power>> = const { Cell::new(Link::Absent) };
     static ICONS: Cell<Icons> = const { Cell::new(Icons::ALL) };
     static SUN_LEVEL:Cell<u32>=const{Cell::new(50)};
     static CAMERA:Cell<i32>=const{Cell::new(0)};
@@ -250,7 +250,7 @@ thread_local! {
 pub struct Panel {
     pub icons: Icons,
     mouse: Link<Power>,
-    keyboard: Link<Battery>,
+    keyboard: Link<Power>,
     hwnd: HWND,
     sample: PadState,
     headset: Option<Battery>,
@@ -269,7 +269,7 @@ impl Panel {
             self.update(self.sample);
         }
     }
-    pub fn update_keyboard(&mut self, level: Link<Battery>) {
+    pub fn update_keyboard(&mut self, level: Link<Power>) {
         if self.keyboard != level {
             self.keyboard = level;
             self.update(self.sample);
@@ -491,11 +491,8 @@ impl Panel {
             }
             if strip.keyboard.is_some() {
                 let status = match self.keyboard {
-                    Link::Active(b) if b.charging => {
-                        format!("вероятно, зарядка · было {}%", b.percent)
-                    }
-                    Link::Active(b) if b.percent == 100 => "100% или внешнее питание".into(),
-                    Link::Active(b) => label(Some(b)),
+                    Link::Active(Power::ChargingWithoutLevel) => "Заряжается".into(),
+                    Link::Active(Power::Level(b)) => label(Some(b)),
                     _ => "виден приёмник".into(),
                 };
                 parts.push(format!("Skyfall {status}"));
@@ -913,7 +910,10 @@ fn paint(hwnd: HWND) {
                     ICON,
                     glyph,
                 ),
-                Link::Active(b) => device(
+                Link::Active(Power::ChargingWithoutLevel) => {
+                    device(left, glyph, ICON, true, ICON, "")
+                }
+                Link::Active(Power::Level(b)) => device(
                     left,
                     glyph,
                     ICON,
@@ -1264,10 +1264,7 @@ fn mouse_sleep_wake_and_removal() {
 }
 #[test]
 fn skyfall_sleep_wake_and_unplug_move_volume_zone() {
-    let awake = Link::Active(Battery {
-        percent: 88,
-        charging: true,
-    });
+    let awake = Link::Active(Power::ChargingWithoutLevel);
     for (keyboard, size) in [
         (Link::Receiver, CONTROL_WIDTH),
         (awake, BATTERY_WIDTH),
@@ -1306,10 +1303,10 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
             test_pad(),
             true,
             Link::Active(Power::ChargingWithoutLevel),
-            Link::Active(Battery {
+            Link::Active(Power::Level(Battery {
                 percent: 88,
                 charging: false,
-            }),
+            })),
             1,
             icons,
         );
