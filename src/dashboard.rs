@@ -19,6 +19,7 @@ mod fifine;
 mod headphones;
 mod kiyo;
 mod models;
+mod msi;
 mod redmi;
 mod pulsar;
 mod skyfall;
@@ -277,6 +278,8 @@ impl Dashboard {
             self.device_section(ui, 7..DEVICES.len(), "Комплектующие", false);
         } else if section == Computer::Other {
             redmi::card(ui, self.redmi.read());
+            ui.add_space(GUTTER);
+            msi::card(ui);
         } else {
             ui.colored_label(MUTED, "Раздел в разработке");
         }
@@ -1418,7 +1421,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
     let note = if count == 0 {
         "Все значки на плашке скрыты".into()
     } else {
-        format!("Выбрано значков на плашке · {count} из 8")
+        format!("Выбрано значков на плашке · {count} из 9")
     };
     p.text(
         r.min + vec2(36., 21.),
@@ -1453,8 +1456,13 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
     let items = [
         (
             Item::Gamepad,
-            "Геймпад",
+            "8BitDo",
             "Заряд и настройки 8BitDo. На доке остаётся значок без процентов.",
+        ),
+        (
+            Item::Msi,
+            "MSI",
+            "FORCE GC30 V2. Значок виден в течение минуты после ввода.",
         ),
         (
             Item::Mouse,
@@ -1492,10 +1500,8 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
             "Колесо меняет яркость мониторов, клик переключает 0% и 100%.",
         ),
     ];
-    let columns = if ui.available_width() >= 960. {
-        8
-    } else if ui.available_width() >= 500. {
-        4
+    let columns = if ui.available_width() >= 1050. {
+        9
     } else {
         3
     };

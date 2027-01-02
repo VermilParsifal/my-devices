@@ -40,7 +40,7 @@ impl Pulse {
     }
 }
 
-fn read(index: u32) -> Option<RawState> {
+pub(crate) fn read(index: u32) -> Option<RawState> {
     let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
     if unsafe { XInputGetState(index, &mut state) } != 0 {
         return None;

@@ -1,22 +1,7 @@
 use super::*;
 const RED: Color32 = Color32::from_rgb(255, 134, 131);
 pub(super) fn artwork(ui: &mut Ui, name: &'static str, bytes: &'static [u8]) -> (Pos2, f32) {
-    let id = egui::Id::unique(("device-art", name));
-    let texture = ui
-        .ctx()
-        .data_mut(|d| d.get_temp::<egui::TextureHandle>(id))
-        .unwrap_or_else(|| {
-            let img = image::load_from_memory(bytes)
-                .expect("embedded device PNG")
-                .into_rgba8();
-            let pixels = egui::ColorImage::from_rgba_unmultiplied(
-                [img.width() as usize, img.height() as usize],
-                img.as_raw(),
-            );
-            let tex = ui.ctx().load_texture(name, pixels, Default::default());
-            ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
-            tex
-        });
+    let texture = device_texture(ui, name, bytes);
     let w = ui.available_width();
     let scale = (w / 480.).min(1.08);
     let resolution = texture.resolution_vec2();
@@ -30,6 +15,27 @@ pub(super) fn artwork(ui: &mut Ui, name: &'static str, bytes: &'static [u8]) -> 
         Color32::WHITE,
     );
     (rect.min, scale)
+}
+pub(super) fn device_texture(
+    ui: &Ui,
+    name: &'static str,
+    bytes: &'static [u8],
+) -> egui::TextureHandle {
+    let id = egui::Id::unique(("device-art", name));
+    ui.ctx()
+        .data_mut(|d| d.get_temp::<egui::TextureHandle>(id))
+        .unwrap_or_else(|| {
+            let img = image::load_from_memory(bytes)
+                .expect("embedded device PNG")
+                .into_rgba8();
+            let pixels = egui::ColorImage::from_rgba_unmultiplied(
+                [img.width() as usize, img.height() as usize],
+                img.as_raw(),
+            );
+            let tex = ui.ctx().load_texture(name, pixels, Default::default());
+            ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+            tex
+        })
 }
 fn level(peak: f32) -> f32 {
     ((20. * peak.max(0.000001).log10() + 60.) / 60.).clamp(0., 1.)

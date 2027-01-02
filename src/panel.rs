@@ -32,6 +32,7 @@ pub enum Item {
     Tray = 6,
     Keyboard = 7,
     Redmi = 8,
+    Msi = 9,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,14 +45,24 @@ impl Default for Icons {
 }
 
 impl Icons {
-    const ALL: Self = Self(0x1ff);
+    const ALL: Self = Self(0x3ff);
     pub fn decode(value: &str) -> Self {
         match value.trim() {
             "0" => Self(0),
             "1" => Self::ALL,
             s => {
-                if let Some(bits) = s.strip_prefix("icons3=").and_then(|v| v.parse().ok()) {
+                if let Some(bits) = s.strip_prefix("icons4=").and_then(|v| v.parse().ok()) {
                     return Self::from_bits(bits);
+                }
+                if let Some(bits) = s
+                    .strip_prefix("icons3=")
+                    .and_then(|v| v.parse::<usize>().ok())
+                {
+                    let mut icons = Self::from_bits(bits & 511);
+                    if icons.any_panel() {
+                        icons.toggle(Item::Msi);
+                    }
+                    return icons;
                 }
                 let mut icons = if let Some(v) =
                     s.strip_prefix("icons2=").and_then(|v| v.parse::<u8>().ok())
@@ -69,13 +80,14 @@ impl Icons {
                 };
                 if icons.any_panel() {
                     icons.toggle(Item::Redmi);
+                    icons.toggle(Item::Msi);
                 }
                 icons
             }
         }
     }
     pub fn encode(self) -> String {
-        format!("icons3={}\n", self.0)
+        format!("icons4={}\n", self.0)
     }
     pub fn from_bits(bits: usize) -> Self {
         Self(bits as u16 & Self::ALL.0)
@@ -153,6 +165,7 @@ impl Audio {
 }
 
 struct Strip {
+    msi: Option<i32>,
     pad: PadState,
     mouse: Option<i32>,
     mouse_active: bool,
@@ -189,7 +202,8 @@ impl Strip {
             Link::Absent
         };
         let headset = headset && icons.has(Item::Headset);
-        let mouse_left = Self::pad_width(pad);
+        let msi = (MSI.get() && icons.has(Item::Msi)).then_some(Self::pad_width(pad));
+        let mouse_left = Self::pad_width(pad) + i32::from(msi.is_some()) * CONTROL_WIDTH;
         let keyboard_left = mouse_left
             + match mouse {
                 Link::Absent => 0,
@@ -219,6 +233,7 @@ impl Strip {
         };
         Self {
             pad,
+            msi,
             mouse: (mouse != Link::Absent).then_some(mouse_left),
             mouse_active: matches!(mouse, Link::Active(_)),
             keyboard: (keyboard_width > 0).then_some(keyboard_left),
@@ -300,6 +315,7 @@ impl Strip {
 pub(crate) static SKYFALL: std::sync::Mutex<Link<Power>> = std::sync::Mutex::new(Link::Absent);
 
 thread_local! {
+    static MSI: Cell<bool> = const {Cell::new(false)};
     static KEYBOARD: Cell<Link<Power>> = const { Cell::new(Link::Absent) };
     static ICONS: Cell<Icons> = const { Cell::new(Icons::ALL) };
     static SUN_LEVEL:Cell<u32>=const{Cell::new(50)};
@@ -534,6 +550,11 @@ impl Panel {
         }
     }
 
+    pub fn update_msi(&mut self, active: bool) {
+        if MSI.replace(active) != active {
+            self.update(self.sample);
+        }
+    }
     pub fn update_audio(&mut self, state: crate::redmi::State) {
         let audio = Audio::from(state);
         if !audio.connected && AUDIO.get().connected {
@@ -570,6 +591,9 @@ impl Panel {
                 PadState::Absent => (),
                 PadState::Receiver => parts.push("8BitDo · На док-станции".into()),
                 PadState::Connected(b) => parts.push(format!("8BitDo {}", label(b))),
+            }
+            if strip.msi.is_some() {
+                parts.push("MSI FORCE GC30 V2 · Недавний ввод".into());
             }
             if strip.mouse.is_some() {
                 let status = match self.mouse {
@@ -766,6 +790,7 @@ enum PanelIcon {
     Sun,
     Left,
     Right,
+    Msi = 8, // indices 6 and 7 cache muted earbuds
 }
 
 fn bud_pixels(size: u32, right: bool, muted: bool) -> image::RgbaImage {
@@ -785,6 +810,29 @@ fn bud_pixels(size: u32, right: bool, muted: bool) -> image::RgbaImage {
             PANEL_BG
         }
         .to_le_bytes();
+        image::Rgba([b, g, r, 255])
+    });
+    image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
+}
+
+fn msi_pixels(size: u32) -> image::RgbaImage {
+    let pixels = image::RgbaImage::from_fn(160, 160, |x, y| {
+        let x = (x as f32 + 0.5) / 8. - 10.;
+        let y = (y as f32 + 0.5) / 8.;
+        let a = x.abs();
+        let grip = (a - 5. - 0.31 * (y - 8.)).hypot(y - y.clamp(8., 14.));
+        let body = grip < 2.55 || (y >= 5. && y <= 12. && a < 5.2);
+        let cross = ((x + 2.6).abs() < 0.52 && (y - 11.).abs() < 1.6)
+            || ((x + 2.6).abs() < 1.6 && (y - 11.).abs() < 0.52);
+        let buttons = ((x - 5.).abs() - 1.1).hypot(y - 8.) < 0.65
+            || (x - 5.).hypot((y - 8.).abs() - 1.15) < 0.65;
+        let sticks = (x + 5.).hypot(y - 8.) < 1.45 || (x - 2.6).hypot(y - 11.) < 1.45;
+        let color = if body && !sticks && !buttons && !cross {
+            ICON
+        } else {
+            PANEL_BG
+        };
+        let [r, g, b, _] = color.to_le_bytes();
         image::Rgba([b, g, r, 255])
     });
     image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
@@ -815,7 +863,7 @@ fn sun_pixels(size: u32, level: u32) -> image::RgbaImage {
 
 fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size: i32) {
     thread_local! {
-        static CACHE: std::cell::RefCell<[image::RgbaImage;8]> = Default::default();
+        static CACHE: std::cell::RefCell<[image::RgbaImage;9]> = Default::default();
         static CACHED_SUN: Cell<u32> = const { Cell::new(101) };
     }
     let size = size.min(width).min(height);
@@ -832,6 +880,7 @@ fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size:
                 PanelIcon::Left | PanelIcon::Right => {
                     bud_pixels(size as u32, matches!(kind, PanelIcon::Right), muted)
                 }
+                PanelIcon::Msi => msi_pixels(size as u32),
                 PanelIcon::Sun => sun_pixels(size as u32, level),
                 PanelIcon::Dock => dock_pixels(size as u32),
                 PanelIcon::Kiyo => kiyo_pixels(size as u32, false),
@@ -1020,6 +1069,16 @@ fn paint(hwnd: HWND) {
                 "\u{e7fc}",
             );
         }
+        if let Some(left) = strip.msi {
+            draw_icon(
+                dc,
+                PanelIcon::Msi,
+                px(left),
+                px(left + CONTROL_WIDTH) - px(left),
+                r.bottom,
+                px(24),
+            );
+        }
         let [volume, brightness, redmi_volume] = LEVELS.get();
         if let (Some(left), Link::Receiver) = (strip.mouse, MOUSE.get()) {
             draw(
@@ -1172,8 +1231,9 @@ fn paint(hwnd: HWND) {
         }
         SetDCBrushColor(dc, 0x594837);
         for x in strip
-            .mouse
+            .msi
             .into_iter()
+            .chain(strip.mouse)
             .chain(strip.keyboard)
             .chain(strip.headset)
             .chain(strip.redmi)
@@ -1584,10 +1644,13 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
     assert_eq!(Icons::decode("1\n"), Icons::default());
     assert_eq!(Icons::decode("icons=127"), Icons::default());
     assert_eq!(Icons::decode("icons=64").bits(), 64);
-    assert_eq!(Icons::decode("icons=2").bits(), 386);
+    assert_eq!(Icons::decode("icons=2").bits(), 898);
     assert_eq!(Icons::decode("icons2=64").bits(), 64);
     assert_eq!(Icons::decode("icons2=255"), Icons::default());
-    for bits in 0..=511 {
+    assert_eq!(Icons::decode("icons3=64").bits(), 64);
+    assert_eq!(Icons::decode("icons3=511"), Icons::default());
+    for bits in 0..=1023 {
+        MSI.set(true);
         let icons = Icons::from_bits(bits);
         assert_eq!(Icons::decode(&icons.encode()), icons);
         let strip = Strip::layout(
@@ -1606,6 +1669,7 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
             let mut offset = 0;
             for (item, size, zone) in [
                 (Item::Gamepad, BATTERY_WIDTH, None),
+                (Item::Msi, CONTROL_WIDTH, None),
                 (Item::Mouse, BATTERY_WIDTH, None),
                 (Item::Keyboard, BATTERY_WIDTH, None),
                 (Item::Headset, BATTERY_WIDTH, Some(WheelTarget::Volume)),
@@ -1636,6 +1700,7 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
             }
             assert_eq!(offset, strip.width);
         }
+        MSI.set(false);
         let idle = Strip::layout(
             PadState::Absent,
             false,

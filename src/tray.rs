@@ -553,6 +553,9 @@ unsafe extern "system" fn window_proc(
         WM_TIMER if wparam == RECT_TIMER => {
             crate::encoder::update(window);
             with_state(|state| {
+                state
+                    .panel
+                    .update_msi(gamepad::msi_state() == gamepad::MsiState::Active);
                 state.panel.update_mouse(state.mouse.power());
                 let audio = state.redmi.as_ref().map(|w| w.read()).unwrap_or_default();
                 let address = audio.address.filter(|_| state.panel.icons.has(Item::Redmi));

@@ -9,6 +9,9 @@ mod gui;
 mod hid;
 mod lighting;
 mod motors;
+mod msi;
+pub use msi::{msi_state, MsiState, msi_input};
+pub use hid::RawState;
 mod nvidia;
 
 pub use bridge::{BridgePhase, SharedState};

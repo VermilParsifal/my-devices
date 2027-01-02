@@ -573,9 +573,16 @@ impl RawInputReader {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Source {
+    Ultimate,
+    Msi,
+    Other,
+}
+
 struct RawInputCtx {
     reader: Arc<RawInputReader>,
-    device_cache: HashMap<isize, bool>,
+    device_cache: HashMap<isize, Source>,
     scratch: Vec<u8>,
     logged_first_decoded: bool,
     logged_first_rejected: bool,
@@ -680,7 +687,7 @@ unsafe fn raw_device_name(hdev: HANDLE) -> Option<String> {
 
 /// Spawns a dedicated message-only (`HWND_MESSAGE`) window thread registered for
 /// background Raw Input (`RIDEV_INPUTSINK | RIDEV_DEVNOTIFY`, Generic Desktop / Gamepad 0x01:0x05),
-/// strictly filtered to VID 0x2DC8 / PID 0x6012.
+/// Only 2DC8:6012 enters the bridge. MSI reports update activity separately.
 pub fn spawn_raw_input_reader() -> Arc<RawInputReader> {
     let reader = Arc::new(RawInputReader {
         queue: RawInputQueue::new(),
@@ -790,7 +797,8 @@ unsafe extern "system" fn raw_wnd_proc(
 unsafe fn handle_device_change(ctx: &mut RawInputCtx, event: u32, hdev: HANDLE) {
     let key = hdev as isize;
     if event == GIDC_REMOVAL {
-        let was_target = ctx.device_cache.remove(&key).unwrap_or(false);
+        crate::msi::remove(key);
+        let was_target = ctx.device_cache.remove(&key) == Some(Source::Ultimate);
         if was_target {
             ctx.reader.device_removals.fetch_add(1, Ordering::Relaxed);
             crate::log_line(&format!("RawInput removal: 2DC8:6012 (hdev={key:#x})"));
@@ -816,7 +824,7 @@ unsafe fn handle_device_change(ctx: &mut RawInputCtx, event: u32, hdev: HANDLE) 
                     "RawInput arrival: {vid:04X}:{pid:04X} (hdev={key:#x} {name})"
                 ));
                 if pid == PRODUCT_ID_DINPUT as u32 {
-                    ctx.device_cache.insert(key, true);
+                    ctx.device_cache.insert(key, Source::Ultimate);
                 }
             }
         }
@@ -851,7 +859,7 @@ unsafe fn handle_raw_input(ctx: &mut RawInputCtx, hraw: HRAWINPUT) {
     }
 
     let hdev_key = ri.header.hDevice as isize;
-    let is_target = *ctx.device_cache.entry(hdev_key).or_insert_with(|| {
+    let source = *ctx.device_cache.entry(hdev_key).or_insert_with(|| {
         let mut rdi: RID_DEVICE_INFO = std::mem::zeroed();
         rdi.cbSize = size_of::<RID_DEVICE_INFO>() as u32;
         let mut rdi_sz = size_of::<RID_DEVICE_INFO>() as u32;
@@ -861,17 +869,28 @@ unsafe fn handle_raw_input(ctx: &mut RawInputCtx, hraw: HRAWINPUT) {
             &mut rdi as *mut _ as *mut c_void,
             &mut rdi_sz,
         );
-        rc != u32::MAX
-            && rdi.dwType == RIM_TYPEHID
-            && rdi.Anonymous.hid.dwVendorId == VENDOR_ID as u32
-            && rdi.Anonymous.hid.dwProductId == PRODUCT_ID_DINPUT as u32
+        if rc == u32::MAX || rdi.dwType != RIM_TYPEHID {
+            return Source::Other;
+        }
+        let h = rdi.Anonymous.hid;
+        match (h.dwVendorId as u16, h.dwProductId as u16) {
+            (VENDOR_ID, PRODUCT_ID_DINPUT) => Source::Ultimate,
+            (0x045e, 0x028e)
+                if raw_device_name(ri.header.hDevice)
+                    .is_some_and(|name| crate::msi::matches_receiver(&name)) =>
+            {
+                Source::Msi
+            }
+            _ => Source::Other,
+        }
     });
-    if !is_target {
-        return;
+    match source {
+        Source::Other => return,
+        Source::Ultimate => {
+            ctx.reader.wm_input_target.fetch_add(1, Ordering::Relaxed);
+        }
+        Source::Msi => {}
     }
-
-    ctx.reader.wm_input_target.fetch_add(1, Ordering::Relaxed);
-
     let dw_size = ri.data.hid.dwSizeHid as usize;
     let dw_count = ri.data.hid.dwCount as usize;
     if dw_size == 0 || dw_count == 0 {
@@ -887,6 +906,10 @@ unsafe fn handle_raw_input(ctx: &mut RawInputCtx, hraw: HRAWINPUT) {
 
     for i in 0..dw_count {
         let slice = std::slice::from_raw_parts(data_ptr.add(i * dw_size), dw_size);
+        if source == Source::Msi {
+            crate::msi::report(hdev_key, slice);
+            continue;
+        }
         if let Some(state) = decode_report(slice) {
             if !ctx.logged_first_decoded {
                 ctx.logged_first_decoded = true;
