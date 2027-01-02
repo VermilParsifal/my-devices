@@ -550,20 +550,13 @@ impl eframe::App for Dashboard {
         while let Ok(event) = self.events.try_recv() {
             match event {
                 Event::MouseSync => self.mouse.sync_default(),
-                Event::KeyboardSettings => {
-                    self.stop_mic_monitor();
+                Event::ShowDevices => {
+                    self.back_to_devices();
                     self.show(context);
-                    self.page = Page::Keyboard;
-                    self.keyboard.refresh();
                 }
                 Event::Gamepad => {
                     self.show(context);
                     self.open_gamepad();
-                }
-                Event::GamepadSettings => {
-                    self.show(context);
-                    self.open_gamepad();
-                    self.gamepad.select_settings();
                 }
                 Event::Shortcut(cmd) => self.gamepad.shortcut(cmd),
                 Event::Battery(sample) => self.battery = sample,
@@ -1462,7 +1455,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         (
             Item::Gamepad,
             "8BitDo",
-            "Заряд и настройки 8BitDo. На доке остаётся значок без процентов.",
+            "Заряд 8BitDo. На доке остаётся значок без процентов.",
         ),
         (
             Item::Mouse,
@@ -1472,7 +1465,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         (
             Item::Keyboard,
             "Клавиатура",
-            "Заряд Skyfall. Молния показывает вероятную зарядку. Во время зарядки процент недоступен. Клик открывает клавиатуру.",
+            "Заряд Skyfall. Молния показывает вероятную зарядку. Во время зарядки процент недоступен.",
         ),
         (
             Item::Headset,

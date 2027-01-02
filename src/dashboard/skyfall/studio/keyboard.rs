@@ -27,7 +27,9 @@ pub(in crate::dashboard::skyfall) fn safe_binding(v: Binding, base: Binding) -> 
         || matches!(v,[0,0,0,0]|[0,0|224..=227,4..=115|224..=231,0|4..=115|224..=231]|[1,0,240..=244,0]|[9,0..=2,0..=15,0])
 }
 fn display(v: Binding) -> String {
-    if v==[0,0,112,0] && crate::encoder::mic_enabled(){return "Мьют Fifine Q6T · F21".into()}
+    for &action in crate::functions::CATALOG {
+        if v==action.binding() && action.enabled(){return format!("{} · F{}",action.title(),action.f_number());}
+    }
     if let Some((t, _)) = MEDIA.iter().find(|(_, a)| *a == v) {
         return t.to_string();
     }
@@ -950,6 +952,12 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
                 if matches!(s.selected, 150 | 151 | 156) && s.layer < 3 {
                     ui.label("Можно переназначить. «Стандартная» вернёт штатную функцию.");
                 }
+                if s.selected==156 && s.layer<3 {
+                    let action=crate::functions::Action::ShowDevices;
+                    if ui.button(action.title()).on_hover_text("Назначить Fn2 на показ главной страницы из трея через F13").clicked(){
+                        s.confirm=Some(Job::Function(s.layer,pos as u8,action));
+                    }
+                }
                 if s.layer==0 && matches!(s.selected,150|151) {
                     let on=crate::encoder::mic_enabled();
                     if ui.small_button(if on{"Вернуть M1 и M2"}else{"M1 · Fifine / M2 · F22"}).clicked(){
@@ -1025,11 +1033,11 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
                     }
                     3 => {
                         egui::ComboBox::from_id_salt("sys")
-                            .selected_text(if s.media<MEDIA.len(){MEDIA[s.media].0}else{crate::functions::MICROPHONE[s.media-MEDIA.len()].1})
+                            .selected_text(if s.media<MEDIA.len(){MEDIA[s.media].0}else{crate::functions::CATALOG[s.media-MEDIA.len()].title()})
                             .show_ui(ui, |ui| {
-                                ui.label("My Devices · Микрофон");
-                                for (i,(_,title)) in crate::functions::MICROPHONE.iter().enumerate(){
-                                    ui.selectable_value(&mut s.media,MEDIA.len()+i,*title);
+                                ui.label("My Devices");
+                                for (i,action) in crate::functions::CATALOG.iter().enumerate(){
+                                    ui.selectable_value(&mut s.media,MEDIA.len()+i,action.title());
                                 }
                                 ui.separator();
                                 for (i, (t, _)) in MEDIA.iter().enumerate() {
@@ -1037,8 +1045,8 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
                                 }
                             });
                         if s.media>=MEDIA.len(){
-                            let (action,_)=crate::functions::MICROPHONE[s.media-MEDIA.len()];
-                            ui.label("F21 · Работает и в трее My Devices.");
+                            let action=crate::functions::CATALOG[s.media-MEDIA.len()];
+                            ui.label(format!("F{} · Работает и в трее My Devices.",action.f_number()));
                             if ui.button("Записать назначение").clicked(){
                                 s.confirm=Some(Job::Function(s.layer,pos as u8,action));
                             }

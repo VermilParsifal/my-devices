@@ -256,6 +256,11 @@ impl Strip {
             PadState::Connected(Some(_)) => BATTERY_WIDTH,
         }
     }
+    fn read_only(&self, x: i32, width: i32) -> bool {
+        (0..self.scaled(self.pad_left + Self::pad_width(self.pad), width)).contains(&x)
+            || self.keyboard_hit(x, width)
+    }
+    #[cfg(test)]
     fn pad_hit(&self, x: i32, width: i32) -> bool {
         matches!(self.pad, PadState::Connected(_))
             && (self.scaled(self.pad_left + i32::from(self.msi), width)
@@ -685,25 +690,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 GetClientRect(hwnd, &mut rect);
                 let x = lp as i16 as i32;
                 let strip = Strip::current();
+                if strip.read_only(x, rect.right) {
+                    return 0;
+                }
                 if strip.camera_hit(x, rect.right) {
                     if kiyo_toggle_cover() >= 0 {
                         CAMERA.set(kiyo_camera_status());
                         InvalidateRect(hwnd, null(), 0);
                     }
-                } else if strip.pad_hit(x, rect.right) {
-                    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-                    if !owner.is_null() {
-                        PostMessageW(owner, crate::tray::PAD_SETTINGS, 0, 0);
-                    }
                 } else if strip.mouse_hit(x, rect.right) {
                     let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                     if !owner.is_null() {
                         PostMessageW(owner, crate::tray::MOUSE_SYNC, 0, 0);
-                    }
-                } else if strip.keyboard_hit(x, rect.right) {
-                    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-                    if !owner.is_null() {
-                        PostMessageW(owner, crate::tray::KEYBOARD_SETTINGS, 0, 0);
                     }
                 } else if let Some(target) = strip.zone(x, rect.right) {
                     let message = match target {
@@ -719,6 +717,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             }
             WM_RBUTTONUP => {
+                let mut rect = zeroed();
+                GetClientRect(hwnd, &mut rect);
+                let x = lp as i16 as i32;
+                let strip = Strip::current();
+                if strip.read_only(x, rect.right) {
+                    return 0;
+                }
                 let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                 if !owner.is_null() {
                     PostMessageW(owner, crate::tray::CALLBACK, 0, msg as isize);
@@ -1496,8 +1501,13 @@ fn taskbar_hit_test() {
                 ),
                 0
             );
+            if i == 0 {
+                assert_eq!(
+                    PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE),
+                    0
+                );
+            }
             for (index, command) in [
-                (0, crate::tray::PAD_SETTINGS),
                 (1, crate::tray::SOUND_TOGGLE),
                 (2, crate::tray::MIC_TOGGLE),
                 (3, crate::tray::LIGHT_TOGGLE),
@@ -1509,6 +1519,24 @@ fn taskbar_hit_test() {
             }
         }
     }
+    panel.update_keyboard(Link::Active(Power::ChargingWithoutLevel));
+    panel.update_msi(true);
+    panel.refresh(null_mut());
+    let strip = Strip::current();
+    let rect = bounds(panel.hwnd).unwrap();
+    unsafe {
+        SetWindowLongPtrW(panel.hwnd, GWLP_USERDATA, panel.hwnd as isize);
+        for left in [0, strip.pad_left, strip.keyboard.unwrap()] {
+            let x = strip.scaled(left + 16, rect.right - rect.left);
+            for click in [WM_LBUTTONUP, WM_RBUTTONUP] {
+                SendMessageW(panel.hwnd, click, 0, x as isize);
+                let mut msg = zeroed();
+                assert_eq!(PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE), 0);
+            }
+        }
+    }
+    panel.update_msi(false);
+    panel.update_keyboard(Link::Absent);
     // The notification-area icon is independent of the taskbar strip.
     panel.icons = Icons::decode("0");
     panel.refresh(null_mut());
@@ -1698,6 +1726,10 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
                 }
                 let x = strip.scaled(offset + size / 2, width);
                 assert_eq!(strip.zone(x, width), zone);
+                assert_eq!(
+                    strip.read_only(x, width),
+                    matches!(item, Item::Msi | Item::Gamepad | Item::Keyboard)
+                );
                 assert_eq!(strip.pad_hit(x, width), matches!(item, Item::Gamepad));
                 assert_eq!(strip.keyboard_hit(x, width), matches!(item, Item::Keyboard));
                 assert_eq!(strip.mouse_hit(x, width), matches!(item, Item::Mouse));

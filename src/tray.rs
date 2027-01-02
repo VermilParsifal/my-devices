@@ -25,8 +25,6 @@ pub(crate) const REDMI_TOGGLE: u32 = WM_APP + 10;
 pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
 pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
 pub(crate) const MOUSE_SYNC: u32 = WM_APP + 7;
-pub(crate) const PAD_SETTINGS: u32 = WM_APP + 8;
-pub(crate) const KEYBOARD_SETTINGS: u32 = WM_APP + 9;
 use crate::headset::audio::Change;
 
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
@@ -58,10 +56,9 @@ const MENU_GAMEPAD: usize = 3;
 const PAD_BASE: usize = 10;
 
 pub enum Event {
-    KeyboardSettings,
+    ShowDevices,
     MouseSync,
     Gamepad,
-    GamepadSettings,
     Shortcut(Shortcut),
     Battery(Option<crate::battery::Battery>),
     Headset(Option<crate::battery::Battery>),
@@ -297,6 +294,16 @@ fn with_state<R>(action: impl FnOnce(&mut State) -> R) -> Option<R> {
 }
 
 impl State {
+    fn execute(&mut self, action: crate::functions::Action) {
+        match action {
+            crate::functions::Action::ShowDevices => self.notify(Event::ShowDevices),
+            crate::functions::Action::ToggleFifine => {
+                self.preview_mic = false;
+                let _ = self.mic.tx.send(crate::microphone::Action::Toggle);
+            }
+        }
+    }
+
     fn update_levels(&self) {
         let mut audio = [None; 2];
         for (speaker, preview, mute) in self.volume_rx.try_iter() {
@@ -472,20 +479,13 @@ unsafe extern "system" fn window_proc(
         WM_INPUT => {
             if let Some(action) = crate::encoder::input(lparam) {
                 with_state(|state| {
-                    state.preview_mic = false;
-                    action.run(&state.mic.tx);
+                    state.execute(action);
                 });
             }
             return unsafe { DefWindowProcW(window, message, wparam, lparam) };
         }
-        PAD_SETTINGS => {
-            with_state(|state| state.notify(Event::GamepadSettings));
-        }
         MOUSE_SYNC => {
             with_state(|state| state.notify(Event::MouseSync));
-        }
-        KEYBOARD_SETTINGS => {
-            with_state(|state| state.notify(Event::KeyboardSettings));
         }
         MIC_TOGGLE | SOUND_TOGGLE | REDMI_TOGGLE | LIGHT_TOGGLE => {
             with_state(|state| match message {
@@ -501,8 +501,7 @@ unsafe extern "system" fn window_proc(
                     let _ = state.volume_tx.send((Speaker::Hator, Change::ToggleMute));
                 }
                 _ => {
-                    state.preview_mic = false;
-                    crate::functions::Action::ToggleFifine.run(&state.mic.tx);
+                    state.execute(crate::functions::Action::ToggleFifine);
                 }
             });
             unsafe {

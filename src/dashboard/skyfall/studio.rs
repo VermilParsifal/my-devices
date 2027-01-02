@@ -797,7 +797,10 @@ Job::ReadMacro(i)=>format!("Прочитать слот №{} и заменит�
 Job::Reset=>"Сбросить клавиатуру? Прежние назначения, макросы и цвета могут быть потеряны.".to_owned(),
 Job::MKeys(false)=>"Вернуть штатные функции M1 и M2 в профиле 1? Обработка F21 в My Devices отключится.".to_owned(),
 Job::MKeys(true)=>"Назначить M1 на мьют Fifine и M2 на обычную F22 в профиле 1?".to_owned(),
-Job::Function(l,i,_)=>format!("Назначить «Мьют Fifine Q6T» через F21 в «{}», позиция {}? Все F21 с этой клавиатуры будут переключать микрофон.",LAYERS[*l as usize],i+1),
+Job::Function(l,i,action)=>{
+    let key=if *i==65 && *l<3 {"Fn2".to_string()}else{format!("позиция {}",i+1)};
+    format!("Назначить «{}» через F{} в «{}» ({key})? Это заменит текущее назначение. Действие работает, пока My Devices запущено, в том числе в трее.",action.title(),action.f_number(),LAYERS[*l as usize])
+},
 Job::Encoder(true)=>"Назначить энкодеру F18–F20 в профиле 1? Режимы Discord и масштаб работают, пока открыт My Devices.".to_owned(),
 Job::Encoder(false)=>"Вернуть громкость системы и отключение звука на энкодере профиля 1?".to_owned(),
 Job::Macro(i,_)=>format!("Перезаписать макрос №{} в памяти клавиатуры?",i+1),

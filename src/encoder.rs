@@ -31,23 +31,61 @@ pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
 }
 static MIC: AtomicBool = AtomicBool::new(false);
+static SHOW: AtomicBool = AtomicBool::new(false);
+impl Action {
+    fn config(self) -> (&'static str, &'static AtomicBool) {
+        match self {
+            Self::ToggleFifine => ("fifine-action.json", &MIC),
+            Self::ShowDevices => ("show-devices.json", &SHOW),
+        }
+    }
+    pub fn enabled(self) -> bool {
+        self.config().1.load(Ordering::Acquire)
+    }
+    pub fn enable(self, on: bool) -> Result<(), &'static str> {
+        let (file, flag) = self.config();
+        save(&dir().join(file), &on.into())?;
+        flag.store(on, Ordering::Release);
+        Ok(())
+    }
+    pub fn f_number(self) -> u8 {
+        match self {
+            Self::ToggleFifine => 21,
+            Self::ShowDevices => 13,
+        }
+    }
+    pub fn binding(self) -> [u8; 4] {
+        [0, 0, 91 + self.f_number(), 0]
+    }
+    // Probe only. Keep the device filter and do not consume other keyboards.
+    pub fn check_key(self) -> Result<(), &'static str> {
+        let id = 0x4900 + self.f_number() as i32;
+        unsafe {
+            if RegisterHotKey(
+                null_mut(),
+                id,
+                MOD_NOREPEAT,
+                (VK_F1 + self.f_number() as u16 - 1) as u32,
+            ) == 0
+            {
+                return Err(match self {
+                    Self::ToggleFifine => "F21 занята другой программой.",
+                    Self::ShowDevices => "F13 занята другой программой.",
+                });
+            }
+            UnregisterHotKey(null_mut(), id);
+        }
+        Ok(())
+    }
+}
 pub fn mic_enabled() -> bool {
-    MIC.load(Ordering::Acquire)
+    Action::ToggleFifine.enabled()
 }
 pub fn enable_mic(on: bool) -> Result<(), &'static str> {
-    save(&dir().join("fifine-action.json"), &on.into())?;
-    MIC.store(on, Ordering::Release);
-    Ok(())
+    Action::ToggleFifine.enable(on)
 }
-// Probe without taking a shortcut away from another keyboard. F22 is never registered.
 pub fn check_mic_key() -> Result<(), &'static str> {
-    unsafe {
-        if RegisterHotKey(null_mut(), 0x4921, MOD_NOREPEAT, VK_F21 as u32) == 0 {
-            return Err("F21 занята другой программой.");
-        }
-        UnregisterHotKey(null_mut(), 0x4921);
-    }
-    Ok(())
+    Action::ToggleFifine.check_key()
 }
 fn reserve(h: HWND) -> Result<(), &'static str> {
     for k in 0..3 {
@@ -87,7 +125,9 @@ fn report(text: impl Into<String>) {
 thread_local! {static STATE:RefCell<Listener>=RefCell::new(Listener::default());}
 #[derive(Default)]
 struct Listener {
-    requested: (bool, bool),
+    requested: (bool, bool, bool),
+    show_down: Option<usize>,
+    show_ready: bool,
     listening: bool,
     mic_down: Option<usize>,
     mic_ready: bool,
@@ -134,7 +174,8 @@ impl Listener {
         let err = "Энкодер · ошибка Raw Input";
         let encoder = enabled() && reserve(h).is_ok();
         self.mic_ready = mic_enabled() && check_mic_key().is_ok();
-        if !encoder && !self.mic_ready {
+        self.show_ready = Action::ShowDevices.enabled() && Action::ShowDevices.check_key().is_ok();
+        if !encoder && !self.mic_ready && !self.show_ready {
             return Err("Skyfall · конфликт горячих клавиш.");
         }
         let mut devices: [RAWINPUTDEVICE; 32] = unsafe { std::mem::zeroed() };
@@ -195,6 +236,8 @@ impl Listener {
         }
         self.mic_ready = false;
         self.mic_down = None;
+        self.show_down = None;
+        self.show_ready = false;
         if std::mem::take(&mut self.listening) {
             register(&self.old.take().unwrap_or(RAWINPUTDEVICE {
                 usUsagePage: 1,
@@ -224,22 +267,27 @@ impl Listener {
             return None;
         }
         let key = unsafe { input.data.keyboard };
-        if !(VK_F18..=VK_F21).contains(&key.VKey) {
+        if key.VKey != VK_F13 && !(VK_F18..=VK_F21).contains(&key.VKey) {
             return None;
         }
-        let i = (key.VKey - VK_F18) as usize;
         let dev = input.header.hDevice;
         if dev.is_null() || !from_skyfall(dev) {
             return None;
         }
         let epoch = crate::session::generation();
-        if key.VKey == VK_F21 {
-            if !self.mic_ready || !mic_enabled() {
+        let assignment = match key.VKey {
+            VK_F13 => Some((Action::ShowDevices, self.show_ready, &mut self.show_down)),
+            VK_F21 => Some((Action::ToggleFifine, self.mic_ready, &mut self.mic_down)),
+            _ => None,
+        };
+        if let Some((action, ready, down)) = assignment {
+            if !ready || !action.enabled() {
                 return None;
             }
-            return mic_press(&mut self.mic_down, dev as usize, key.Flags)
+            return action_press(action, down, dev as usize, key.Flags)
                 .filter(|_| !crate::session::locked(epoch));
         }
+        let i = (key.VKey - VK_F18) as usize;
         if !valid(epoch) || !trigger(key.Flags) {
             return None;
         }
@@ -265,14 +313,19 @@ impl Listener {
         None
     }
 }
-fn mic_press(held: &mut Option<usize>, dev: usize, flags: u16) -> Option<Action> {
+fn action_press(
+    action: Action,
+    held: &mut Option<usize>,
+    dev: usize,
+    flags: u16,
+) -> Option<Action> {
     if flags & 1 != 0 {
         if *held == Some(dev) {
             *held = None;
         }
         return None;
     }
-    (held.replace(dev) != Some(dev)).then_some(Action::ToggleFifine)
+    (held.replace(dev) != Some(dev)).then_some(action)
 }
 fn valid(epoch: usize) -> bool {
     enabled()
@@ -292,20 +345,23 @@ fn read(name: &str) -> bool {
         .unwrap_or(false)
 }
 pub fn init(h: HWND) {
-    MIC.store(read("fifine-action.json"), Ordering::Release);
+    for action in crate::functions::CATALOG {
+        let (file, flag) = action.config();
+        flag.store(read(file), Ordering::Release);
+    }
     ZOOM.store(read("encoder-zoom.json"), Ordering::Release);
     ENABLED.store(read("encoder-enabled.json"), Ordering::Release);
     update(h)
 }
 pub fn update(h: HWND) {
     STATE.with_borrow_mut(|s| {
-        let requested = (enabled(), mic_enabled());
+        let requested = (enabled(), mic_enabled(), Action::ShowDevices.enabled());
         if s.requested == requested {
             return;
         }
         s.stop(h);
         s.requested = requested;
-        if requested.0 || requested.1 {
+        if requested.0 || requested.1 || requested.2 {
             if let Err(msg) = s.start(h) {
                 report(msg);
             }
@@ -327,12 +383,15 @@ fn filters_devices_and_repeats() {
 }
 
 #[test]
-fn mic_no_typematic_or_break_toggle() {
-    let mut held = None;
-    for _ in 0..10 {
-        assert_eq!(mic_press(&mut held, 5, 0), Some(Action::ToggleFifine));
-        assert_eq!(mic_press(&mut held, 5, 0), None);
-        assert_eq!(mic_press(&mut held, 5, 1), None);
-        assert_eq!(mic_press(&mut held, 5, 1), None);
+fn assignments_ignore_typematic_and_release() {
+    assert_eq!(Action::ShowDevices.binding(), [0, 0, 104, 0]);
+    assert_eq!(Action::ToggleFifine.binding(), [0, 0, 112, 0]);
+    for &action in crate::functions::CATALOG {
+        let mut held = None;
+        for _ in 0..10 {
+            assert_eq!(action_press(action, &mut held, 5, 0), Some(action));
+            assert_eq!(action_press(action, &mut held, 5, 0), None);
+            assert_eq!(action_press(action, &mut held, 5, 1), None);
+        }
     }
 }

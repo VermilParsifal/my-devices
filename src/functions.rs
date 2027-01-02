@@ -6,17 +6,16 @@ pub use discord::Mixer;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     ToggleFifine,
+    ShowDevices,
 }
 
-pub const MICROPHONE: &[(Action, &str)] = &[(Action::ToggleFifine, "Мьют Fifine Q6T")];
+pub const CATALOG: &[Action] = &[Action::ToggleFifine, Action::ShowDevices];
 
 impl Action {
-    pub fn run(self, mic: &crate::microphone::Commands) {
+    pub fn title(self) -> &'static str {
         match self {
-            Self::ToggleFifine => {
-                // The Q6T worker validates the endpoint generation and reads GetMute.
-                let _ = mic.send(crate::microphone::Action::Toggle);
-            }
+            Self::ToggleFifine => "Мьют Fifine Q6T",
+            Self::ShowDevices => "Открыть My Devices",
         }
     }
 }

@@ -365,12 +365,22 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
     }
     match job {
         Job::MKeys(on) => return encoder::m_keys(&l,on),
-        Job::Function(layer,pos,crate::functions::Action::ToggleFifine) if layer<5 && pos<128=>{
-            crate::encoder::check_mic_key()?;
+        Job::Function(layer,pos,action) if layer<5 && pos<128=>{
             let prev=l.layer(layer)?;
-            let value=[0,0,112,0];
-            l.bind(layer,pos,value)?;
-            if let Err(e)=crate::encoder::enable_mic(true){
+            if action==crate::functions::Action::ShowDevices {
+                for other in 0..5 {
+                    let map=if other==layer {&prev} else {&l.layer(other)?};
+                    if map.iter().enumerate().any(|(i,v)|{
+                        (other!=layer || i!=pos as usize) && matches!(v[0],0|24)
+                            && v[1..].contains(&action.binding()[2])
+                    }){
+                        return Err("F13 уже назначена в другом месте. Сначала освободи её.");
+                    }
+                }
+            }
+            action.check_key()?;
+            l.bind(layer,pos,action.binding())?;
+            if let Err(e)=action.enable(true){
                 l.bind(layer,pos,prev[pos as usize])?;
                 return Err(e)
             }
@@ -485,7 +495,10 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         }
         Job::ReadKeys(layer) if layer < 5 => return Ok(Output::Keys(layer, l.layer(layer)?)),
         Job::Key(layer, pos, v) if layer < 5 && pos < 128 => {
+            let show=crate::functions::Action::ShowDevices;
+            let remove=show.enabled() && v!=show.binding() && l.layer(layer)?[pos as usize]==show.binding();
             l.bind(layer, pos, v)?;
+            if remove {show.enable(false)?;}
             return Ok(Output::Keys(layer, l.layer(layer)?));
         }
         Job::Restore(layer, map) if layer < 5 && map.len() == 128 => {
