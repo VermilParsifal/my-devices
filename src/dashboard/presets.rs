@@ -1,14 +1,11 @@
+mod steam;
 use super::deck as audio;
 use super::*;
 use crate::monitors::presets::{
     Layout as Screens,
     Preset::{self, *},
 };
-use std::{
-    fs,
-    sync::{Arc, Mutex, mpsc},
-    thread,
-};
+use std::{fs, sync::mpsc, thread};
 
 type Result<T> = std::result::Result<T, String>;
 const OPTIONS: [Preset; 3] = [All, Tv, Dell];
@@ -34,28 +31,97 @@ fn active(layout: &[Placement]) -> Option<Preset> {
         _ => None,
     }
 }
+enum Update {
+    Busy,
+    Done(Result<String>),
+}
 #[derive(Default)]
 pub(super) struct Controls {
-    saved: Arc<Mutex<Option<Screens>>>,
-    pending: Option<Receiver<Result<String>>>,
+    commands: Option<mpsc::Sender<Preset>>,
+    updates: Option<Receiver<Update>>,
+    pending: bool,
     status: Option<Result<String>>,
 }
 impl Controls {
-    pub fn poll(&mut self) -> bool {
-        let Some(rx) = &self.pending else {
-            return false;
-        };
-        self.status = Some(match rx.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return false,
-            Err(_) => Err("Переключение прервано".into()),
+    pub fn new(ctx: &Context) -> Self {
+        let (tx, rx) = mpsc::channel();
+        let (send, updates) = mpsc::channel();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let mut saved = None;
+            let mut monitor = steam::Monitor::default();
+            let mut handled = 0;
+            let mut local = None;
+            let mut sample = Instant::now() - Duration::from_secs(10);
+            let notify = |update| {
+                let _ = send.send(update);
+                ctx.request_repaint();
+            };
+            loop {
+                let active = monitor.scan();
+                if crate::session::set_play(active) {
+                    ctx.request_repaint();
+                }
+                if !crate::session::remote()
+                    && !crate::session::locked(crate::session::generation())
+                {
+                    if active && handled != monitor.started {
+                        handled = monitor.started;
+                        notify(Update::Busy);
+                        let result = steam::enter(&mut monitor, &mut saved, local.as_ref());
+                        notify(Update::Done(result));
+                    } else if !active && sample.elapsed() >= Duration::from_secs(5) {
+                        sample = Instant::now();
+                        if let Ok(current) = audio::render_defaults()
+                            && steam::physical(&current)
+                        {
+                            local = Some(current);
+                        }
+                    }
+                }
+                match rx.recv_timeout(Duration::from_millis(750)) {
+                    Ok(preset) => {
+                        let result = switch(preset, &mut saved, false).and_then(|msg| {
+                            if preset == All {
+                                steam::restore()?;
+                            }
+                            Ok(msg)
+                        });
+                        notify(Update::Done(result));
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                }
+            }
         });
-        self.pending = None;
-        true
+        Self {
+            commands: Some(tx),
+            updates: Some(updates),
+            ..Default::default()
+        }
+    }
+    pub fn poll(&mut self) -> bool {
+        let mut refresh = false;
+        if let Some(rx) = &self.updates {
+            for update in rx.try_iter() {
+                match update {
+                    Update::Busy => {
+                        self.pending = true;
+                        self.status = None;
+                    }
+                    Update::Done(result) => {
+                        self.pending = false;
+                        self.status = Some(result);
+                        refresh = true;
+                    }
+                }
+            }
+        }
+        refresh
     }
     pub fn show(&mut self, ui: &mut Ui, layout: &[Placement]) {
         let current = active(layout);
-        let note = if self.pending.is_some() {
+        let note = if self.pending {
             "Переключение экранов…"
         } else {
             current.map(label).unwrap_or("Другое расположение экранов")
@@ -81,7 +147,7 @@ impl Controls {
             }
             ui.separator();
             let cols = if ui.available_width() >= 660. { 3 } else { 1 };
-            ui.add_enabled_ui(self.pending.is_none(), |ui| {
+            ui.add_enabled_ui(!self.pending, |ui| {
                 grid(ui, 3, cols, |ui, i, w| {
                     let preset = OPTIONS[i];
                     let detail = match preset {
@@ -119,20 +185,21 @@ impl Controls {
                     } else {
                         button
                     };
-                    if ui.add(button).clicked() && self.pending.is_none() {
-                        let saved = self.saved.clone();
-                        let (tx, rx) = mpsc::channel();
-                        self.pending = Some(rx);
-                        self.status = None;
-                        let ctx = ui.ctx().clone();
-                        thread::spawn(move || {
-                            let _ = tx.send(switch(preset, &saved));
-                            ctx.request_repaint();
-                        });
+                    if ui.add(button).clicked() && !self.pending {
+                        if self
+                            .commands
+                            .as_ref()
+                            .is_some_and(|tx| tx.send(preset).is_ok())
+                        {
+                            self.pending = true;
+                            self.status = None;
+                        } else {
+                            self.status = Some(Err("Служба экранов недоступна".into()));
+                        }
                     }
                 });
             });
-            if self.pending.is_some() {
+            if self.pending {
                 ui.spinner();
             }
             if let Some(result) = &self.status {
@@ -180,16 +247,15 @@ fn enable_tv_sound() -> Result<()> {
     }
     Err("Аудиовыход Haier TV недоступен".into())
 }
-fn switch(preset: Preset, saved: &Mutex<Option<Screens>>) -> Result<String> {
+fn switch(preset: Preset, saved: &mut Option<Screens>, play: bool) -> Result<String> {
     if !crate::session::local_console() {
         return Err("Переключение доступно только за ПК".into());
     }
     let before = Screens::current()?;
-    let mut cache = saved.lock().map_err(|_| "Ошибка сохранённой схемы")?;
-    let full = before.extended(cache.as_ref())?;
+    let full = before.extended(saved.as_ref())?;
     let target = full.target(preset)?;
     target.validate()?;
-    *cache = Some(full);
+    *saved = Some(full);
     let sound = if preset == Tv {
         audio::render_defaults().map_err(|_| "Не удалось прочитать аудиовыходы Windows")?
     } else {
@@ -222,7 +288,7 @@ fn switch(preset: Preset, saved: &Mutex<Option<Screens>>) -> Result<String> {
         }
         return Err(err);
     }
-    if preset != Tv && before.tv() && file.exists() {
+    if !play && preset != Tv && before.tv() && file.exists() {
         let prev: audio::Defaults = fs::read(&file)
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
@@ -317,6 +383,6 @@ fn disclosure_opens_and_closes_without_switching() {
         }
         assert!(heights[3] > heights[0] + 50., "{heights:?}");
         assert_eq!(heights[0], heights[6]);
-        assert!(controls.pending.is_none());
+        assert!(!controls.pending);
     }
 }

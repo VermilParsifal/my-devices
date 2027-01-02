@@ -140,7 +140,7 @@ impl Dashboard {
             headphones: Default::default(),
             redmi,
             transfer: Default::default(),
-            presets: Default::default(),
+            presets: presets::Controls::new(context),
             camera: kiyo::CameraPage::watching(context),
             gamepad,
             remote,
@@ -209,6 +209,9 @@ impl Dashboard {
                     ui.add_space(8.);
                     ui.label(RichText::new("RDP").strong().size(16.).color(SUN))
                         .on_hover_text("Управление периферией доступно за локальным ПК");
+                } else if crate::session::play() {
+                    ui.label(RichText::new("Remote Play").strong().color(SUN))
+                        .on_hover_text("Подсветка с ПК приостановлена");
                 } else if !self.loaded {
                     ui.label(RichText::new("Определяем устройства…").color(MUTED));
                 }

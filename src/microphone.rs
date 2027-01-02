@@ -213,7 +213,7 @@ struct Device {
     hardware: u32,
     channels: u32,
 }
-const FIFINE: &str = r"USB\VID_3142&PID_0C66&MI_00\";
+pub(crate) const FIFINE: &str = r"USB\VID_3142&PID_0C66&MI_00\";
 fn matches_parent(id: &str, prefix: &str) -> bool {
     id.get(..prefix.len())
         .is_some_and(|part| part.eq_ignore_ascii_case(prefix))

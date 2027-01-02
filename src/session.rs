@@ -7,6 +7,18 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 // A fast lock/unlock must still invalidate pending input on the HID worker.
 static GENERATION: AtomicUsize = AtomicUsize::new(1);
 
+// Steam hosts use the console session. Only the PC lighting sources pause.
+static PLAY: AtomicBool = AtomicBool::new(true);
+pub fn play() -> bool {
+    PLAY.load(Ordering::Acquire)
+}
+pub fn set_play(active: bool) -> bool {
+    PLAY.swap(active, Ordering::AcqRel) != active
+}
+pub fn lighting_epoch() -> usize {
+    generation() | usize::from(play())
+}
+
 static REMOTE: AtomicBool = AtomicBool::new(false);
 pub fn remote() -> bool {
     REMOTE.load(Ordering::Acquire)
@@ -111,6 +123,11 @@ fn session_edges_invalidate_earlier_input() {
     assert!(!locked(generation()));
     assert_ne!(start, generation());
     let active = generation();
+    set_play(true);
+    assert!(locked(lighting_epoch()));
+    assert!(!locked(generation()));
+    set_play(false);
+    assert!(!locked(lighting_epoch()));
     set_locked(false);
     assert_eq!(active, generation());
     changed(WTS_REMOTE_CONNECT);

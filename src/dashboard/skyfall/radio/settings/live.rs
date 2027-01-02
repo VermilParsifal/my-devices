@@ -77,7 +77,7 @@ pub(super) fn play(
     let mut ages = [clock; 7];
     let mut priority = None;
     let mut pending_since = None;
-    let mut epoch = crate::session::generation();
+    let mut epoch = crate::session::lighting_epoch();
     let mut idle = fx.render(points, 0., &Pulses::default());
     let mut sent = clock;
     #[cfg(test)]
@@ -88,8 +88,8 @@ pub(super) fn play(
         if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
             return Ok(());
         }
-        if epoch != crate::session::generation() || crate::session::locked(epoch) {
-            epoch = crate::session::generation();
+        if epoch != crate::session::lighting_epoch() || crate::session::locked(epoch) {
+            epoch = crate::session::lighting_epoch();
             last = None;
             priority = None;
             pending_since = None;
@@ -123,7 +123,7 @@ pub(super) fn play(
         }
         let mut sample =
             |hits: &mut Pulses, priority: &mut Option<usize>, activity: &mut Instant| {
-                if crate::session::generation() != epoch {
+                if crate::session::lighting_epoch() != epoch {
                     return;
                 }
                 let now = clock.elapsed().as_secs_f64();
@@ -187,7 +187,7 @@ pub(super) fn play(
                 return Ok(());
             }
             sample(&mut hits, &mut priority, &mut activity);
-            if crate::session::generation() != epoch {
+            if crate::session::lighting_epoch() != epoch {
                 continue 'frames;
             }
             let Ok(_lock) = BUS.try_lock() else {
@@ -234,7 +234,7 @@ pub(super) fn play(
                     pages.push(chunks(&frame, None).pop().unwrap());
                 }
                 for p in pages {
-                    if crate::session::generation() != epoch {
+                    if crate::session::lighting_epoch() != epoch {
                         last = None;
                         continue 'frames;
                     }
@@ -251,7 +251,7 @@ pub(super) fn play(
 
                 let pages = chunks(&frame, None);
                 for p in pages {
-                    if crate::session::generation() != epoch {
+                    if crate::session::lighting_epoch() != epoch {
                         continue 'frames;
                     }
                     if p[2] != 0 {
@@ -261,7 +261,7 @@ pub(super) fn play(
                             {
                                 return Ok(());
                             }
-                            if crate::session::generation() != epoch {
+                            if crate::session::lighting_epoch() != epoch {
                                 continue 'frames;
                             }
                             sample(&mut hits, &mut priority, &mut activity);
@@ -298,7 +298,7 @@ pub(super) fn play(
                     &[15, 1, page as u8, 56, 1],
                     &frame.as_flattened()[start..end],
                 );
-                if crate::session::generation() != epoch {
+                if crate::session::lighting_epoch() != epoch {
                     continue 'frames;
                 }
                 exchange(&l.file, &p, false, 0, 0).ok_or(ERR)?;

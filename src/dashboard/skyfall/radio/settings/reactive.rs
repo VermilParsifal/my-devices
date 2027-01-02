@@ -80,7 +80,7 @@ pub(super) fn play(l: &Link, mode: u8, microphone: bool, stop: Receiver<()>) -> 
         stop.recv_timeout(Duration::from_millis(62)),
         Err(RecvTimeoutError::Timeout)
     ) {
-        let epoch = crate::session::generation();
+        let epoch = crate::session::lighting_epoch();
         if crate::session::locked(epoch) {
             continue;
         }
@@ -110,7 +110,7 @@ pub(super) fn play(l: &Link, mode: u8, microphone: bool, stop: Receiver<()>) -> 
             continue;
         }
         misses = 0;
-        if crate::session::generation() == epoch {
+        if crate::session::lighting_epoch() == epoch {
             request(&l.file, &frame, false).ok_or(ERR)?;
             #[cfg(test)]
             {

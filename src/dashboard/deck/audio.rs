@@ -236,28 +236,41 @@ const ROLES: [ERole; 3] = [eConsole, eMultimedia, eCommunications];
 pub type Defaults = [Option<Output>; 3];
 
 pub fn render_defaults() -> Result<Defaults> {
-    let list = endpoints(false)?;
+    defaults(false)
+}
+pub fn defaults(input: bool) -> Result<Defaults> {
+    let list = endpoints(input)?;
+    let flow = if input { eCapture } else { eRender };
     with_audio(|en| unsafe {
         Ok(ROLES.map(|role| {
-            let id = owned(en.GetDefaultAudioEndpoint(eRender, role).ok()?.GetId().ok()?);
+            let id = owned(en.GetDefaultAudioEndpoint(flow, role).ok()?.GetId().ok()?);
             list.iter().find(|v| v.0.eq_ignore_ascii_case(&id)).cloned()
         }))
     })
 }
 
 pub fn set_render_defaults(wanted: &Defaults) -> std::result::Result<bool, String> {
-    let list = endpoints(false).map_err(super::err)?;
+    set_defaults(false, wanted)
+}
+pub fn set_defaults(input: bool, wanted: &Defaults) -> std::result::Result<bool, String> {
+    let flow = if input { eCapture } else { eRender };
+    let list = endpoints(input).map_err(super::err)?;
     let mut complete = true;
     with_audio(|en| unsafe {
         let policy: Policy = CoCreateInstance(&POLICY, None, CLSCTX_ALL)?;
         for (role, item) in ROLES.into_iter().zip(wanted) {
             let Some((id, hint)) = item else { continue };
-            let Some((target, _)) = resolve(&list, id, hint) else {
+            let found = if input || hint.name.ends_with("(Steam Streaming Speakers)") {
+                list.iter().find(|v| v.0.eq_ignore_ascii_case(id))
+            } else {
+                resolve(&list, id, hint)
+            };
+            let Some((target, _)) = found else {
                 complete = false;
                 continue;
             };
             let current = || -> Result<String> {
-                Ok(owned(en.GetDefaultAudioEndpoint(eRender, role)?.GetId()?))
+                Ok(owned(en.GetDefaultAudioEndpoint(flow, role)?.GetId()?))
             };
             if current().ok().as_ref() != Some(target) {
                 let wide: Vec<_> = target.encode_utf16().chain([0]).collect();
@@ -266,5 +279,39 @@ pub fn set_render_defaults(wanted: &Defaults) -> std::result::Result<bool, Strin
             }
         }
         Ok(complete)
-    }).map_err(super::err)
+    })
+    .map_err(super::err)
+}
+
+pub fn fifine_endpoint() -> Result<Option<Output>> {
+    let list = endpoints(true)?;
+    with_audio(|en| unsafe {
+        let mut found = None;
+        for item in list {
+            let id: Vec<_> = item.0.encode_utf16().chain([0]).collect();
+            let device = en.GetDevice(PCWSTR(id.as_ptr()))?;
+            if crate::microphone::audio_parent_matches(&device, crate::microphone::FIFINE)
+                .unwrap_or(false)
+            {
+                if found.is_some() {
+                    return Ok(None);
+                }
+                found = Some(item);
+            }
+        }
+        Ok(found)
+    })
+}
+
+#[test]
+#[ignore = "read Windows audio defaults during Steam Remote Play"]
+fn live_play_endpoints() {
+    for input in [false, true] {
+        let list = defaults(input).unwrap();
+        println!(
+            "input={input} {:?}",
+            list.each_ref().map(|v| v.as_ref().map(|e| &e.1.name))
+        );
+    }
+    assert!(fifine_endpoint().unwrap().is_some());
 }
