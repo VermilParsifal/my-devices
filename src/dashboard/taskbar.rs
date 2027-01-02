@@ -404,7 +404,9 @@ impl Editor {
             for (i, (id, name, shortcut, _)) in engine::MENUS.iter().enumerate() {
                 let active = self.value["shell_menus"][*id]["enabled"] == true
                     && self.value["shell_menus"][*id]["accent"] != "normal";
-                let label = if active {
+                let label = if *id == "desktop_menu" {
+                    format!("{name} · WinUI 3 не поддерживается")
+                } else if active {
                     format!("{name} •")
                 } else {
                     (*name).to_owned()
@@ -441,11 +443,11 @@ impl Editor {
             all || self.tab == 0 || v["enabled"] == true
         };
         if all {
-            ui.small("За основу взят рабочий стол. Изменение стиля включит его во всех семи состояниях панели и во всех 10 системных меню.");
+            ui.small("За основу взят рабочий стол. Изменение стиля включит его во всех семи состояниях панели и в поддерживаемых системных меню.");
         } else if let Some((id, name, shortcut, proc_name)) = menu_meta {
             ui.small(format!("{name} · {shortcut} · {proc_name}"));
             if id == "desktop_menu" {
-                ui.small("На Windows 11 26H2 современное меню рабочего стола рендерится через WinUI 3 (Microsoft.UI.Xaml.dll), где нет InitializeXamlDiagnosticsEx.");
+                ui.small("Для современного меню рабочего стола Windows 11 на WinUI 3 настройка фона пока недоступна. Параметры ниже относятся к меню на Windows.UI.Xaml.");
             }
         }
         if let Some((id, _, _, _)) = menu_meta {

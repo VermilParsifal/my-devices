@@ -27,7 +27,7 @@ int main() try {
     const Case cases[] = {
         {"startmenuexperiencehost.exe", "AcrylicBorder", "start"},
         {"searchhost.exe", "TaskbarSearchBackground", "search"},
-        {"shellhost.exe", "RootGridBorder", "quick_settings"},
+        {"shellhost.exe", "ControlCenterRegion", "quick_settings", true},
         {"shellexperiencehost.exe", "NotificationCenterGrid", "notifications", true},
         {"shellexperiencehost.exe", "ToastBackgroundBorder", "notifications"},
         {"shellexperiencehost.exe", "CalendarCenterGrid", "calendar", true},
@@ -77,14 +77,59 @@ int main() try {
                 ApplyToElement(e, {4,0,float(fade),false});
                 CHECK(fe.GetValue(bg).as<media::AcrylicBrush>().Opacity() == 1.0 - fade/20.0);
             }
+            auto installed = fe.GetValue(bg);
             fe.SetValue(bg, original);
-            ApplyToElement(e, {4,0,20.f,false});
-            CHECK(fe.GetValue(bg) != original);
+            CHECK(e->repairPending);
+            pump();
+            CHECK(fe.GetValue(bg) == installed);
+            fe.SetValue(bg, original);
             ApplyToElement(e,{});
-            CHECK(fe.GetValue(bg) == original && fe.GetValue(stroke) == outline);
+            pump();
+            CHECK(!e->watching && fe.GetValue(bg) == original && fe.GetValue(stroke) == outline);
             root.Children().Clear();
             pump();
         }
+    }
+    for (bool start : {true,false}) {
+        std::unordered_map<InstanceHandle, NodeInfo> nodes;
+        const char* proc = start ? "startmenuexperiencehost.exe" : "searchhost.exe";
+        nodes[1] = start ? NodeInfo{0,"StartMenu.SearchBoxToggleButton","SearchBoxToggleButton"}
+                         : NodeInfo{0,"Cortana.UI.Views.CortanaRichSearchBox","SearchTextBox"};
+        nodes[2] = {1,"Grid",""};
+        auto match = Classify(proc, nodes, 3, {2,"Border","BorderElement"});
+        CHECK(match.size()==1 && match[0].role==GroupRole::OverlayClear);
+        CHECK(Classify(proc,nodes,4,{0,"Border","BorderElement"}).empty());
+        for (bool light : {true,false}) {
+            root.RequestedTheme(light ? xaml::ElementTheme::Light : xaml::ElementTheme::Dark);
+            root.Background(media::SolidColorBrush(light ? wui::Color{255,244,244,244} : wui::Color{255,17,17,17}));
+            controls::Border field;
+            root.Children().Append(field);
+            media::SolidColorBrush gray({255,80,80,80});
+            field.Background(gray);
+            auto e = std::make_shared<SavedElement>();
+            e->ref = winrt::make_weak(field.as<xaml::FrameworkElement>());
+            e->group = match[0].group;
+            e->role = match[0].role;
+            for (int mode : {4,2,3,1}) {
+                ApplyToElement(e,{mode,0,0.f,true});
+                field.Background(gray);
+                pump();
+                CHECK(field.Background().as<media::SolidColorBrush>().Color().A == 0);
+            }
+            ApplyToElement(e,{});
+            CHECK(field.Background()==gray);
+            root.Children().Clear();
+        }
+    }
+    {
+        std::unordered_map<InstanceHandle,NodeInfo> nodes;
+        nodes[1] = {0,"Grid","L1Grid"};
+        nodes[2] = {1,"Grid","ToggleContainer"};
+        auto inner = Classify("shellhost.exe",nodes,3,{1,"Border",""});
+        CHECK(inner.size()==1 && inner[0].role==GroupRole::OverlayClear);
+        CHECK(Classify("shellhost.exe",nodes,4,{2,"Border",""}).empty());
+        auto old = Classify("shellhost.exe",nodes,5,{0,"Border","RootGridBorder"});
+        CHECK(old.size()==1 && old[0].role==GroupRole::OverlayClear);
     }
     // Taskbar fill and top stroke are different rectangles. Verify both
     // after repeated changes, including a simulated shell brush reset.

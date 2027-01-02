@@ -371,6 +371,12 @@ struct SavedElement {
     wf::IInspectable installed{nullptr};
     bool hasOriginal = false;
     std::atomic<uint64_t> revision{0};
+    int64_t backgroundToken = 0;
+    bool watching = false;
+    bool writing = false;
+    bool repairPending = false;
+    ULONGLONG repairWindow = 0;
+    unsigned repairs = 0;
     bool borderHidden = false;
     bool borderUnset = false;
     wf::IInspectable originalBorder{nullptr};
@@ -497,7 +503,10 @@ static std::vector<Match> Classify(
 
     if (proc == "startmenuexperiencehost.exe") {
         // On AdviseVisualTreeChange rel.Parent may be 0; these names are unique in StartMenu.
-        if (n == "AcrylicBorder" && EndsWith(t, "Border")) {
+        if (n == "BorderElement" && EndsWith(t, "Border") &&
+            HasAncestorEither(nodes, info.parent, liveObj, "SearchBoxToggleButton", "SearchBoxToggleButton", 3)) {
+            out.push_back({"start", GroupRole::OverlayClear, TargetProp::Background});
+        } else if (n == "AcrylicBorder" && EndsWith(t, "Border")) {
             out.push_back({"start", GroupRole::Main, TargetProp::Background});
         } else if (n == "AcrylicOverlay" && EndsWith(t, "Border")) {
             out.push_back({"start", GroupRole::OverlayClear, TargetProp::Background});
@@ -506,7 +515,10 @@ static std::vector<Match> Classify(
     }
 
     if (proc == "searchhost.exe") {
-        if ((n == "AppBorder" || n == "AccentAppBorder" || n == "TaskbarSearchBackground") && EndsWith(t, "Border")) {
+        if (n == "BorderElement" && EndsWith(t, "Border") &&
+            HasAncestorEither(nodes, info.parent, liveObj, "CortanaRichSearchBox", "SearchTextBox", 3)) {
+            out.push_back({"search", GroupRole::OverlayClear, TargetProp::Background});
+        } else if ((n == "AppBorder" || n == "AccentAppBorder" || n == "TaskbarSearchBackground") && EndsWith(t, "Border")) {
             out.push_back({"search", GroupRole::Main, TargetProp::Background});
         } else if ((n == "LayerBorder" || n == "AccentLayerBorder") && EndsWith(t, "Border")) {
             out.push_back({"search", GroupRole::OverlayClear, TargetProp::Background});
@@ -562,13 +574,16 @@ static std::vector<Match> Classify(
             out.push_back({"calendar", GroupRole::OverlayClear, TargetProp::Background});
         }
         // Quick Settings (Win+A) + Media card (ShellHost.exe on 24H2+/26H2)
-        else if ((n == "ControlCenterRegion" || n == "MediaTransportControlsRoot") && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
+        else if (n == "ControlCenterRegion" && EndsWith(t, "Grid")) {
+            out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
+        } else if ((EndsWith(t, "Border") && HasAncestorEither(nodes, info.parent, liveObj, "Grid", "L1Grid", 1)) ||
+                   (n == "MediaTransportControlsRoot" && (EndsWith(t, "Grid") || EndsWith(t, "Border")))) {
             out.push_back({"quick_settings", GroupRole::OverlayClear, TargetProp::Background});
         } else if (n == "RootGridBorder" && EndsWith(t, "Border")) {
             // Unique to ControlCenterView in ShellHost.exe / ShellExperienceHost.exe
             if (proc == "shellhost.exe" ||
                 HasAncestorEither(nodes, info.parent, liveObj, "ControlCenterView", {}, 6)) {
-                out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
+                out.push_back({"quick_settings", GroupRole::OverlayClear, TargetProp::Background});
             }
         } else if (n == "MediaTransportControlsRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
             out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
@@ -708,7 +723,7 @@ static void SetMenuBorder(xaml::FrameworkElement const& fe, SavedElement& e, boo
     if (e.group == "taskbar" || (!hide && !e.borderHidden)) return;
     if (e.role != GroupRole::Main && e.name != "AcrylicOverlay" &&
         e.name != "OverlayPanel" && e.name != "OverflowRootGrid" &&
-        e.name != "ControlCenterRegion" && e.name != "FlatContent" &&
+        e.name != "RootGridBorder" && e.name != "ControlCenterRegion" && e.name != "FlatContent" &&
         e.name != "MediaTransportControlsRoot" && e.name != "JumpListAcrylic" &&
         e.name != "LayerBorder" && e.name != "AccentLayerBorder") return;
     try {
@@ -734,6 +749,63 @@ static void SetMenuBorder(xaml::FrameworkElement const& fe, SavedElement& e, boo
     } catch (...) {}
 }
 
+// The shell can set a fresh template brush after Loaded, notably when
+// switching between the notification center and a standalone toast.
+// Repair only that property, once per UI turn, without polling the desktop.
+struct WritingBrush {
+    SavedElement& item;
+    explicit WritingBrush(SavedElement& value) : item(value) { item.writing = true; }
+    ~WritingBrush() { item.writing = false; }
+};
+
+static void WatchBackground(xaml::FrameworkElement const& fe, xaml::DependencyProperty const& dp,
+                            std::shared_ptr<SavedElement> const& e, bool enabled) {
+    if (e->group == "taskbar" || enabled == e->watching) return;
+    if (!enabled) {
+        fe.UnregisterPropertyChangedCallback(dp, e->backgroundToken);
+        e->watching = false;
+        e->repairs = 0;
+        return;
+    }
+    std::weak_ptr<SavedElement> weak = e;
+    e->backgroundToken = fe.RegisterPropertyChangedCallback(dp,
+        [weak](xaml::DependencyObject const& sender, xaml::DependencyProperty const& property) noexcept {
+            try {
+                auto item = weak.lock();
+                if (!item || item->writing || item->repairPending || !item->appliedNonNormal ||
+                    !item->installed || sender.GetValue(property) == item->installed) return;
+                // Bound contention with a continuously animated system brush.
+                auto now = GetTickCount64();
+                if (now - item->repairWindow >= 150) {
+                    item->repairWindow = now;
+                    item->repairs = 0;
+                }
+                if (item->repairs >= 4) return;
+                ++item->repairs;
+                auto dispatcher = sender.Dispatcher();
+                if (!dispatcher) return;
+                auto revision = item->revision.load();
+                (void)dispatcher.RunAsync(core::CoreDispatcherPriority::Normal, [weak, revision]() noexcept {
+                    try {
+                        auto saved = weak.lock();
+                        if (!saved) return;
+                        saved->repairPending = false;
+                        if (!saved->watching || !saved->appliedNonNormal || !saved->installed ||
+                            saved->revision != revision) return;
+                        auto target = saved->ref.get();
+                        if (!target) return;
+                        auto prop = GetTargetProperty(target, saved->prop);
+                        if (!prop || target.GetValue(prop) == saved->installed) return;
+                        WritingBrush guard(*saved);
+                        target.SetValue(prop, saved->installed);
+                    } catch (...) {}
+                });
+                item->repairPending = true;
+            } catch (...) {}
+        });
+    e->watching = true;
+}
+
 static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec const& st) {
     if (!entry) return;
     try {
@@ -741,6 +813,8 @@ static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec
         if (!fe) return;
         auto dp = GetTargetProperty(fe, entry->prop);
         if (!dp) return;
+        if (entry->writing) return;
+        WritingBrush guard(*entry);
         // A border toggle must never replace a working acrylic brush.
         auto background = st;
         if (entry->group != "taskbar") background.line = entry->lastStyle.line;
@@ -784,9 +858,10 @@ static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec
                 entry->appliedNonNormal = true;
             }
         }
-        SetMenuBorder(fe, *entry, !restore && !st.line);
         entry->installed = entry->appliedNonNormal ? fe.GetValue(dp) : nullptr;
+        SetMenuBorder(fe, *entry, !restore && !st.line);
         entry->lastStyle = st;
+        WatchBackground(fe, dp, entry, entry->appliedNonNormal);
     } catch (...) {}
 }
 
@@ -1135,7 +1210,7 @@ public:
                     ((proc_ == "shellhost.exe" || proc_ == "shellexperiencehost.exe") &&
                      EndsWith(info.type, "Border") && (info.name.empty() || info.name == "LayoutRoot" ||
                      info.name == "BackgroundBorder")) ||
-                    info.name == "SystemItemsAcrylic" || info.name == "MainGrid" || info.name == "RevealGrid" || info.name == "FocusGrid" ||
+                    info.name == "BorderElement" || info.name == "SystemItemsAcrylic" || info.name == "MainGrid" || info.name == "RevealGrid" || info.name == "FocusGrid" ||
                     info.name == "BackgroundLayer" || info.name == "RootGridBorder";
                 if (diag_ && (!matches.empty() || needsParent)) {
                     IInspectable* raw = nullptr;
