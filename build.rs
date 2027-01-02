@@ -2,6 +2,9 @@
 mod icon;
 
 fn main() {
+    println!("cargo:rerun-if-changed=src/taskbar.cpp");
+    println!("cargo:rustc-link-lib=dwmapi");
+    cc::Build::new().cpp(true).file("src/taskbar.cpp").flag("/std:c++17").flag("/EHsc").compile("taskbar");
     println!("cargo:rerun-if-changed=src/kiyo.cpp");
     println!("cargo:rerun-if-changed=src/kiyo_h264.h");
     println!("cargo:rerun-if-changed=src/kiyo_shared.h");

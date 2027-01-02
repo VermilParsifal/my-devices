@@ -197,7 +197,7 @@ fn remove_legacy_run_value() {
     }
 }
 
-/// Checks whether the elevated autostart scheduled task (`my-devices`) is registered.
+/// Checks whether the autostart scheduled task (`my-devices`) is registered.
 pub fn is_autostart_enabled() -> bool {
     Command::new("schtasks.exe")
         .args(["/Query", "/TN", TASK_NAME])
@@ -210,8 +210,7 @@ pub fn is_autostart_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Registers or removes an elevated interactive logon task in Windows Task Scheduler
-/// (so my-devices starts as Administrator on login with no UAC prompt).
+/// The launcher must share the shell integrity level. It elevates the dashboard separately.
 /// Also removes any legacy HKCU\...\Run entry (which Windows blocks for elevated apps).
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     if enable {
@@ -225,7 +224,7 @@ pub fn set_autostart(enable: bool) -> Result<(), String> {
              $dir = Split-Path -Parent $exe; \
              $action = New-ScheduledTaskAction -Execute $exe -Argument '--minimized' -WorkingDirectory $dir; \
              $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user; \
-             $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest; \
+             $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited; \
              $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew; \
              Register-ScheduledTask -TaskName {task_q} -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null"
         );

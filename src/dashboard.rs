@@ -25,6 +25,7 @@ mod redmi;
 mod pulsar;
 mod skyfall;
 mod transfer;
+pub(crate) mod taskbar;
 use crate::microphone;
 
 const BACKGROUND: Color32 = Color32::from_rgb(16, 23, 32);
@@ -99,6 +100,7 @@ pub struct Dashboard {
     tray: Option<Tray>,
     events: Receiver<Event>,
     icons: Icons,
+    appearance: taskbar::Editor,
     tray_visible: bool,
     tray_wheel: bool,
     hidden: bool,
@@ -162,6 +164,7 @@ impl Dashboard {
             tray,
             events,
             icons,
+            appearance: taskbar::Editor::new(),
             tray_visible: false,
             tray_wheel: false,
             hidden: false,
@@ -316,6 +319,8 @@ impl Dashboard {
         self.presets.show(ui, &self.snapshot.layout);
         ui.add_space(7.0);
         self.tray_row(ui);
+        ui.add_space(7.0);
+        self.appearance.show(ui);
     }
 
     fn stop_mic_monitor(&self) {
@@ -589,17 +594,12 @@ impl eframe::App for Dashboard {
         let was_hidden = self.hidden;
         while let Ok(event) = self.events.try_recv() {
             match event {
-                Event::MouseSync | Event::Gamepad | Event::Shortcut(_) if remote => continue,
+                Event::MouseSync if remote => continue,
                 Event::MouseSync => self.mouse.sync_default(),
                 Event::ShowDevices => {
                     self.back_to_devices();
                     self.show(context);
                 }
-                Event::Gamepad => {
-                    self.show(context);
-                    self.open_gamepad();
-                }
-                Event::Shortcut(cmd) => self.gamepad.shortcut(cmd),
                 Event::Battery(sample) => self.battery = sample,
                 Event::Headset(sample) => self.headset = sample,
                 Event::Show => self.show(context),

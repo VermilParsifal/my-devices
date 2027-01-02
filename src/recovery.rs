@@ -1,13 +1,20 @@
 //! An OpenGL ICD can terminate its host before Rust can handle the error.
 //! The launcher never initializes graphics. It sleeps in wait() for the UI.
 use std::io::{self, Write};
+use std::os::windows::{
+    ffi::OsStrExt,
+    io::{FromRawHandle, OwnedHandle},
+};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetFileInformationByHandle};
 use windows_sys::Win32::System::EventLog::{
     EvtClose, EvtNext, EvtQuery, EvtQueryChannelPath, EvtQueryReverseDirection,
+};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, GetProcessId, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
 use windows_sys::core::w;
@@ -50,10 +57,35 @@ pub fn run(dashboard: fn() -> eframe::Result) -> ExitCode {
     }
 }
 
+// Keep the launcher in Explorer's user session. Only the dashboard needs
+// device administration. Pass known switches only, never a shell command.
+fn start_dashboard(exe: &std::path::Path, minimized: bool) -> io::Result<OwnedHandle> {
+    unsafe extern "C" {
+        fn launch_dashboard(exe: *const u16, args: *const u16) -> *mut std::ffi::c_void;
+    }
+    let mut args = UI.to_owned();
+    for flag in ["--minimized", "--keyboard", "--gamepad", "--settings"] {
+        if (flag == "--minimized" && minimized) || std::env::args_os().skip(1).any(|s| s == flag) {
+            args.push(' ');
+            args.push_str(flag);
+        }
+    }
+    let path: Vec<_> = exe.as_os_str().encode_wide().chain([0]).collect();
+    let args: Vec<_> = args.encode_utf16().chain([0]).collect();
+    unsafe {
+        let process = launch_dashboard(path.as_ptr(), args.as_ptr());
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(OwnedHandle::from_raw_handle(process))
+    }
+}
+
 fn supervise() -> io::Result<ExitCode> {
     let exe = std::env::current_exe()?;
     let mut original = None;
     let mut failures = 0;
+    let mut appearance = None;
     loop {
         // A rebuild can rename the running executable. Don't silently start a
         // replacement at the same path with the launcher's elevated token.
@@ -73,16 +105,20 @@ fn supervise() -> io::Result<ExitCode> {
         if *original.get_or_insert(id) != id {
             return Err(io::Error::other("executable replaced, restart manually"));
         }
-        let mut command = Command::new(&exe);
-        command.arg(UI).args(std::env::args_os().skip(1));
-        if failures != 0 {
-            command.arg("--minimized");
-        }
         let start = Instant::now();
-        let mut child = command.spawn()?;
+        let child = start_dashboard(&exe, failures != 0)?;
+        appearance.get_or_insert_with(crate::dashboard::taskbar::Worker::start);
         drop(file);
-        let pid = child.id();
-        let code = child.wait()?.code().unwrap_or(-1);
+        let handle = child.as_raw_handle();
+        let pid = unsafe { GetProcessId(handle) };
+        let mut status = 0;
+        if unsafe {
+            WaitForSingleObject(handle, u32::MAX) != 0
+                || GetExitCodeProcess(handle, &mut status) == 0
+        } {
+            return Err(io::Error::last_os_error());
+        }
+        let code = status as i32;
         if code == FINISHED as i32 || shutting_down() {
             return Ok(ExitCode::SUCCESS);
         }

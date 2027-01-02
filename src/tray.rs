@@ -43,26 +43,9 @@ const MENU_RESTART: u32 = 4;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 const CLASS_NAME: *const u16 = w!("MyDevicesTrayWindow");
 
-use gamepad::Shortcut;
-const PAD_COMMANDS: &[(&str, Shortcut)] = &[
-    ("Пауза / возобновление", Shortcut::Pause),
-    ("Тест вибрации", Shortcut::Rumble),
-    ("Сделать скриншот", Shortcut::Screenshot),
-    ("Папка скриншотов", Shortcut::Folder),
-    ("Открыть config.json", Shortcut::Config),
-    ("Перечитать настройки", Shortcut::Reload),
-    ("Настроить HidHide", Shortcut::Hide),
-    ("Снять скрытие HidHide", Shortcut::Unhide),
-    ("Автозапуск my-devices", Shortcut::Autostart),
-];
-const MENU_GAMEPAD: usize = 3;
-const PAD_BASE: usize = 10;
-
 pub enum Event {
     ShowDevices,
     MouseSync,
-    Gamepad,
-    Shortcut(Shortcut),
     Battery(Option<crate::battery::Battery>),
     Headset(Option<crate::battery::Battery>),
     Show,
@@ -623,10 +606,10 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => {
                 with_state(|state| state.notify(Event::Show));
             }
-            WM_CONTEXTMENU | WM_RBUTTONUP => popup(window, false),
+            WM_CONTEXTMENU | WM_RBUTTONUP => popup(window),
             _ => {}
         },
-        PANEL_MENU => popup(window, true),
+        PANEL_MENU => popup(window),
         SET_ICONS => {
             with_state(|state| {
                 let icons = Icons::from_bits(wparam);
@@ -804,45 +787,15 @@ unsafe extern "system" fn window_proc(
     0
 }
 
-fn popup(window: HWND, panel: bool) {
+fn popup(window: HWND) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        AppendMenuW(menu, MF_STRING, MENU_SHOW as usize,
-            if panel { w!("Открыть") } else { w!("Открыть устройства") });
-        if panel {
-            AppendMenuW(menu, MF_STRING, MENU_RESTART as usize, w!("Перезапустить"));
-        } else if !crate::session::remote() {
-            AppendMenuW(menu, MF_STRING, MENU_GAMEPAD, w!("Настройки геймпада"));
-            let submenu = CreatePopupMenu();
-            if !submenu.is_null() {
-                for (i, (label, cmd)) in PAD_COMMANDS.iter().enumerate() {
-                    let checked = with_state(|s| {
-                        s.shared.as_ref().is_some_and(|pad| match cmd {
-                            Shortcut::Pause => {
-                                pad.paused.load(std::sync::atomic::Ordering::Relaxed)
-                            }
-                            Shortcut::Autostart => {
-                                pad.autostart.load(std::sync::atomic::Ordering::Relaxed)
-                            }
-                            _ => false,
-                        })
-                    })
-                    .unwrap_or(false);
-                    let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
-                    AppendMenuW(
-                        submenu,
-                        if checked { MF_CHECKED } else { MF_STRING },
-                        PAD_BASE + i,
-                        wide.as_ptr(),
-                    );
-                }
-                AppendMenuW(menu, MF_POPUP, submenu as usize, w!("Действия геймпада"));
-            }
-        }
-        AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, if panel { w!("Выйти") } else { w!("Выход") });
+        AppendMenuW(menu, MF_STRING, MENU_SHOW as usize, w!("Открыть"));
+        AppendMenuW(menu, MF_STRING, MENU_RESTART as usize, w!("Перезапустить"));
+        AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Выйти"));
         let mut point: POINT = zeroed();
         GetCursorPos(&mut point);
         SetForegroundWindow(window);
@@ -860,14 +813,6 @@ fn popup(window: HWND, panel: bool) {
         match selected as u32 {
             MENU_SHOW => {
                 with_state(|state| state.notify(Event::Show));
-            }
-            id if id as usize == MENU_GAMEPAD => {
-                with_state(|s| s.notify(Event::Gamepad));
-            }
-            id if id as usize >= PAD_BASE => {
-                if let Some((_, cmd)) = PAD_COMMANDS.get(id as usize - PAD_BASE) {
-                    with_state(|s| s.notify(Event::Shortcut(*cmd)));
-                }
             }
             MENU_RESTART => {
                 with_state(|state| state.notify(Event::Restart));
