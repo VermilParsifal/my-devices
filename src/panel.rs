@@ -13,7 +13,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::core::w;
 
 const CLASS: *const u16 = w!("MyDevicesTaskbarPanel");
-const KEY: u32 = 0xff00ff;
 const BATTERY_WIDTH: i32 = 75;
 const CONTROL_WIDTH: i32 = 44;
 const PREVIEW_TIME: Duration = Duration::from_millis(800);
@@ -527,7 +526,6 @@ impl Panel {
                     return;
                 }
                 SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, owner as isize);
-                SetLayeredWindowAttributes(self.hwnd, KEY, 255, LWA_COLORKEY);
                 self.update(self.sample);
             }
             let placement = (x, y, width, height);
@@ -544,6 +542,8 @@ impl Panel {
             {
                 self.placement = Some(placement);
                 InvalidateRect(self.hwnd, null(), 0);
+                // Publish the new alpha hit map before routing any wheel input.
+                UpdateWindow(self.hwnd);
             }
         }
     }
@@ -736,7 +736,7 @@ fn label(sample: Option<Battery>) -> String {
 }
 
 // Win32 COLORREF stores the red channel in the low byte.
-const PANEL_BG: u32 = 0x31261b;
+const ICON_MATTE: u32 = 0x31261b;
 const ICON: u32 = 0xe3caab;
 const MUTED_RED: u32 = 0x777aff;
 
@@ -782,7 +782,7 @@ fn kiyo_pixels(size: u32, covered: bool) -> image::RgbaImage {
         } else {
             ring || lens || stand
         };
-        let [r, g, b, _] = if lit { ink } else { PANEL_BG }.to_le_bytes();
+        let [r, g, b, _] = if lit { ink } else { ICON_MATTE }.to_le_bytes();
         image::Rgba([b, g, r, 255])
     });
     image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
@@ -813,7 +813,7 @@ fn bud_pixels(size: u32, right: bool, muted: bool) -> image::RgbaImage {
         let [r, g, b, _] = if (head || stem) && !grille {
             if muted { MUTED_RED } else { ICON }
         } else {
-            PANEL_BG
+            ICON_MATTE
         }
         .to_le_bytes();
         image::Rgba([b, g, r, 255])
@@ -836,7 +836,7 @@ fn msi_pixels(size: u32) -> image::RgbaImage {
         let color = if body && !sticks && !buttons && !cross {
             ICON
         } else {
-            PANEL_BG
+            ICON_MATTE
         };
         let [r, g, b, _] = color.to_le_bytes();
         image::Rgba([b, g, r, 255])
@@ -861,7 +861,7 @@ fn sun_pixels(size: u32, level: u32) -> image::RgbaImage {
         };
         let ray = (along - along.clamp(5.4, tip)).hypot(across) <= 0.78;
         let ring = (2.5..3.9).contains(&x.hypot(y));
-        let [r, g, b, _] = if ray || ring { ICON } else { PANEL_BG }.to_le_bytes();
+        let [r, g, b, _] = if ray || ring { ICON } else { ICON_MATTE }.to_le_bytes();
         image::Rgba([b, g, r, 255])
     });
     image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
@@ -869,7 +869,7 @@ fn sun_pixels(size: u32, level: u32) -> image::RgbaImage {
 
 fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size: i32) {
     thread_local! {
-        static CACHE: std::cell::RefCell<[image::RgbaImage;9]> = Default::default();
+        static CACHE: std::cell::RefCell<[[image::RgbaImage;2];9]> = Default::default();
         static CACHED_SUN: Cell<u32> = const { Cell::new(101) };
     }
     let size = size.min(width).min(height);
@@ -878,11 +878,11 @@ fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size:
     }
     CACHE.with_borrow_mut(|icons| {
         let muted = REDMI_MUTED.get() && matches!(kind, PanelIcon::Left | PanelIcon::Right);
-        let icon = &mut icons[kind as usize + if muted { 2 } else { 0 }];
+        let pair = &mut icons[kind as usize + if muted { 2 } else { 0 }];
         let level = SUN_LEVEL.get();
         let changed = matches!(kind, PanelIcon::Sun) && CACHED_SUN.replace(level) != level;
-        if changed || icon.width() != size as u32 {
-            *icon = match kind {
+        if changed || pair[0].width() != size as u32 {
+            let icon = match kind {
                 PanelIcon::Left | PanelIcon::Right => {
                     bud_pixels(size as u32, matches!(kind, PanelIcon::Right), muted)
                 }
@@ -892,7 +892,26 @@ fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size:
                 PanelIcon::Kiyo => kiyo_pixels(size as u32, false),
                 PanelIcon::Covered => kiyo_pixels(size as u32, true),
             };
+            // The dock asset and rasterized glyphs share a dark matte.
+            // Recover coverage from the channel with the greatest contrast.
+            let red = muted || matches!(kind, PanelIcon::Covered);
+            let ink = if red { MUTED_RED } else { ICON }.to_le_bytes();
+            let channel = if red { 2 } else { 0 };
+            let bg = ICON_MATTE.to_le_bytes()[2 - channel];
+            let range = u32::from(ink[2 - channel] - bg);
+            *pair = [0, 255].map(|matte| {
+                image::RgbaImage::from_fn(icon.width(), icon.height(), |x, y| {
+                    let coverage =
+                        u32::from(icon.get_pixel(x, y)[channel].saturating_sub(bg)).min(range);
+                    let blend = |c: u8| {
+                        ((u32::from(c) * coverage + matte * (range - coverage) + range / 2) / range)
+                            as u8
+                    };
+                    image::Rgba([blend(ink[2]), blend(ink[1]), blend(ink[0]), 255])
+                })
+            });
         }
+        let icon = &pair[usize::from(unsafe { GetBkColor(dc) } != 0)];
         let mut info: BITMAPINFO = unsafe { zeroed() };
         info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
         info.bmiHeader.biWidth = size;
@@ -953,22 +972,96 @@ fn dock_icon_matches_panel_at_common_scales() {
     }
 }
 
+// GDI does not preserve alpha. The difference between two matte passes
+// yields coverage, while the black pass already contains premultiplied RGB.
+fn panel_alpha(black: &mut [u8], white: &[u8]) {
+    for (p, q) in black.chunks_exact_mut(4).zip(white.chunks_exact(4)) {
+        let delta = (0..3).map(|i| q[i].saturating_sub(p[i])).min().unwrap();
+        // Zero-alpha pixels pass clicks to Explorer. Keep the entire hit area.
+        p[3] = (255 - delta).max(1);
+    }
+}
+
 fn paint(hwnd: HWND) {
     unsafe {
         let mut ps: PAINTSTRUCT = zeroed();
-        let dc = BeginPaint(hwnd, &mut ps);
+        BeginPaint(hwnd, &mut ps);
         let mut r: RECT = zeroed();
         GetClientRect(hwnd, &mut r);
+        if r.right > 0 && r.bottom > 0 {
+            present(hwnd, r);
+        }
+        EndPaint(hwnd, &ps);
+    }
+}
+
+fn present(hwnd: HWND, r: RECT) -> bool {
+    unsafe {
+        let dc = CreateCompatibleDC(null_mut());
+        if dc.is_null() {
+            return false;
+        }
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = r.right;
+        info.bmiHeader.biHeight = -r.bottom;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let mut bits = null_mut();
+        let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        if bitmap.is_null() {
+            DeleteDC(dc);
+            return false;
+        }
+        let old = SelectObject(dc, bitmap);
+        let len = r.right as usize * r.bottom as usize * 4;
+        draw_panel(dc, r, 0xffffff);
+        GdiFlush();
+        let white = std::slice::from_raw_parts(bits.cast::<u8>(), len).to_vec();
+        draw_panel(dc, r, 0);
+        GdiFlush();
+        panel_alpha(
+            std::slice::from_raw_parts_mut(bits.cast::<u8>(), len),
+            &white,
+        );
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let ok = UpdateLayeredWindow(
+            hwnd,
+            null_mut(),
+            null(),
+            &SIZE {
+                cx: r.right,
+                cy: r.bottom,
+            },
+            dc,
+            &POINT { x: 0, y: 0 },
+            0,
+            &blend,
+            ULW_ALPHA,
+        );
+        SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ok != 0
+    }
+}
+
+fn draw_panel(dc: HDC, r: RECT, matte: u32) {
+    unsafe {
         let strip = Strip::current();
         let px = |n: i32| strip.scaled(n, r.right);
         let saved = SaveDC(dc);
         let brush = GetStockObject(DC_BRUSH);
         SelectObject(dc, brush);
         SelectObject(dc, GetStockObject(NULL_PEN));
-        SetDCBrushColor(dc, KEY);
+        SetBkColor(dc, matte);
+        SetDCBrushColor(dc, matte);
         FillRect(dc, &r, brush);
-        SetDCBrushColor(dc, PANEL_BG);
-        RoundRect(dc, 0, 0, r.right + 1, r.bottom + 1, px(14), px(14));
         SetBkMode(dc, TRANSPARENT as i32);
         let draw_line = |left, right, size, weight, face, color, label: &str, row: RECT| {
             // DrawTextW can dereference the UTF-16 pointer even for a zero count.
@@ -1323,8 +1416,17 @@ fn paint(hwnd: HWND) {
             }
         }
         RestoreDC(dc, saved);
-        EndPaint(hwnd, &ps);
     }
+}
+
+#[test]
+fn transparent_panel_retains_hits_and_antialiasing() {
+    let mut pixels = [0, 0, 0, 0, 90, 70, 50, 0, 120, 150, 200, 0];
+    panel_alpha(
+        &mut pixels,
+        &[255, 255, 255, 0, 217, 197, 177, 0, 120, 150, 200, 0],
+    );
+    assert_eq!(pixels, [0, 0, 0, 1, 90, 70, 50, 128, 120, 150, 200, 255]);
 }
 
 #[cfg(test)]
@@ -1332,7 +1434,7 @@ fn paint(hwnd: HWND) {
 fn skyfall_paints_charge_only_and_returns_to_percent() {
     unsafe {
         let hwnd = CreateWindowExW(
-            0,
+            WS_EX_LAYERED,
             w!("STATIC"),
             null(),
             WS_POPUP,
@@ -1357,6 +1459,15 @@ fn skyfall_paints_charge_only_and_returns_to_percent() {
             assert!(Strip::current().keyboard.is_some());
             InvalidateRect(hwnd, null(), 0);
             paint(hwnd);
+            assert!(present(
+                hwnd,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: 384,
+                    bottom: 32
+                }
+            ));
         }
         KEYBOARD.set(prior);
         ICONS.set(icons);
