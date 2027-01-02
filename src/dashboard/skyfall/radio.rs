@@ -53,6 +53,10 @@ impl Sample {
 }
 
 fn open(wired: bool) -> Option<File> {
+    open_interface(wired, false)
+}
+
+fn open_interface(wired: bool, exclusive: bool) -> Option<File> {
     unsafe {
         let mut guid = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
@@ -62,7 +66,12 @@ fn open(wired: bool) -> Option<File> {
             (r"\\?\hid#vid_379a&pid_1807&mi_02#", "Hator 2.4G 1K")
         };
         let path = interface(&guid, ptr::null(), prefix)?;
-        let file = OpenOptions::new().access_mode(0).open(path).ok()?;
+        let mut options = OpenOptions::new();
+        options.access_mode(0);
+        if exclusive {
+            options.share_mode(0);
+        }
+        let file = options.open(path).ok()?;
         let handle = file.as_raw_handle();
         let mut name = [0u16; 128];
         if HidD_GetProductString(handle, name.as_mut_ptr().cast(), size_of_val(&name) as u32) == 0
@@ -163,6 +172,26 @@ fn query_model(
     None
 }
 
+// One complete reply can survive an interrupted model read across app restarts.
+// Only the background status reader may discard it, under BUS and with the
+// service interface closed to other readers/writers. Never use it as identity.
+fn stalled_reply(status: &[u8; 64]) -> bool {
+    battery(status).is_some() && status[0] == 1 && status[4] == 1 && status[5] == 1
+}
+fn recover_status(
+    first: [u8; 64],
+    mut read: impl FnMut(u8) -> Option<[u8; 64]>,
+) -> Option<[u8; 64]> {
+    if !stalled_reply(&first) { return None; }
+    for _ in 0..2 {
+        let next = read(0xf7)?;
+        if next[..7] != first[..7] { return None; }
+    }
+    read(0xfc)?;
+    let fresh = read(0xf7)?;
+    (fresh[0] == 0 && fresh[5] == 1 && battery(&fresh).is_some()).then_some(fresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,6 +256,30 @@ mod tests {
         );
         status[3] = 1;
         assert_eq!(query_model(status, |_, _| panic!(), |_| {}), None);
+    }
+
+    #[test]
+    fn stale_response_is_discarded_only_after_stable_online_status() {
+        let mut pending = [0; 64];
+        pending[..7].copy_from_slice(&[1, 47, 0, 0, 1, 1, 1]);
+        let mut ready = pending;
+        ready[0] = 0;
+        let mut old = [0; 64];
+        old[0] = 143;
+        let mut sequence = [(247,pending),(247,pending),(252,old),(247,ready)].into_iter();
+        assert_eq!(recover_status(pending, |cmd| {
+            let (expected, result) = sequence.next().unwrap();
+            assert_eq!(cmd, expected);
+            Some(result)
+        }), Some(ready));
+        assert!(sequence.next().is_none());
+        assert!(recover_status(pending, |c| {assert_eq!(c,247); Some(ready)}).is_none());
+        assert!(recover_status(pending, |_| Some(pending)).is_none());
+        for (index, value) in [(3,1),(5,0),(6,0),(0,0)] {
+            let mut busy = pending;
+            busy[index]=value;
+            assert!(recover_status(busy, |_|panic!()).is_none());
+        }
     }
 
     #[test]
@@ -305,8 +358,28 @@ pub(super) fn read(previous: &Sample) -> Sample {
         result.error = Some("Приёмник не ответил. Повтори чтение.");
         return result;
     };
+    let recovered = stalled_reply(&status);
+    let (file, status) = if recovered {
+        // Normal transactions are much shorter than this grace period.
+        thread::sleep(Duration::from_millis(450));
+        drop(file);
+        let Some(exclusive) = open_interface(false, true) else {
+            result.error = Some("Приёмник занят. Закрой SyncHUB.");
+            return result;
+        };
+        let Some(fresh) = recover_status(status, |cmd| {
+            thread::sleep(Duration::from_millis(120));
+            request(&exclusive, &[cmd], true)
+        }) else {
+            result.error = Some(NO_MODEL);
+            return result;
+        };
+        (exclusive, fresh)
+    } else {
+        (file, status)
+    };
     if let Some(level) = battery(&status) {
-        if !known || previous.level.is_none() || status[5] == 0 {
+        if recovered || !known || previous.level.is_none() || status[5] == 0 {
             match verify(&file, &status) {
                 Some(true) => (),
                 Some(false) => {

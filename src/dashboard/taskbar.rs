@@ -182,6 +182,23 @@ impl Drop for Worker {
 
 const ALL: usize = STATES.len();
 
+fn acrylic_transparency(alpha: u8) -> u8 {
+    (((255 - u16::from(alpha)) * 100 + 127) / 255) as u8
+}
+
+fn acrylic_alpha(percent: u8) -> u8 {
+    (((100 - u16::from(percent.min(100))) * 255 + 50) / 100) as u8
+}
+
+#[test]
+fn acrylic_slider_preserves_percent_and_direction() {
+    assert_eq!(acrylic_alpha(100), 0);
+    assert_eq!(acrylic_alpha(0), 255);
+    for percent in 0..=100 {
+        assert_eq!(acrylic_transparency(acrylic_alpha(percent)), percent);
+    }
+}
+
 fn clear_opaque_alpha_for_mode(v: &mut Value, mode_id: &str) {
     if matches!(mode_id, "clear" | "blur" | "acrylic") {
         let mut rgba = Style::read(v).tint.to_le_bytes();
@@ -431,16 +448,27 @@ impl Editor {
                     ui.label("Цвет");
                     let mut rgb = [rgba[0], rgba[1], rgba[2]];
                     let color = ui.color_edit_button_srgb(&mut rgb).changed();
-                    let alpha = style.mode != 1
-                        && ui
-                            .add(egui::Slider::new(&mut rgba[3], 0..=255).text("Непрозрачность"))
+                    let alpha = if style.mode == 4 {
+                        let mut percent = acrylic_transparency(rgba[3]);
+                        let edited = ui.add(egui::Slider::new(&mut percent, 0..=100)
+                            .suffix(" %").text("Прозрачность акрила"))
+                            .on_hover_text("При 100 % остаётся размытие без цветной заливки. Для фона без размытия выбери «Прозрачный».")
                             .changed();
+                        if edited {
+                            rgba[3] = acrylic_alpha(percent);
+                        }
+                        edited
+                    } else {
+                        style.mode != 1 && ui
+                            .add(egui::Slider::new(&mut rgba[3], 0..=255).text("Непрозрачность"))
+                            .changed()
+                    };
                     if color || alpha {
                         rgba[..3].copy_from_slice(&rgb);
                         v["color"] = format!("#{:08X}", u32::from_be_bytes(rgba)).into();
                         style_changed = true
                     }
-                    if matches!(style.mode, 2 | 3 | 4) && rgba[3] == 255 {
+                    if matches!(style.mode, 2 | 3) && rgba[3] == 255 {
                         ui.colored_label(SUN, "Непрозрачность 255 перекрывает прозрачность и размытие");
                         if ui.small_button("Сделать прозрачным").clicked() {
                             rgba[3] = 0;

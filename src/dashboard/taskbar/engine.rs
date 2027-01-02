@@ -22,23 +22,23 @@ unsafe extern "C" {
     fn taskbar_set_wca(hwnd: HWND, state: i32, flags: i32, color: u32) -> i32;
 }
 
-fn apply_taskbar_wca(bars: &[(HWND, Style)], force_clear: bool) {
-    for &(hwnd, st) in bars {
-        let (state, flags, color) = if force_clear {
-            (0, 0, 0)
-        } else {
-            match st.mode {
-                // blur (3) & acrylic (4): let WCA blur the wallpaper behind transparent BackgroundFill.
-                // Alpha 0 in WCA acrylic disables blur on Win11, so pass 0x01000000 while XAML tints.
-                3 => (3, 0, 0),
-                4 => (4, 2, 0x0100_0000),
-                _ => (0, 0, 0),
-            }
-        };
-        unsafe {
-            taskbar_set_wca(hwnd, state, flags, color);
+// Only the explicit blur preset owns an HWND accent. Clearing a native
+// accent on every enable leaves XAML acrylic black until Explorer repaints.
+fn update_window_blur(previous: &mut Vec<HWND>, bars: &[(HWND, Style)], refresh: bool) {
+    let current: Vec<_> = bars.iter()
+        .filter_map(|&(hwnd, style)| (style.mode == 3).then_some(hwnd))
+        .collect();
+    for &hwnd in previous.iter() {
+        if !current.contains(&hwnd) {
+            unsafe { taskbar_set_wca(hwnd, 0, 0, 0); }
         }
     }
+    for &hwnd in &current {
+        if refresh || !previous.contains(&hwnd) {
+            unsafe { taskbar_set_wca(hwnd, 3, 0, 0); }
+        }
+    }
+    *previous = current;
 }
 
 pub(super) const MENUS: [(&str, &str, &str, &str); 10] = [
@@ -261,6 +261,7 @@ struct HostState {
     pipe: Option<Pipe>,
     retry_at: Instant,
     ready_since: Option<Instant>,
+    checked_at: Option<Instant>,
     resets: VecDeque<Instant>,
     sent: HashMap<String, Style>,
     note: String,
@@ -274,6 +275,7 @@ impl HostState {
             pipe: None,
             retry_at: Instant::now(),
             ready_since: None,
+            checked_at: None,
             resets: VecDeque::new(),
             sent: HashMap::new(),
             note: "Ожидание".into(),
@@ -320,7 +322,17 @@ impl HostState {
         explorer_bar: HWND,
         explorer_ready: bool,
     ) {
-        let pid = unsafe { xaml_styler_find_pid(wide(self.def.exe).as_ptr()) };
+        // Stable shells do not need a full system process snapshot on each
+        // 350 ms style tick. Style changes still go out immediately.
+        let pid = if self.pipe.is_some()
+            && self.checked_at.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            self.pid
+        } else {
+            if self.pipe.is_none() && Instant::now() < self.retry_at { return; }
+            self.checked_at = Some(Instant::now());
+            unsafe { xaml_styler_find_pid(wide(self.def.exe).as_ptr()) }
+        };
         if pid == 0 {
             if self.pipe.is_some() {
                 self.drop_pipe(false);
@@ -328,6 +340,7 @@ impl HostState {
             }
             self.pid = 0;
             self.ready_since = None;
+            self.retry_at = Instant::now() + Duration::from_secs(3);
             self.note = "Не запущен".into();
             return;
         }
@@ -445,7 +458,7 @@ impl HostState {
             return;
         }
         self.note = if active_count > 0 {
-            format!("Активно ({active_count})")
+            format!("Включено групп · {active_count}")
         } else {
             "Подключено".into()
         };
@@ -519,9 +532,12 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
     };
     let mut hosts: Vec<HostState> = HOSTS.iter().map(HostState::new).collect();
     let mut last_status = String::new();
+    let mut dump_warning = String::new();
     let mut stamp = None;
     let mut settings = Value::Null;
-    let mut last_wca: Vec<(HWND, i32)> = Vec::new();
+    let mut blurred_windows = Vec::new();
+    let mut refresh_backdrop = false;
+    let started = Instant::now();
 
     loop {
         let modified = fs::metadata(&config).and_then(|m| m.modified()).ok();
@@ -543,26 +559,9 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
 
         let status_text = if let Some(msg) = pause {
             for h in &mut hosts {
-                h.restore();
+                if !h.sent.is_empty() { h.restore(); }
             }
-            if !last_wca.is_empty() {
-                let clear: Vec<_> = last_wca
-                    .iter()
-                    .map(|&(hwnd, _)| {
-                        (
-                            hwnd,
-                            Style {
-                                mode: 0,
-                                tint: 0,
-                                radius: 0.,
-                                line: false,
-                            },
-                        )
-                    })
-                    .collect();
-                apply_taskbar_wca(&clear, true);
-                last_wca.clear();
-            }
+            update_window_blur(&mut blurred_windows, &[], false);
             msg.to_owned()
         } else {
             let bridge = unsafe {
@@ -575,11 +574,8 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             };
             let explorer_ready = !bridge.is_null();
             let bars = state::bars(&settings);
-            let wca_key: Vec<(HWND, i32)> = bars.iter().map(|&(h, s)| (h, s.mode)).collect();
-            if wca_key != last_wca {
-                apply_taskbar_wca(&bars, false);
-                last_wca = wca_key;
-            }
+            update_window_blur(&mut blurred_windows, &bars, refresh_backdrop);
+            refresh_backdrop = false;
             let tb_style = bars
                 .first()
                 .map(|&(_, s)| s)
@@ -590,9 +586,18 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             });
             let mut connected = 0usize;
             let mut lines = Vec::with_capacity(hosts.len() + 1);
-            for h in &mut hosts {
+            // Give the device dashboard time to start. Avoid simultaneous
+            // initial layout work in all five Windows surfaces.
+            for (index, h) in hosts.iter_mut().enumerate() {
                 if h.needs_connection(&settings, tb_active) {
-                    h.sync(&dll, &settings, tb_style, bar, explorer_ready);
+                    if started.elapsed() < Duration::from_millis(1200 + index as u64 * 850) {
+                        h.note = "Ожидание запуска".into();
+                    } else {
+                        let first_layout = index == 0 && h.pipe.is_none();
+                        h.sync(&dll, &settings, tb_style, bar, explorer_ready);
+                        // Explorer can reset the material during first layout.
+                        if first_layout && h.pipe.is_some() && tb_style.mode == 3 { refresh_backdrop = true; }
+                    }
                 } else {
                     h.note = "Системный".into();
                 }
@@ -604,6 +609,9 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             format!("XAML-движок · подключено {connected}/{}\n{}", hosts.len(), lines.join("\n"))
         };
 
+        let status_text = if pause.is_none() && !dump_warning.is_empty() {
+            format!("{status_text}\n{dump_warning}")
+        } else { status_text };
         if last_status != status_text {
             let _ = fs::write(&status, &status_text);
             last_status = status_text;
@@ -612,8 +620,13 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
         if dump_req.exists() {
             let _ = fs::remove_file(&dump_req);
             let mut text = String::new();
+            dump_warning.clear();
             for h in &mut hosts {
-                text.push_str(&h.dump());
+                let report = h.dump();
+                if report.contains("(read timeout)") || report.contains("write failed") {
+                    dump_warning.push_str(&format!("{} · нет ответа при последнем снимке XAML\n", h.def.label));
+                }
+                text.push_str(&report);
                 text.push('\n');
             }
             let _ = fs::write(&dump_out, text);
@@ -629,23 +642,7 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
         }
     }
 
-    if !last_wca.is_empty() {
-        let clear: Vec<_> = last_wca
-            .iter()
-            .map(|&(hwnd, _)| {
-                (
-                    hwnd,
-                    Style {
-                        mode: 0,
-                        tint: 0,
-                        radius: 0.,
-                        line: false,
-                    },
-                )
-            })
-            .collect();
-        apply_taskbar_wca(&clear, true);
-    }
+    update_window_blur(&mut blurred_windows, &[], false);
     for h in &mut hosts {
         h.drop_pipe(true);
     }
