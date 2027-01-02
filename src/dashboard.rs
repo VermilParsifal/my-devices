@@ -116,6 +116,7 @@ impl Dashboard {
             .unwrap_or_default();
         let remote = crate::session::remote();
         let gamepad = gamepad::Gamepad::with_remote(remote);
+        let presets = presets::Controls::new(context);
         let mic = microphone::Client::start(context.clone());
         let mic_tray = crate::mic_tray::MicTray::start(context.clone());
         let mouse = pulsar::Editor::new(context.clone());
@@ -130,7 +131,7 @@ impl Dashboard {
             gamepad.shared.clone(),
         );
         let mut app = Self {
-            deck: deck::Editor::new(mic.clone(), redmi.clone()),
+            deck: deck::Editor::new(mic.clone(), redmi.clone(), presets.commands.clone()),
             keyboard: Default::default(),
             mouse,
             mic,
@@ -140,7 +141,7 @@ impl Dashboard {
             headphones: Default::default(),
             redmi,
             transfer: Default::default(),
-            presets: presets::Controls::new(context),
+            presets,
             camera: kiyo::CameraPage::watching(context),
             gamepad,
             remote,
@@ -306,6 +307,10 @@ impl Dashboard {
         self.section_header(ui, "Экраны", true);
         layout_preview(ui, &self.snapshot.layout, self.loaded);
         ui.add_space(14.0);
+        if self.remote {
+            ui.colored_label(MUTED, "По RDP доступен только просмотр экранов сеанса");
+            return;
+        }
         self.monitor_section(ui);
         ui.add_space(7.0);
         self.presets.show(ui, &self.snapshot.layout);
@@ -488,6 +493,9 @@ impl Dashboard {
                         self.refresh();
                     }
                     return;
+                }
+                if self.remote && display_tile {
+                    ui.disable();
                 }
                 let index = range.start + offset;
                 let presence = self
@@ -728,10 +736,8 @@ impl eframe::App for Dashboard {
                                 Page::Devices => {
                                     self.header(ui);
                                     ui.add_space(22.0);
-                                    ui.add_enabled_ui(!self.remote, |ui| {
-                                        let title = if self.remote { "Периферия · недоступна по RDP" } else { "Периферия" };
-                                        self.device_section(ui, 0..7, title, true);
-                                    });
+                                    let title = if self.remote { "Периферия · недоступна по RDP" } else { "Периферия" };
+                                    self.device_section(ui, 0..7, title, true);
                                     ui.add_space(8.0);
                                     if let Some(section) = Self::computer_menu(ui) {
                                         self.page = Page::Computer(section);
@@ -849,7 +855,9 @@ fn display_labels() {
 fn displays_tile(ui: &mut Ui, width: f32, layout: &[Placement], loaded: bool) -> bool {
     let tv = layout.iter().any(|d| d.slot == Some(3));
     let count = layout.iter().filter(|d| d.slot != Some(3)).count();
-    let detail = if loaded {
+    let detail = if loaded && (crate::session::remote() || crate::session::play()) {
+        screen_summary(layout.len(), crate::session::remote(), crate::session::play())
+    } else if loaded {
         display_count(count, tv)
     } else {
         "Определяем…".into()
@@ -919,11 +927,31 @@ fn navigation_tile(
         .clicked()
 }
 
+fn screen_summary(count: usize, rdp: bool, play: bool) -> String {
+    let noun = match (count % 100, count % 10) {
+        (11..=14, _) => "экранов",
+        (_, 1) => "экран",
+        (_, 2..=4) => "экрана",
+        _ => "экранов",
+    };
+    let suffix = if rdp { " · RDP" } else if play { " · Remote Play" } else { "" };
+    format!("{count} {noun}{suffix}")
+}
+
+#[test]
+fn session_screen_counts() {
+    assert_eq!(screen_summary(4, false, false), "4 экрана");
+    assert_eq!(screen_summary(1, false, true), "1 экран · Remote Play");
+    assert_eq!(screen_summary(2, true, true), "2 экрана · RDP");
+}
+
 fn layout_preview(ui: &mut Ui, displays: &[Placement], loaded: bool) {
     panel().fill(Color32::from_rgb(19, 29, 40)).show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.label(
-                RichText::new("Расположение в Windows")
+                RichText::new(if loaded {
+                    format!("Расположение в Windows · {}", screen_summary(displays.len(), crate::session::remote(), crate::session::play()))
+                } else { "Расположение в Windows".into() })
                     .size(15.0)
                     .strong()
                     .color(TEXT),
@@ -973,14 +1001,19 @@ fn layout_preview(ui: &mut Ui, displays: &[Placement], loaded: bool) {
                 StrokeKind::Inside,
             );
 
-            let short = display.slot.map_or_else(
-                || display.source.trim_start_matches(r"\\.\"),
-                |slot| match slot {
-                    1 => "2E Gaming",
-                    3 => "Haier TV",
-                    _ => DISPLAY_LABELS[slot],
-                },
-            );
+            let remote_name = format!("RDP {}", index + 1);
+            let short = if crate::session::remote() {
+                remote_name.as_str()
+            } else {
+                display.slot.map_or_else(
+                    || display.source.trim_start_matches(r"\\.\"),
+                    |slot| match slot {
+                        1 => "2E Gaming",
+                        3 => "Haier TV",
+                        _ => DISPLAY_LABELS[slot],
+                    },
+                )
+            };
             let name = display.slot.map_or(short, |slot| DISPLAY_NAMES[slot]);
             let label =
                 ui.painter()

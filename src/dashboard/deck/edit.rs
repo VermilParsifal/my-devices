@@ -199,6 +199,7 @@ impl Editor {
         } else {
             &[
                 ("Управление", &["hotkey", "website", "open", "brightness"]),
+                ("Экраны", &["display_toggle"]),
                 ("Курсор", &["cursor_center","cursor_tv"]),
                 ("Навигация", &["rotate", "next", "previous"]),
                 ("Звук", &["mic", "mute", "up", "down"]),

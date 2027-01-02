@@ -89,6 +89,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("mute", "Звук Windows"),
     ("brightness", "Яркость"),
     ("cursor_center", "Курсор в центр основного экрана"),
+    ("display_toggle", "ТВ ↔ Все мониторы"),
     ("cursor_tv", "Блокировка курсора на ТВ"),
     ("toggle", "Переключить аудиовыход"),
     ("output_prev", "Предыдущий выход"),
@@ -403,7 +404,7 @@ impl Book {
             }
             let plain = k.image.is_empty()
                 && !audio_picker::handles(&k.action)
-                && !matches!(k.action.as_str(),"cursor_center"|"cursor_tv")
+                && !matches!(k.action.as_str(),"cursor_center"|"cursor_tv"|"display_toggle")
                 && !matches!(k.action.as_str(), "toggle" | "mute");
             if let Some(background) = bg.cells.get(&i).filter(|_| !bg.hide_cells) {
                 if plain {

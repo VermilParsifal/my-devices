@@ -1,4 +1,6 @@
-const ICONS: [&str; 7] = [
+const ICONS: [&str; 9] = [
+    "screen-one",
+    "screen-many",
     "cursor-center",
     "tv-lock",
     "wave-left",
@@ -12,7 +14,10 @@ pub(super) fn custom(id: &str) -> bool {
 }
 
 fn shape(id: &str, x: f32, y: f32) -> bool {
-    if matches!(id, "cursor-center" | "tv-lock") {
+    if matches!(
+        id,
+        "cursor-center" | "tv-lock" | "screen-one" | "screen-many"
+    ) {
         let line = |ax: f32, ay: f32, bx: f32, by: f32, r: f32| {
             let u = bx - ax;
             let v = by - ay;
@@ -24,6 +29,22 @@ fn shape(id: &str, x: f32, y: f32) -> bool {
             let b = (y - cy).abs() - h / 2. + r;
             a.max(0.).hypot(b.max(0.)) + a.max(b).min(0.) - r
         };
+        if id == "screen-one" {
+            return rect(42., 38., 60., 38., 4.).abs() < 2.
+                || line(25., 57., 19., 65., 2.)
+                || line(59., 57., 65., 65., 2.)
+                || line(22., 37., 32., 27., 1.7)
+                || line(30., 39., 36., 33., 1.7);
+        }
+        if id == "screen-many" {
+            let front = rect(42., 45., 42., 28., 3.);
+            return front.abs() < 1.9
+                || line(42., 59., 42., 67., 2.)
+                || line(32., 68., 52., 68., 2.)
+                || (front > 5.
+                    && (rect(24., 31., 32., 25., 3.).abs() < 1.8
+                        || rect(60., 31., 32., 25., 3.).abs() < 1.8));
+        }
         if id == "cursor-center" {
             let arrow = [
                 (37., 26.),
@@ -90,7 +111,7 @@ fn shape(id: &str, x: f32, y: f32) -> bool {
 }
 
 pub(super) fn paint(id: &str, img: &mut image::RgbImage, ink: [u8; 3]) {
-    static MASKS: std::sync::OnceLock<[image::GrayImage; 7]> = std::sync::OnceLock::new();
+    static MASKS: std::sync::OnceLock<[image::GrayImage; ICONS.len()]> = std::sync::OnceLock::new();
     let masks = MASKS.get_or_init(|| {
         ICONS.map(|name| {
             let hi = image::GrayImage::from_fn(340, 340, |x, y| {
@@ -117,8 +138,10 @@ pub(super) fn paint(id: &str, img: &mut image::RgbImage, ink: [u8; 3]) {
 #[test]
 fn cursor_tiles() {
     use super::{Book, Key, render};
-    let mut samples = image::RgbImage::new(340, 85);
+    let mut samples = image::RgbImage::new(510, 85);
     for (n, (id, feedback, color)) in [
+        ("display_toggle", "one", [255; 3]),
+        ("display_toggle", "many", [255; 3]),
         ("cursor_center", "", [255; 3]),
         ("cursor_tv", "", [255; 3]),
         ("cursor_tv", "locked", [255, 35, 46]),

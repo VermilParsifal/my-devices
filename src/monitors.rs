@@ -130,7 +130,7 @@ fn run(context: &Context, commands: &Receiver<Command>, updates: &Sender<Snapsho
         }
 
         let changed = batch.iter().any(|c| matches!(c, Command::DisplayChanged));
-        let refresh = changed
+        let refresh = changed || layout.len() != active_count()
             || batch
                 .iter()
                 .any(|command| matches!(command, Command::Refresh));
@@ -319,6 +319,11 @@ struct DisplayPath {
     placement: Placement,
 }
 
+pub(crate) fn active_count() -> usize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CMONITORS};
+    unsafe { GetSystemMetrics(SM_CMONITORS).max(0) as usize }
+}
+
 fn display_paths() -> Vec<DisplayPath> {
     let mut paths = Vec::<DisplayPath>::new();
     unsafe {
@@ -418,6 +423,7 @@ fn feedback_uses_primary_then_first_available_monitor() {
 #[ignore = "reads the current desktop, DDC brightness and device presence without writing"]
 fn live_discovery() {
     let (screens, layout) = discover();
+    assert_eq!(active_count(), layout.len());
     for p in &layout {
         println!(
             "{} {:?} primary={} {:?}",

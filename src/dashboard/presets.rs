@@ -31,26 +31,73 @@ fn active(layout: &[Placement]) -> Option<Preset> {
         _ => None,
     }
 }
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
+
+enum CommandRequest {
+    Select(Preset),
+    Toggle,
+}
+impl CommandRequest {
+    fn target(self, count: usize) -> Preset {
+        match self {
+            Self::Select(p) => p,
+            Self::Toggle if count > 1 => Tv,
+            Self::Toggle => All,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Controller {
+    tx: mpsc::Sender<CommandRequest>,
+    busy: Arc<AtomicBool>,
+}
+impl Controller {
+    fn submit(&self, command: CommandRequest) -> bool {
+        if self.busy.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        if self.tx.send(command).is_err() {
+            self.busy.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+    pub fn toggle(&self) -> bool {
+        self.submit(CommandRequest::Toggle)
+    }
+}
+
 enum Update {
+    LayoutChanged,
     Busy,
     Done(Result<String>),
 }
 #[derive(Default)]
 pub(super) struct Controls {
-    commands: Option<mpsc::Sender<Preset>>,
+    pub(super) commands: Option<Controller>,
     updates: Option<Receiver<Update>>,
     pending: bool,
     status: Option<Result<String>>,
 }
 impl Controls {
     pub fn new(ctx: &Context) -> Self {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::channel::<CommandRequest>();
+        let busy = Arc::new(AtomicBool::new(false));
+        let commands = Controller {
+            tx,
+            busy: busy.clone(),
+        };
         let (send, updates) = mpsc::channel();
         let ctx = ctx.clone();
         thread::spawn(move || {
             let mut saved = None;
             let mut monitor = steam::Monitor::default();
             let mut handled = 0;
+            let mut count = crate::monitors::active_count();
             let mut local = None;
             let mut sample = Instant::now() - Duration::from_secs(10);
             let notify = |update| {
@@ -58,6 +105,12 @@ impl Controls {
                 ctx.request_repaint();
             };
             loop {
+                // WM_DISPLAYCHANGE may precede the final topology after a session handoff.
+                let current = crate::monitors::active_count();
+                if current != count {
+                    count = current;
+                    notify(Update::LayoutChanged);
+                }
                 let active = monitor.scan();
                 if crate::session::set_play(active) {
                     ctx.request_repaint();
@@ -65,10 +118,11 @@ impl Controls {
                 if !crate::session::remote()
                     && !crate::session::locked(crate::session::generation())
                 {
-                    if active && handled != monitor.started {
+                    if active && handled != monitor.started && !busy.swap(true, Ordering::AcqRel) {
                         handled = monitor.started;
                         notify(Update::Busy);
                         let result = steam::enter(&mut monitor, &mut saved, local.as_ref());
+                        busy.store(false, Ordering::Release);
                         notify(Update::Done(result));
                     } else if !active && sample.elapsed() >= Duration::from_secs(5) {
                         sample = Instant::now();
@@ -80,13 +134,16 @@ impl Controls {
                     }
                 }
                 match rx.recv_timeout(Duration::from_millis(750)) {
-                    Ok(preset) => {
+                    Ok(command) => {
+                        notify(Update::Busy);
+                        let preset = command.target(crate::monitors::active_count());
                         let result = switch(preset, &mut saved, false).and_then(|msg| {
                             if preset == All {
                                 steam::restore()?;
                             }
                             Ok(msg)
                         });
+                        busy.store(false, Ordering::Release);
                         notify(Update::Done(result));
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -95,7 +152,7 @@ impl Controls {
             }
         });
         Self {
-            commands: Some(tx),
+            commands: Some(commands),
             updates: Some(updates),
             ..Default::default()
         }
@@ -105,6 +162,7 @@ impl Controls {
         if let Some(rx) = &self.updates {
             for update in rx.try_iter() {
                 match update {
+                    Update::LayoutChanged => refresh = true,
                     Update::Busy => {
                         self.pending = true;
                         self.status = None;
@@ -189,7 +247,7 @@ impl Controls {
                         if self
                             .commands
                             .as_ref()
-                            .is_some_and(|tx| tx.send(preset).is_ok())
+                            .is_some_and(|tx| tx.submit(CommandRequest::Select(preset)))
                         {
                             self.pending = true;
                             self.status = None;
@@ -385,4 +443,19 @@ fn disclosure_opens_and_closes_without_switching() {
         assert_eq!(heights[0], heights[6]);
         assert!(!controls.pending);
     }
+}
+
+#[test]
+fn deck_uses_current_desktop_and_ignores_repeat_during_switch() {
+    let (tx, rx) = mpsc::channel();
+    let c = Controller {
+        tx,
+        busy: Default::default(),
+    };
+    assert!(c.toggle());
+    assert!(!c.clone().toggle());
+    assert_eq!(rx.recv().unwrap().target(4), Tv);
+    assert!(rx.try_recv().is_err());
+    assert_eq!(CommandRequest::Toggle.target(1), All);
+    assert_eq!(CommandRequest::Select(Dell).target(4), Dell);
 }

@@ -69,9 +69,9 @@ impl Drop for Client {
 impl Client {
     #[cfg(test)]
     pub fn start(mic: microphone::Client) -> Self {
-        Self::with_buds(mic, None)
+        Self::with_buds(mic, None, None)
     }
-    pub fn with_buds(mic: microphone::Client, redmi: Option<crate::redmi::Watch>) -> Self {
+    pub fn with_buds(mic: microphone::Client, redmi: Option<crate::redmi::Watch>, screens: Option<presets::Controller>) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let out = status.clone();
@@ -85,6 +85,7 @@ impl Client {
                 test: false,
                 mic,
                 redmi,
+                screens,
                 cache: Default::default(),
                 light: 70,
             };
@@ -259,6 +260,7 @@ struct Runtime {
     test: bool,
     mic: microphone::Client,
     redmi: Option<crate::redmi::Watch>,
+    screens: Option<presets::Controller>,
     cache: std::collections::HashMap<Pos, Tiles>,
     light: u8,
 }
@@ -579,6 +581,7 @@ impl Runtime {
                             || matches!(
                                 k.action.as_str(),
                                 "cursor_tv"
+                                    | "display_toggle"
                                     | "output_apply"
                                     | "toggle"
                                     | "mute"
@@ -593,6 +596,8 @@ impl Runtime {
                                 "СТОП".into()
                             } else if k.action == "cursor_tv" {
                                 tv_lock.feedback().into()
+                            } else if k.action == "display_toggle" {
+                                if crate::monitors::active_count() == 1 { "one" } else { "many" }.into()
                             } else if k.action == "output_apply" {
                                 picker.face(
                                     outputs
@@ -863,6 +868,10 @@ impl Runtime {
                     status.pos = pos;
                     status.navigation += 1;
                     dirty = true;
+                } else if k.action == "display_toggle" {
+                    if !self.screens.as_ref().is_some_and(|c| c.toggle()) {
+                        self.out.lock().unwrap().notice = "Переключение экранов занято или недоступно".into();
+                    }
                 } else if matches!(k.action.as_str(), "cursor_center" | "cursor_tv") {
                     let result = if k.action == "cursor_center" {
                         crate::functions::cursor::center()

@@ -85,8 +85,8 @@ fn blank() -> Book {
     b
 }
 impl Editor {
-    pub fn new(mic: microphone::Client, redmi:crate::redmi::Watch) -> Self {
-        let client = worker::Client::with_buds(mic,Some(redmi));
+    pub fn new(mic: microphone::Client, redmi:crate::redmi::Watch, screens: Option<presets::Controller>) -> Self {
+        let client = worker::Client::with_buds(mic, Some(redmi), screens);
         let mut message = String::new();
         let book = if dir().join("profiles.json").exists() {
             Book::load(|book| {

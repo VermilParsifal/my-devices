@@ -100,9 +100,11 @@ pub(super) fn display_on(
     continuous: bool,
     base: Option<RgbImage>,
 ) -> RgbImage {
-    if matches!(k.action.as_str(), "cursor_center" | "cursor_tv") {
+    if matches!(k.action.as_str(), "cursor_center" | "cursor_tv" | "display_toggle") {
         let mut face = k.clone();
-        face.image = if k.action == "cursor_center" {
+        face.image = if k.action == "display_toggle" {
+            if value == "one" { "screen-one" } else { "screen-many" }
+        } else if k.action == "cursor_center" {
             "cursor-center"
         } else {
             "tv-lock"
