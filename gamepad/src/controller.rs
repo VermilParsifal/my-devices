@@ -99,35 +99,63 @@ impl Canvas<'_> {
         }
     }
 
-    // Cross sections from the shoulder to the base of each grip. The inner
-    // contour separates into two handles below the central faceplate.
-    fn shell(&self, sign: f32) {
-        let rows = [
-            (55., 0., 125.),
-            (56., 0., 143.),
-            (60., 0., 160.),
-            (67., 0., 174.),
-            (78., 0., 185.),
-            (93., 0., 194.),
-            (115., 0., 201.),
-            (147., 0., 209.),
-            (184., 0., 216.),
-            (222., 0., 221.),
-            (238., 0., 222.),
-            (240., 70., 222.),
-            (244., 92., 222.),
-            (252., 105., 222.),
-            (270., 118., 221.),
-            (289., 131., 219.),
-            (302., 143., 215.),
-            (310., 154., 208.),
-            (315., 166., 198.),
-            (317., 178., 187.),
-        ];
+    fn shoulder(&self, x: f32, left: bool, trigger: u8, bumper: bool, value: &str) {
+        self.pill(x, 36., 84., 48., INK);
+        self.label(
+            x,
+            20.,
+            &format!("{}   {value}", if left { "LT" } else { "RT" }),
+            13.,
+            if trigger > 0 { MINT } else { PAPER },
+        );
+        self.pill(x, 32., 68., 4., EDGE);
+        let bar = 68. * trigger as f32 / 255.;
+        if bar > 0. {
+            self.pill(x - 34. + bar / 2., 32., bar, 4., MINT);
+        }
+        self.pill(x, 49., 105., 20., if bumper { MINT } else { SLATE });
+        self.label(
+            x,
+            48.,
+            if left { "LB" } else { "RB" },
+            12.,
+            if bumper { INK } else { PAPER },
+        );
+    }
+    fn face_buttons(&self, s: &RawState) {
+        for (x, y, label, on, color) in [
+            (399., 92., "Y", s.y, GOLD),
+            (429., 122., "B", s.b, Color::from_rgb(255, 135, 141)),
+            (399., 152., "A", s.a, MINT),
+            (369., 122., "X", s.x, Color::from_rgb(126, 192, 255)),
+        ] {
+            self.key(x, y, 13., label, on, color);
+        }
+        self.disk(209., 192., 38., SLATE, EDGE);
+        for dir in 0..4u8 {
+            let v = [vec2(0., -1.), vec2(1., 0.), vec2(0., 1.), vec2(-1., 0.)][dir as usize];
+            let on = s.hat < 8 && matches!((s.hat + 8 - dir * 2) % 8, 0 | 1 | 7);
+            let xy = vec2(209., 192.) + v * 20.;
+            self.pill(
+                xy.x,
+                xy.y,
+                19. + v.x.abs() * 5.,
+                19. + v.y.abs() * 5.,
+                if on { MINT } else { INK },
+            );
+            let a = xy + v * 4.;
+            for sign in [-1., 1.] {
+                let b = xy - v + v.rot90() * 4. * sign;
+                self.line(a.x, a.y, b.x, b.y, 1.4, if on { INK } else { EDGE });
+            }
+        }
+        self.pill(209., 192., 20., 20., INK);
+    }
+    fn shell_mesh(&self, sign: f32, rows: &[(f32, f32, f32)], split: usize) {
         let mut mesh = Mesh::default();
         let mut outside = Vec::new();
         let mut inside = Vec::new();
-        for (i, (y, a, b)) in rows.into_iter().enumerate() {
+        for (i, (y, a, b)) in rows.iter().copied().enumerate() {
             let x = |v: f32| 270. + sign * v;
             outside.push(self.at(x(b), y));
             inside.push(self.at(x(a), y));
@@ -154,10 +182,88 @@ impl Canvas<'_> {
             }
         }
         self.p.add(Shape::mesh(mesh));
-        outside.extend(inside[10..].iter().rev().copied());
+        outside.extend(inside[split..].iter().rev().copied());
         self.p
             .add(Shape::line(outside, Stroke::new(1.3 * self.k, EDGE)));
-        self.line(270., 55., 270. + sign * 125., 55., 1.4, EDGE);
+        self.line(
+            270. + sign * rows[0].1,
+            rows[0].0,
+            270. + sign * rows[0].2,
+            rows[0].0,
+            1.4,
+            EDGE,
+        );
+    }
+
+    fn gc30_shell(&self, sign: f32) {
+        let rows = [
+            (56., 111., 134.),
+            (58., 98., 148.),
+            (63., 86., 160.),
+            (71., 66., 171.),
+            (74., 45., 175.),
+            (75., 0., 176.),
+            (91., 0., 184.),
+            (120., 0., 195.),
+            (153., 0., 205.),
+            (195., 0., 215.),
+            (235., 0., 221.),
+            (265., 0., 224.),
+            (268., 32., 224.),
+            (274., 62., 224.),
+            (283., 81., 224.),
+            (296., 97., 224.),
+            (320., 121., 222.),
+            (343., 146., 218.),
+            (355., 164., 212.),
+            (361., 179., 204.),
+            (362., 188., 197.),
+        ];
+        self.shell_mesh(sign, &rows, 11);
+        let edge = rows[..6]
+            .iter()
+            .map(|&(y, x, _)| self.at(270. + sign * x, y))
+            .collect();
+        self.p
+            .add(Shape::line(edge, Stroke::new(1.3 * self.k, EDGE)));
+        let seam = [
+            (160., 140.),
+            (172., 171.),
+            (185., 222.),
+            (190., 274.),
+            (190., 310.),
+        ];
+        self.p.add(Shape::line(
+            seam.map(|(x, y)| self.at(270. + sign * x, y)).to_vec(),
+            Stroke::new(self.k, EDGE),
+        ));
+    }
+    // Cross sections from the shoulder to the base of each grip. The inner
+    // contour separates into two handles below the central faceplate.
+    fn shell(&self, sign: f32) {
+        let rows = [
+            (55., 0., 125.),
+            (56., 0., 143.),
+            (60., 0., 160.),
+            (67., 0., 174.),
+            (78., 0., 185.),
+            (93., 0., 194.),
+            (115., 0., 201.),
+            (147., 0., 209.),
+            (184., 0., 216.),
+            (222., 0., 221.),
+            (238., 0., 222.),
+            (240., 70., 222.),
+            (244., 92., 222.),
+            (252., 105., 222.),
+            (270., 118., 221.),
+            (289., 131., 219.),
+            (302., 143., 215.),
+            (310., 154., 208.),
+            (315., 166., 198.),
+            (317., 178., 187.),
+        ];
+        self.shell_mesh(sign, &rows, 10);
         let seam = [
             (197., 107.),
             (183., 166.),
@@ -199,27 +305,7 @@ pub fn draw(ui: &mut Ui, s: &RawState, motor: Option<Motor>) {
     {
         let left = sign < 0.;
         let x = 270. + sign * 130.;
-        c.pill(x, 36., 84., 48., INK);
-        c.label(
-            x,
-            20.,
-            &format!("{}   {trigger}", if left { "LT" } else { "RT" }),
-            13.,
-            if trigger > 0 { MINT } else { PAPER },
-        );
-        c.pill(x, 32., 68., 4., EDGE);
-        let bar = 68. * trigger as f32 / 255.;
-        if bar > 0. {
-            c.pill(x - 34. + bar / 2., 32., bar, 4., MINT);
-        }
-        c.pill(x, 49., 105., 20., if bumper { MINT } else { SLATE });
-        c.label(
-            x,
-            48.,
-            if left { "LB" } else { "RB" },
-            12.,
-            if bumper { INK } else { PAPER },
-        );
+        c.shoulder(x, left, trigger, bumper, &trigger.to_string());
         c.shell(sign);
         let active = matches!(motor, Some(Motor::Both))
             || motor == Some(if left { Motor::Left } else { Motor::Right });
@@ -289,31 +375,85 @@ pub fn draw(ui: &mut Ui, s: &RawState, motor: Option<Motor>) {
     for i in 0..4 {
         c.pill(259.5 + i as f32 * 7., 155., 4., 4., EDGE);
     }
-    for (x, y, label, on, color) in [
-        (399., 92., "Y", s.y, GOLD),
-        (429., 122., "B", s.b, Color::from_rgb(255, 135, 141)),
-        (399., 152., "A", s.a, MINT),
-        (369., 122., "X", s.x, Color::from_rgb(126, 192, 255)),
-    ] {
-        c.key(x, y, 13., label, on, color);
+    c.face_buttons(s);
+}
+
+pub fn draw_gc30(p: &Painter, rect: Rect, input: Option<RawState>) {
+    let k = rect.height() / 374.;
+    let c = Canvas {
+        p,
+        origin: rect.center_top() - vec2(270. * k, 0.),
+        k,
+    };
+    let s = input.unwrap_or(RawState {
+        lx: 128,
+        ly: 127,
+        rx: 128,
+        ry: 127,
+        hat: 8,
+        ..Default::default()
+    });
+    for (sign, v, b) in [(-1., s.lt, s.lb), (1., s.rt, s.rb)] {
+        let text = if input.is_some() {
+            format!("{:.0}%", v as f32 * 100. / 255.)
+        } else {
+            "—".into()
+        };
+        c.shoulder(270. + sign * 130., sign < 0., v, b, &text);
+        c.gc30_shell(sign);
     }
-    c.disk(209., 192., 38., SLATE, EDGE);
-    for dir in 0..4u8 {
-        let v = [vec2(0., -1.), vec2(1., 0.), vec2(0., 1.), vec2(-1., 0.)][dir as usize];
-        let on = s.hat < 8 && matches!((s.hat + 8 - dir * 2) % 8, 0 | 1 | 7);
-        let xy = vec2(209., 192.) + v * 20.;
-        c.pill(
-            xy.x,
-            xy.y,
-            19. + v.x.abs() * 5.,
-            19. + v.y.abs() * 5.,
-            if on { MINT } else { INK },
+    c.stick(141., 122., s.lx, s.ly, s.l3);
+    c.stick(331., 192., s.rx, s.ry, s.r3);
+    c.face_buttons(&s);
+    for (x, text, down) in [(224., "BACK", s.back), (316., "START", s.start)] {
+        c.pill(x, 112., 26., 13., if down { MINT } else { INK });
+        c.line(
+            x - 7.,
+            112.,
+            x + 7.,
+            112.,
+            2.,
+            if down { INK } else { PAPER },
         );
-        let a = xy + v * 4.;
-        for sign in [-1., 1.] {
-            let b = xy - v + v.rot90() * 4. * sign;
-            c.line(a.x, a.y, b.x, b.y, 1.4, if on { INK } else { EDGE });
-        }
+        c.label(x, 129., text, 10., if down { MINT } else { PAPER });
     }
-    c.pill(209., 192., 20., 20., INK);
+    let shield = [
+        (270., 96.),
+        (287., 102.),
+        (285., 118.),
+        (279., 127.),
+        (270., 133.),
+        (261., 127.),
+        (255., 118.),
+        (253., 102.),
+    ];
+    let shape = |r: f32| {
+        shield
+            .map(|(x, y)| c.at(270. + (x - 270.) * r, 114. + (y - 114.) * r))
+            .to_vec()
+    };
+    if s.guide {
+        p.add(Shape::convex_polygon(
+            shape(1.27),
+            GOLD.gamma_multiply(0.24),
+            Stroke::new(k, GOLD),
+        ));
+    }
+    p.add(Shape::convex_polygon(
+        shape(1.),
+        if s.guide { GOLD } else { INK },
+        Stroke::new(1.6 * k, if s.guide { PAPER } else { EDGE }),
+    ));
+    c.label(270., 113., "msi", 14., if s.guide { INK } else { GOLD });
+    for i in 0..4 {
+        c.pill(
+            270.,
+            158. + 12. * i as f32,
+            4.,
+            7.,
+            Color::from_rgb(222, 104, 111),
+        );
+    }
+    c.pill(270., 249., 98., 22., INK);
+    c.label(270., 249., "GC30 V2", 13., PAPER);
 }

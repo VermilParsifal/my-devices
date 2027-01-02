@@ -164,7 +164,7 @@ fn is_gc30(slot: u32) -> bool {
             && caps[6] as u16 == 0x0601
     }
 }
-pub fn msi_input() -> Option<crate::RawState> {
+pub fn msi_input() -> Option<crate::hid::RawState> {
     if msi_state() == MsiState::Absent {
         return None;
     }
@@ -180,7 +180,47 @@ pub fn msi_input() -> Option<crate::RawState> {
         *cache = None;
         return None;
     }
-    crate::motors::read(slot)
+    read_extended(slot)
+}
+
+// The regular XInputGetState masks Guide even when the receiver reports it.
+fn read_extended(slot: u32) -> Option<crate::hid::RawState> {
+    use windows_sys::Win32::{
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
+        UI::Input::XboxController::XINPUT_STATE,
+    };
+    type Read = unsafe extern "system" fn(u32, *mut XINPUT_STATE) -> u32;
+    static READ: std::sync::OnceLock<Option<Read>> = std::sync::OnceLock::new();
+    let Some(read) = READ.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(windows_sys::core::w!("xinput1_4.dll"));
+        if module.is_null() {
+            return None;
+        }
+        GetProcAddress(module, 100usize as *const u8).map(|f| std::mem::transmute::<_, Read>(f))
+    }) else {
+        return crate::motors::read(slot);
+    };
+    let mut state: XINPUT_STATE = unsafe { std::mem::zeroed() };
+    if unsafe { read(slot, &mut state) } != 0 {
+        return crate::motors::read(slot);
+    }
+    Some(crate::motors::decode(state.Gamepad))
+}
+
+#[test]
+fn guide_is_independent_of_a() {
+    let mut pad: windows_sys::Win32::UI::Input::XboxController::XINPUT_GAMEPAD =
+        unsafe { std::mem::zeroed() };
+    for (buttons, guide, a) in [
+        (0, false, false),
+        (0x0400, true, false),
+        (0x1400, true, true),
+        (0x1000, false, true),
+    ] {
+        pad.wButtons = buttons;
+        let s = crate::motors::decode(pad);
+        assert_eq!((s.guide, s.a), (guide, a));
+    }
 }
 #[test]
 #[ignore]

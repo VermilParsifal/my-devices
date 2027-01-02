@@ -165,7 +165,8 @@ impl Audio {
 }
 
 struct Strip {
-    msi: Option<i32>,
+    msi: bool,
+    pad_left: i32,
     pad: PadState,
     mouse: Option<i32>,
     mouse_active: bool,
@@ -202,8 +203,9 @@ impl Strip {
             Link::Absent
         };
         let headset = headset && icons.has(Item::Headset);
-        let msi = (MSI.get() && icons.has(Item::Msi)).then_some(Self::pad_width(pad));
-        let mouse_left = Self::pad_width(pad) + i32::from(msi.is_some()) * CONTROL_WIDTH;
+        let msi = MSI.get() && icons.has(Item::Msi);
+        let pad_left = i32::from(msi) * CONTROL_WIDTH;
+        let mouse_left = Self::pad_width(pad) + pad_left;
         let keyboard_left = mouse_left
             + match mouse {
                 Link::Absent => 0,
@@ -234,6 +236,7 @@ impl Strip {
         Self {
             pad,
             msi,
+            pad_left,
             mouse: (mouse != Link::Absent).then_some(mouse_left),
             mouse_active: matches!(mouse, Link::Active(_)),
             keyboard: (keyboard_width > 0).then_some(keyboard_left),
@@ -255,7 +258,9 @@ impl Strip {
     }
     fn pad_hit(&self, x: i32, width: i32) -> bool {
         matches!(self.pad, PadState::Connected(_))
-            && (0..self.scaled(Self::pad_width(self.pad), width)).contains(&x)
+            && (self.scaled(self.pad_left + i32::from(self.msi), width)
+                ..self.scaled(self.pad_left + Self::pad_width(self.pad), width))
+                .contains(&x)
     }
     fn camera_hit(&self, x: i32, width: i32) -> bool {
         self.camera.is_some_and(|left| {
@@ -587,13 +592,13 @@ impl Panel {
             HEADSET.set(self.headset);
             let strip = Strip::current();
             let mut parts = Vec::new();
+            if strip.msi {
+                parts.push("MSI FORCE GC30 V2 · Недавний ввод".into());
+            }
             match strip.pad {
                 PadState::Absent => (),
                 PadState::Receiver => parts.push("8BitDo · На док-станции".into()),
                 PadState::Connected(b) => parts.push(format!("8BitDo {}", label(b))),
-            }
-            if strip.msi.is_some() {
-                parts.push("MSI FORCE GC30 V2 · Недавний ввод".into());
             }
             if strip.mouse.is_some() {
                 let status = match self.mouse {
@@ -1045,9 +1050,10 @@ fn paint(hwnd: HWND) {
             VigemMissing => MUTED_RED,
             Connected | WaitingController => ICON,
         };
+        let left = strip.pad_left;
         if let Some(b) = sample {
             device(
-                0,
+                left,
                 "\u{e7fc}",
                 icon_color,
                 b.charging,
@@ -1058,26 +1064,26 @@ fn paint(hwnd: HWND) {
         if strip.pad == PadState::Receiver {
             // A controller resting on a cradle. The receiver alone cannot
             // distinguish docking from switching off the controller.
-            draw_icon(dc, PanelIcon::Dock, 0, px(CONTROL_WIDTH), r.bottom, px(24));
+            draw_icon(
+                dc,
+                PanelIcon::Dock,
+                px(left),
+                px(left + CONTROL_WIDTH) - px(left),
+                r.bottom,
+                px(24),
+            );
         } else if strip.pad == PadState::Connected(None) {
             draw(
-                0,
-                CONTROL_WIDTH,
+                left,
+                left + CONTROL_WIDTH,
                 18,
                 w!("Segoe MDL2 Assets"),
                 icon_color,
                 "\u{e7fc}",
             );
         }
-        if let Some(left) = strip.msi {
-            draw_icon(
-                dc,
-                PanelIcon::Msi,
-                px(left),
-                px(left + CONTROL_WIDTH) - px(left),
-                r.bottom,
-                px(24),
-            );
+        if strip.msi {
+            draw_icon(dc, PanelIcon::Msi, 0, px(CONTROL_WIDTH), r.bottom, px(24));
         }
         let [volume, brightness, redmi_volume] = LEVELS.get();
         if let (Some(left), Link::Receiver) = (strip.mouse, MOUSE.get()) {
@@ -1230,8 +1236,8 @@ fn paint(hwnd: HWND) {
             Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
         }
         SetDCBrushColor(dc, 0x594837);
-        for x in strip
-            .msi
+        for x in (strip.pad != PadState::Absent)
+            .then_some(strip.pad_left)
             .into_iter()
             .chain(strip.mouse)
             .chain(strip.keyboard)
@@ -1668,8 +1674,8 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
             let width = (strip.width as f32 * scale) as i32;
             let mut offset = 0;
             for (item, size, zone) in [
-                (Item::Gamepad, BATTERY_WIDTH, None),
                 (Item::Msi, CONTROL_WIDTH, None),
+                (Item::Gamepad, BATTERY_WIDTH, None),
                 (Item::Mouse, BATTERY_WIDTH, None),
                 (Item::Keyboard, BATTERY_WIDTH, None),
                 (Item::Headset, BATTERY_WIDTH, Some(WheelTarget::Volume)),

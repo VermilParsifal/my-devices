@@ -48,7 +48,7 @@ pub(crate) fn read(index: u32) -> Option<RawState> {
     Some(decode(state.Gamepad))
 }
 
-fn decode(pad: XINPUT_GAMEPAD) -> RawState {
+pub(crate) fn decode(pad: XINPUT_GAMEPAD) -> RawState {
     let pressed = |mask| pad.wButtons & mask != 0;
     let axis = |value: i16| ((value as i32 + 32768) >> 8) as u8;
     RawState {
@@ -58,6 +58,7 @@ fn decode(pad: XINPUT_GAMEPAD) -> RawState {
         ry: 255 - axis(pad.sThumbRY),
         lt: pad.bLeftTrigger,
         rt: pad.bRightTrigger,
+        guide: pressed(0x0400), // Guide is exposed by XInputGetStateEx only.
         a: pressed(XINPUT_GAMEPAD_A),
         b: pressed(XINPUT_GAMEPAD_B),
         x: pressed(XINPUT_GAMEPAD_X),

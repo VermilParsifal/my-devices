@@ -11,7 +11,7 @@ mod lighting;
 mod motors;
 mod msi;
 pub use msi::{msi_state, MsiState, msi_input};
-pub use hid::RawState;
+pub use controller::draw_gc30;
 mod nvidia;
 
 pub use bridge::{BridgePhase, SharedState};

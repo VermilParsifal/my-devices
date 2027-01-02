@@ -1455,14 +1455,14 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
     ui.separator();
     let items = [
         (
-            Item::Gamepad,
-            "8BitDo",
-            "Заряд и настройки 8BitDo. На доке остаётся значок без процентов.",
-        ),
-        (
             Item::Msi,
             "MSI",
             "FORCE GC30 V2. Значок виден в течение минуты после ввода.",
+        ),
+        (
+            Item::Gamepad,
+            "8BitDo",
+            "Заряд и настройки 8BitDo. На доке остаётся значок без процентов.",
         ),
         (
             Item::Mouse,
@@ -1574,7 +1574,7 @@ mod tests {
             assert_eq!(initial, Icons::default());
             let (_, selected) = click(pos2(9., 60.));
             let mut expected = Icons::default();
-            expected.toggle(Item::Gamepad);
+            expected.toggle(Item::Msi);
             assert_eq!(selected, expected);
             let (collapsed, selected) = click(head);
             assert!(collapsed < 50.);
