@@ -102,6 +102,10 @@ impl Style {
             tint: n.swap_bytes(),
             radius: if mode == 3 {
                 v["blur_radius"].as_f64().unwrap_or(9.).clamp(0., 750.) as f32
+            } else if mode == 4 && n & 255 == 0 {
+                // The fourth style parameter is mode-specific. Old presets
+                // have zero fade and keep their exact acrylic tint.
+                v["acrylic_fade"].as_u64().unwrap_or(0).min(20) as f32
             } else {
                 0.
             },
@@ -182,21 +186,30 @@ impl Drop for Worker {
 
 const ALL: usize = STATES.len();
 
-fn acrylic_transparency(alpha: u8) -> u8 {
-    (((255 - u16::from(alpha)) * 100 + 127) / 255) as u8
+fn acrylic_transparency(alpha: u8, fade: u8) -> u8 {
+    if alpha == 0 { return 80 + fade.min(20); }
+    (((255 - u16::from(alpha)) * 80 + 127) / 255) as u8
 }
 
 fn acrylic_alpha(percent: u8) -> u8 {
-    (((100 - u16::from(percent.min(100))) * 255 + 50) / 100) as u8
+    (((80 - u16::from(percent.min(80))) * 255 + 40) / 80) as u8
 }
 
 #[test]
 fn acrylic_slider_preserves_percent_and_direction() {
+    assert_eq!(acrylic_transparency(0, 0), 80);
     assert_eq!(acrylic_alpha(100), 0);
     assert_eq!(acrylic_alpha(0), 255);
-    for percent in 0..=100 {
-        assert_eq!(acrylic_transparency(acrylic_alpha(percent)), percent);
+    for percent in 0..=100u8 {
+        let fade = percent.saturating_sub(80);
+        assert_eq!(acrylic_transparency(acrylic_alpha(percent), fade), percent);
     }
+    let mut config = defaults();
+    apply_all(&mut config, &json!({"accent":"acrylic","color":"#00000000","acrylic_fade":15}));
+    assert_eq!(engine::menu_style(&config, "input_switcher").radius, 15.);
+    assert_eq!(Style::read(&config["desktop_appearance"]).radius, 15.);
+    apply_all(&mut config, &json!({"accent":"acrylic","color":"#00000000"}));
+    assert_eq!(engine::menu_style(&config, "input_switcher").radius, 0.);
 }
 
 fn clear_opaque_alpha_for_mode(v: &mut Value, mode_id: &str) {
@@ -245,7 +258,9 @@ fn ensure_menu_entry(config: &mut Value, id: &str) {
 
 // Only style fields belong to the common editor. Preserve per-state filters and peek.
 fn apply_all(config: &mut Value, style: &Value) {
+    let fade = style["acrylic_fade"].as_u64().unwrap_or(0).min(20);
     for (i, (k, _)) in STATES.iter().enumerate() {
+        config[*k]["acrylic_fade"] = fade.into();
         for field in ["accent", "color", "blur_radius", "show_line"] {
             if let Some(v) = style.get(field) {
                 config[*k][field] = v.clone();
@@ -260,6 +275,7 @@ fn apply_all(config: &mut Value, style: &Value) {
     }
     for (id, _, _, _) in engine::MENUS {
         ensure_menu_entry(config, id);
+        config["shell_menus"][id]["acrylic_fade"] = fade.into();
         for field in ["accent", "color", "blur_radius"] {
             if let Some(v) = style.get(field) {
                 config["shell_menus"][id][field] = v.clone();
@@ -487,13 +503,14 @@ impl Editor {
                     let mut rgb = [rgba[0], rgba[1], rgba[2]];
                     let color = ui.color_edit_button_srgb(&mut rgb).changed();
                     let alpha = if style.mode == 4 {
-                        let mut percent = acrylic_transparency(rgba[3]);
+                        let mut percent = acrylic_transparency(rgba[3], style.radius as u8);
                         let edited = ui.add(egui::Slider::new(&mut percent, 0..=100)
                             .suffix(" %").text("Прозрачность акрила"))
-                            .on_hover_text("При 100 % остаётся размытие без цветной заливки. Для фона без размытия выбери «Прозрачный».")
+                            .on_hover_text("До 80 % уменьшается тонировка. От 80 до 100 % постепенно исчезает само размытие.")
                             .changed();
                         if edited {
                             rgba[3] = acrylic_alpha(percent);
+                            v["acrylic_fade"] = percent.saturating_sub(80).into();
                         }
                         edited
                     } else {

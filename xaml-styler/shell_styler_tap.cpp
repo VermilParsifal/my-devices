@@ -260,7 +260,7 @@ struct BackdropBlurBrush : media::XamlCompositionBrushBaseT<BackdropBlurBrush> {
     void OnConnected() {
         try {
             if (!compositor_) return;
-            auto backdrop = compositor_.CreateHostBackdropBrush();
+            auto backdrop = compositor_.CreateBackdropBrush();
             auto flood = winrt::make_self<FloodEffect>();
             flood->color = tint_;
 
@@ -370,6 +370,7 @@ struct SavedElement {
     TargetProp prop = TargetProp::Background;
     wf::IInspectable installed{nullptr};
     bool hasOriginal = false;
+    std::atomic<uint64_t> revision{0};
     bool borderHidden = false;
     bool borderUnset = false;
     wf::IInspectable originalBorder{nullptr};
@@ -461,12 +462,10 @@ static bool HasLiveAncestor(
         auto cur = media::VisualTreeHelper::GetParent(start);
         for (int i = 0; i < maxDepth && cur; ++i) {
             std::string t = Narrow(winrt::get_class_name(cur).c_str());
-            std::string n;
-            if (auto fe = cur.try_as<xaml::FrameworkElement>()) {
-                n = Narrow(fe.Name().c_str());
-            }
-            if (Contains(t, typeSub) && (nameEq.empty() || n == nameEq)) {
-                return true;
+            if (Contains(t, typeSub)) {
+                if (nameEq.empty()) return true;
+                if (auto fe = cur.try_as<xaml::FrameworkElement>();
+                    fe && Narrow(fe.Name().c_str()) == nameEq) return true;
             }
             cur = media::VisualTreeHelper::GetParent(cur);
         }
@@ -516,6 +515,18 @@ static std::vector<Match> Classify(
     }
 
     if (proc == "shellexperiencehost.exe" || proc == "shellhost.exe") {
+        // Pinned application jump lists have a full surface and two inset
+        // layers. Clear the insets to avoid darkening the lower commands.
+        if (EndsWith(t, "Border") && n == "JumpListRestyledAcrylic") {
+            out.push_back({"taskbar_menu", GroupRole::Main, TargetProp::Background});
+            return out;
+        }
+        if (EndsWith(t, "Border") && (n == "JumpListAcrylic" ||
+            (n == "SystemItemsAcrylic" && HasAncestorEither(nodes, info.parent, liveObj,
+                "TaskbarJumpListFrame", {}, 5)))) {
+            out.push_back({"taskbar_menu", GroupRole::OverlayClear, TargetProp::Background});
+            return out;
+        }
         // Taskbar flyouts can also belong to the control/notification host.
         if (EndsWith(t, "Border") && (n.empty() || n == "LayoutRoot" || n == "BackgroundBorder") &&
             HasAncestorEither(nodes, info.parent, liveObj, "MenuFlyoutPresenter", {}, 2)) {
@@ -584,14 +595,16 @@ static std::vector<Match> Classify(
             out.push_back({"tray_overflow", GroupRole::Main, TargetProp::Background});
         }
         // Input switcher Win+Space (#9)
-        else if (((n == "OverlayPanel" && EndsWith(t, "Grid")) ||
-                  (n == "FlatContent" && EndsWith(t, "ContentControl"))) &&
+        else if (n == "FlatContent" && EndsWith(t, "ContentControl") &&
                  HasAncestorEither(nodes, info.parent, liveObj, "InputSwitcher", {}, 6)) {
             out.push_back({"input_switcher", GroupRole::OverlayClear, TargetProp::Background});
-        } else if (EndsWith(t, "Grid") && n.empty() &&
-                   HasAncestorEither(nodes, info.parent, liveObj, "ContentPresenter", {}, 2) &&
+        } else if (n == "OverlayPanel" && EndsWith(t, "Grid") &&
                    HasAncestorEither(nodes, info.parent, liveObj, "InputSwitcher", {}, 6)) {
             out.push_back({"input_switcher", GroupRole::Main, TargetProp::Background});
+        } else if (EndsWith(t, "Grid") && n.empty() &&
+                   HasAncestorEither(nodes, info.parent, liveObj, "ContentControl", "FlatContent", 2) &&
+                   HasAncestorEither(nodes, info.parent, liveObj, "InputSwitcher", {}, 5)) {
+            out.push_back({"input_switcher", GroupRole::OverlayClear, TargetProp::Background});
         }
         // CommandBarFlyout (modern desktop / explorer context menu #10 if hosted in Windows.UI.Xaml)
         else if (EndsWith(t, "Border") &&
@@ -653,7 +666,7 @@ static xaml::DependencyProperty GetTargetProperty(xaml::FrameworkElement const& 
     return nullptr;
 }
 
-static media::Brush AcrylicSurface(wui::Color col, wui::Color fallback) {
+static media::Brush AcrylicSurface(wui::Color col, wui::Color fallback, float fade) {
     if (col.A == 255) return media::SolidColorBrush(col);
     media::AcrylicBrush glass;
     glass.BackgroundSource(media::AcrylicBackgroundSource::Backdrop);
@@ -662,22 +675,14 @@ static media::Brush AcrylicSurface(wui::Color col, wui::Color fallback) {
     glass.TintColor(wui::Color{255, col.R, col.G, col.B});
     glass.TintOpacity(col.A / 255.0);
     glass.TintLuminosityOpacity(0.0);
+    glass.Opacity(1.0 - std::clamp(fade / 20.0, 0.0, 1.0));
     return glass;
 }
 
 static media::Brush MakeBrush(xaml::FrameworkElement const& fe, std::string const& group, StyleSpec const& st) {
     wui::Color col = st.color();
-    // Put acrylic on the XAML fill itself. Explorer resets the HWND accent
-    // when opening a flyout. Backdrop also works on an inactive taskbar.
-    if (group == "taskbar") {
-        switch (st.mode) {
-            case 1: return media::SolidColorBrush(wui::Color{255, col.R, col.G, col.B});
-            case 2:
-            case 3: return media::SolidColorBrush(col);
-            case 4: return AcrylicSurface(col, MenuFallback(col, fe.ActualTheme() == xaml::ElementTheme::Light));
-            default: return nullptr;
-        }
-    }
+    // Use the same visual source for the taskbar and menus, without
+    // briefly switching the window accent before the XAML fill is ready.
     const bool light = fe.ActualTheme() == xaml::ElementTheme::Light;
     const auto fallback = MenuFallback(col, light);
     switch (st.mode) {
@@ -692,7 +697,7 @@ static media::Brush MakeBrush(xaml::FrameworkElement const& fe, std::string cons
                 return winrt::make<fx::BackdropBlurBrush>(compositor, col, st.radius / 3.f, fallback);
             } catch (...) {}
             [[fallthrough]];
-        case 4: return AcrylicSurface(col, fallback);
+        case 4: return AcrylicSurface(col, fallback, st.mode == 4 ? st.radius : 0.f);
         default:
             return nullptr;
     }
@@ -703,11 +708,15 @@ static void SetMenuBorder(xaml::FrameworkElement const& fe, SavedElement& e, boo
     if (e.group == "taskbar" || (!hide && !e.borderHidden)) return;
     if (e.role != GroupRole::Main && e.name != "AcrylicOverlay" &&
         e.name != "OverlayPanel" && e.name != "OverflowRootGrid" &&
+        e.name != "ControlCenterRegion" && e.name != "FlatContent" &&
+        e.name != "MediaTransportControlsRoot" && e.name != "JumpListAcrylic" &&
         e.name != "LayerBorder" && e.name != "AccentLayerBorder") return;
     try {
         xaml::DependencyProperty prop{nullptr};
         if (fe.try_as<controls::Border>()) prop = controls::Border::BorderBrushProperty();
         else if (fe.try_as<controls::Grid>()) prop = controls::Grid::BorderBrushProperty();
+        else if (e.name == "FlatContent" && fe.try_as<controls::Control>())
+            prop = controls::Control::BorderBrushProperty();
         if (!prop) return;
         if (hide) {
             if (!e.borderHidden) {
@@ -727,13 +736,21 @@ static void SetMenuBorder(xaml::FrameworkElement const& fe, SavedElement& e, boo
 
 static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec const& st) {
     if (!entry) return;
-    auto fe = entry->ref.get();
-    if (!fe) return;
     try {
+        auto fe = entry->ref.get();
+        if (!fe) return;
         auto dp = GetTargetProperty(fe, entry->prop);
         if (!dp) return;
-        if (entry->appliedNonNormal && entry->lastStyle == st &&
-            entry->installed && fe.GetValue(dp) == entry->installed) return;
+        // A border toggle must never replace a working acrylic brush.
+        auto background = st;
+        if (entry->group != "taskbar") background.line = entry->lastStyle.line;
+        if (entry->appliedNonNormal && entry->lastStyle == background &&
+            entry->installed && fe.GetValue(dp) == entry->installed) {
+            SetMenuBorder(fe, *entry, !st.line);
+            entry->lastStyle = st;
+            return;
+        }
+        if (!entry->hasOriginal && st.mode == 0) return;
         if (!entry->hasOriginal) {
             auto cur = fe.ReadLocalValue(dp);
             entry->originalUnset = (cur == xaml::DependencyProperty::UnsetValue());
@@ -777,13 +794,12 @@ static void DispatchApply(std::shared_ptr<SavedElement> const& entry, StyleSpec 
     if (!entry) return;
     try {
         if (entry->dispatcher) {
-            if (entry->dispatcher.HasThreadAccess()) {
-                ApplyToElement(entry, st);
-            } else {
-                (void)entry->dispatcher.RunAsync(core::CoreDispatcherPriority::High, [entry, st]() {
-                    ApplyToElement(entry, st);
-                });
-            }
+            // Let template creation finish. Coalesce edits and avoid mutating
+            // the visual tree while Windows is enumerating a new popup.
+            auto revision = ++entry->revision;
+            (void)entry->dispatcher.RunAsync(core::CoreDispatcherPriority::Normal, [entry, st, revision]() {
+                if (entry->revision == revision) ApplyToElement(entry, st);
+            });
         }
     } catch (...) {}
 }
@@ -846,7 +862,7 @@ public:
         {
             std::lock_guard lock(mu_);
             for (auto& [k, v] : tracked_) {
-                if (v && v->appliedNonNormal) list.push_back(v);
+                if (v) list.push_back(v);
             }
         }
         StyleSpec normal{};
@@ -1090,7 +1106,10 @@ public:
             if (mutation == Remove) {
                 std::lock_guard lock(mu_);
                 nodes_.erase(el.Handle);
-                tracked_.erase(el.Handle);
+                if (auto it = tracked_.find(el.Handle); it != tracked_.end()) {
+                    ++it->second->revision;
+                    tracked_.erase(it);
+                }
             } else if (mutation == Add && !stop_.load()) {
                 NodeInfo info;
                 info.parent = rel.Parent;
@@ -1116,7 +1135,7 @@ public:
                     ((proc_ == "shellhost.exe" || proc_ == "shellexperiencehost.exe") &&
                      EndsWith(info.type, "Border") && (info.name.empty() || info.name == "LayoutRoot" ||
                      info.name == "BackgroundBorder")) ||
-                    info.name == "MainGrid" || info.name == "RevealGrid" || info.name == "FocusGrid" ||
+                    info.name == "SystemItemsAcrylic" || info.name == "MainGrid" || info.name == "RevealGrid" || info.name == "FocusGrid" ||
                     info.name == "BackgroundLayer" || info.name == "RootGridBorder";
                 if (diag_ && (!matches.empty() || needsParent)) {
                     IInspectable* raw = nullptr;
@@ -1179,6 +1198,17 @@ public:
                                 {
                                     std::lock_guard lock(mu_);
                                     tracked_[el.Handle] = entry;
+                                }
+                                // A cached calendar or keyboard layout can receive its
+                                // template background again when the popup is reopened.
+                                if (group != "taskbar" && !fe.IsLoaded()) {
+                                    std::weak_ptr<SavedElement> weak = entry;
+                                    fe.Loaded([weak](auto const&, auto const&) {
+                                        if (auto e = weak.lock(); e && e->appliedNonNormal) {
+                                            auto active = e->lastStyle;
+                                            ApplyToElement(e, active);
+                                        }
+                                    });
                                 }
                                 auto st = CurrentStyle(group);
                                 if (st.mode != 0) {

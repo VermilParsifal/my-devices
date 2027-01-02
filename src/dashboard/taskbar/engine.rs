@@ -19,26 +19,6 @@ unsafe extern "C" {
     fn xaml_styler_pipe_accept(pipe: HANDLE, timeout_ms: u32) -> i32;
     fn xaml_styler_pipe_read(pipe: HANDLE, buf: *mut u8, cap: u32, timeout_ms: u32) -> i32;
     fn xaml_styler_pipe_write(pipe: HANDLE, buf: *const u8, len: u32, timeout_ms: u32) -> i32;
-    fn taskbar_set_wca(hwnd: HWND, state: i32, flags: i32, color: u32) -> i32;
-}
-
-// Only the explicit blur preset owns an HWND accent. Clearing a native
-// accent on every enable leaves XAML acrylic black until Explorer repaints.
-fn update_window_blur(previous: &mut Vec<HWND>, bars: &[(HWND, Style)], refresh: bool) {
-    let current: Vec<_> = bars.iter()
-        .filter_map(|&(hwnd, style)| (style.mode == 3).then_some(hwnd))
-        .collect();
-    for &hwnd in previous.iter() {
-        if !current.contains(&hwnd) {
-            unsafe { taskbar_set_wca(hwnd, 0, 0, 0); }
-        }
-    }
-    for &hwnd in &current {
-        if refresh || !previous.contains(&hwnd) {
-            unsafe { taskbar_set_wca(hwnd, 3, 0, 0); }
-        }
-    }
-    *previous = current;
 }
 
 pub(super) const MENUS: [(&str, &str, &str, &str); 10] = [
@@ -71,7 +51,7 @@ pub(super) const MENUS: [(&str, &str, &str, &str); 10] = [
     (
         "taskbar_menu",
         "Меню панели",
-        "ПКМ по панели, звуку, сети и часам",
+        "ПКМ по панели, ярлыкам, звуку, сети и часам",
         "explorer.exe",
     ),
     ("start_menu_ctx", "Меню «Пуска»", "Win + X", "explorer.exe"),
@@ -517,12 +497,43 @@ pub(super) fn menu_style(config: &Value, id: &str) -> Style {
     Style { line: v["show_border"] != false, ..Style::read(v) }
 }
 
+// Previously loaded styling libraries can outlive the application. Never
+// stack a different build on top of a busy one in the same desktop session.
+fn older_style_busy(dir: &Path) -> bool {
+    let current = format!("ShellStylerTAP-{STYLER_VERSION}.dll");
+    let Ok(files) = fs::read_dir(dir) else { return false };
+    files.flatten().any(|file| {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("ShellStylerTAP-") && name.ends_with(".dll") && name != current
+            && fs::OpenOptions::new().write(true).open(file.path()).is_err()
+    })
+}
+
+#[test]
+fn busy_previous_style_blocks_only_appearance_until_released() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = std::env::temp_dir().join(format!("md-style-lock-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ShellStylerTAP-test-previous.dll");
+    let lock = fs::OpenOptions::new().create_new(true).write(true).share_mode(0).open(&file).unwrap();
+    assert!(older_style_busy(&dir));
+    drop(lock);
+    assert!(!older_style_busy(&dir));
+    fs::remove_file(file).unwrap();
+    fs::remove_dir(dir).unwrap();
+}
+
 pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
     let Ok(dir) = folder() else { return };
     let config = dir.join("appearance.json");
     let status = dir.join("state.txt");
     let dump_req = dir.join("dump.req");
     let dump_out = dir.join("xaml-dump.txt");
+    if older_style_busy(&dir) {
+        let _ = fs::write(&status, "Оформление приостановлено · занята предыдущая версия\nПосле обновления выйдите из учётной записи Windows и войдите снова. Устройства продолжают работать.");
+        return;
+    }
     let dll = match ensure_dll(&dir) {
         Ok(p) => p,
         Err(e) => {
@@ -535,9 +546,9 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
     let mut dump_warning = String::new();
     let mut stamp = None;
     let mut settings = Value::Null;
-    let mut blurred_windows = Vec::new();
-    let mut refresh_backdrop = false;
     let started = Instant::now();
+    let mut first_bar = None;
+    let mut shell_restarted = false;
 
     loop {
         let modified = fs::metadata(&config).and_then(|m| m.modified()).ok();
@@ -547,8 +558,22 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
         }
         let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
         let active = settings["active"] == true;
+        // Stop automatic retries after an early Explorer restart. Do not
+        // repeat the failing startup sequence on a fresh desktop.
+        if active && !bar.is_null() && crate::session::local_console() {
+            let (original, since) = first_bar.get_or_insert((bar, Instant::now()));
+            if *original != bar && since.elapsed() < Duration::from_secs(30) {
+                shell_restarted = true;
+            }
+        }
+        if !active {
+            first_bar = None;
+            shell_restarted = false;
+        }
         let pause = if !active {
             Some("Системное оформление")
+        } else if shell_restarted {
+            Some("Оформление приостановлено · панель Windows перезапустилась")
         } else if external() {
             Some("Закрой TranslucentTB в трее")
         } else if bar.is_null() || !crate::session::local_console() {
@@ -561,7 +586,6 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             for h in &mut hosts {
                 if !h.sent.is_empty() { h.restore(); }
             }
-            update_window_blur(&mut blurred_windows, &[], false);
             msg.to_owned()
         } else {
             let bridge = unsafe {
@@ -574,8 +598,6 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             };
             let explorer_ready = !bridge.is_null();
             let bars = state::bars(&settings);
-            update_window_blur(&mut blurred_windows, &bars, refresh_backdrop);
-            refresh_backdrop = false;
             let tb_style = bars
                 .first()
                 .map(|&(_, s)| s)
@@ -593,10 +615,7 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
                     if started.elapsed() < Duration::from_millis(1200 + index as u64 * 850) {
                         h.note = "Ожидание запуска".into();
                     } else {
-                        let first_layout = index == 0 && h.pipe.is_none();
                         h.sync(&dll, &settings, tb_style, bar, explorer_ready);
-                        // Explorer can reset the material during first layout.
-                        if first_layout && h.pipe.is_some() && tb_style.mode == 3 { refresh_backdrop = true; }
                     }
                 } else {
                     h.note = "Системный".into();
@@ -642,7 +661,6 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
         }
     }
 
-    update_window_blur(&mut blurred_windows, &[], false);
     for h in &mut hosts {
         h.drop_pipe(true);
     }
