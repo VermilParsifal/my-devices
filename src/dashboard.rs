@@ -42,10 +42,30 @@ enum Page {
     Camera,
     Mouse,
     Devices,
+    Computer(Computer),
     Displays,
     Headset,
     Microphone,
     Gamepad,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Computer {
+    Pc,
+    Other,
+    Notifications,
+}
+
+impl Computer {
+    const ALL: [Self; 3] = [Self::Pc, Self::Other, Self::Notifications];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pc => "VPN PC",
+            Self::Other => "Другие девайсы",
+            Self::Notifications => "Всплывающие уведомления",
+        }
+    }
 }
 
 pub struct Dashboard {
@@ -195,7 +215,7 @@ impl Dashboard {
         }
     }
 
-    fn display_settings(&mut self, ui: &mut Ui) {
+    fn section_header(&mut self, ui: &mut Ui, name: &str, refresh: bool) {
         ui.horizontal(|ui| {
             if ui
                 .add(egui::Button::new("← Устройства").min_size(vec2(112.0, 32.0)))
@@ -203,13 +223,60 @@ impl Dashboard {
             {
                 self.back_to_devices();
             }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.refresh_button(ui)
-            });
+            if refresh {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    self.refresh_button(ui)
+                });
+            }
         });
         ui.add_space(9.0);
-        ui.label(RichText::new("Экраны").size(32.0).strong().color(TEXT));
+        ui.label(RichText::new(name).size(32.0).strong().color(TEXT));
         ui.add_space(8.0);
+    }
+
+    fn computer_menu(ui: &mut Ui) -> Option<Computer> {
+        let mut selected = None;
+        title(ui, "Компьютер");
+        ui.add_space(5.0);
+        let columns = if ui.available_width() >= 780.0 { 3 } else { 1 };
+        grid(ui, Computer::ALL.len(), columns, |ui, i, width| {
+            let section = Computer::ALL[i];
+            if navigation_tile(ui, width, section.name(), None, |painter, icon| {
+                let c = icon.center();
+                match section {
+                    Computer::Pc => glyph(painter, c, Kind::Board),
+                    Computer::Other => glyph(painter, c, Kind::Keyboard),
+                    Computer::Notifications => {
+                        let stroke = Stroke::new(1.25, Color32::from_rgb(176, 205, 225));
+                        painter.rect_stroke(
+                            Rect::from_center_size(c, vec2(19., 14.)),
+                            3,
+                            stroke,
+                            StrokeKind::Inside,
+                        );
+                        for (y, end) in [(-2., 5.), (2., 1.)] {
+                            painter.line_segment([c + vec2(-5., y), c + vec2(end, y)], stroke);
+                        }
+                    }
+                }
+            }) {
+                selected = Some(section);
+            }
+        });
+        selected
+    }
+
+    fn computer_page(&mut self, ui: &mut Ui, section: Computer) {
+        self.section_header(ui, section.name(), section == Computer::Pc);
+        if section == Computer::Pc {
+            self.device_section(ui, 7..DEVICES.len(), "Комплектующие", false);
+        } else {
+            ui.colored_label(MUTED, "Раздел в разработке");
+        }
+    }
+
+    fn display_settings(&mut self, ui: &mut Ui) {
+        self.section_header(ui, "Экраны", true);
         layout_preview(ui, &self.snapshot.layout, self.loaded);
         ui.add_space(14.0);
         self.monitor_section(ui);
@@ -573,6 +640,7 @@ impl eframe::App for Dashboard {
         if (matches!(
             self.page,
             Page::Displays
+                | Page::Computer(_)
                 | Page::Headset
                 | Page::Microphone
                 | Page::Camera
@@ -585,6 +653,7 @@ impl eframe::App for Dashboard {
             self.back_to_devices();
         }
         let scroll_id = match self.page {
+            Page::Computer(section) => section.name(),
             Page::Deck => "deck-settings",
             Page::Keyboard => "keyboard-settings",
             Page::Camera => "camera-settings",
@@ -624,8 +693,11 @@ impl eframe::App for Dashboard {
                                     ui.add_space(22.0);
                                     self.device_section(ui, 0..7, "Периферия", true);
                                     ui.add_space(8.0);
-                                    self.device_section(ui, 7..DEVICES.len(), "Компьютер", false);
+                                    if let Some(section) = Self::computer_menu(ui) {
+                                        self.page = Page::Computer(section);
+                                    }
                                 }
+                                Page::Computer(section) => self.computer_page(ui, section),
                                 Page::Displays => self.display_settings(ui),
                                 Page::Camera => {
                                     if !self.hidden
@@ -678,6 +750,44 @@ impl eframe::App for Dashboard {
     }
 }
 
+#[test]
+fn computer_cards_open_correct_section() {
+    for width in [530., 1050.] {
+        for (i, section) in Computer::ALL.into_iter().enumerate() {
+            let ctx = Context::default();
+            let pos = if width < 780. {
+                pos2(140., 75. + 105. * i as f32)
+            } else {
+                pos2(150. + 350. * i as f32, 75.)
+            };
+            let mut selected = None;
+            for pressed in [None, Some(true), Some(false)] {
+                let mut events = vec![egui::Event::PointerMoved(pos)];
+                if let Some(pressed) = pressed {
+                    events.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    });
+                }
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 480.))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        selected = Dashboard::computer_menu(ui);
+                    },
+                );
+                output.textures_delta.clear();
+            }
+            assert!(selected == Some(section), "{} at {width}", section.name());
+        }
+    }
+}
+
 fn display_count(n: usize, tv: bool) -> String {
     if n == 0 && tv {
         return "1 ТВ".into();
@@ -697,7 +807,27 @@ fn display_labels() {
     assert_eq!(display_count(0, true), "1 ТВ");
 }
 fn displays_tile(ui: &mut Ui, width: f32, layout: &[Placement], loaded: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, 132.0), Sense::click());
+    let tv = layout.iter().any(|d| d.slot == Some(3));
+    let count = layout.iter().filter(|d| d.slot != Some(3)).count();
+    let detail = if loaded {
+        display_count(count, tv)
+    } else {
+        "Определяем…".into()
+    };
+    navigation_tile(ui, width, "Экраны", Some(&detail), |painter, icon| {
+        draw_monitor(painter, icon, Color32::from_rgb(176, 205, 225), false, None);
+    })
+}
+
+fn navigation_tile(
+    ui: &mut Ui,
+    width: f32,
+    name: &str,
+    detail: Option<&str>,
+    draw_icon: impl FnOnce(&Painter, Rect),
+) -> bool {
+    let height = if detail.is_some() { 132.0 } else { 94.0 };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let active = response.hovered() || response.has_focus();
     let fill = if active {
         Color32::from_rgb(34, 47, 61)
@@ -705,40 +835,37 @@ fn displays_tile(ui: &mut Ui, width: f32, layout: &[Placement], loaded: bool) ->
         SURFACE
     };
     let border = if active { SUN } else { OUTLINE };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Экраны"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
     ui.painter()
         .rect(rect, 12, fill, Stroke::new(1.0, border), StrokeKind::Inside);
     let icon = Rect::from_min_size(rect.min + vec2(14.0, 14.0), Vec2::splat(29.0));
     ui.painter()
         .rect_filled(icon, 8, Color32::from_rgb(36, 51, 65));
-    draw_monitor(
-        ui.painter(),
-        icon,
-        Color32::from_rgb(176, 205, 225),
-        false,
-        None,
-    );
-    let tv = layout.iter().any(|d| d.slot == Some(3));
-    let count = layout.iter().filter(|d| d.slot != Some(3)).count();
-    ui.painter().text(
-        rect.min + vec2(14., 91.),
-        Align2::LEFT_TOP,
-        if loaded {
-            display_count(count, tv)
-        } else {
-            "Определяем…".into()
-        },
-        FontId::proportional(12.),
-        MUTED,
-    );
+    draw_icon(ui.painter(), icon);
+    if let Some(detail) = detail {
+        ui.painter().text(
+            rect.min + vec2(14., 91.),
+            Align2::LEFT_TOP,
+            detail,
+            FontId::proportional(12.),
+            MUTED,
+        );
+    }
     ui.painter().text(
         rect.min + vec2(14.0, 57.0),
         Align2::LEFT_TOP,
-        "Экраны",
+        name,
         FontId::proportional(16.0),
         TEXT,
     );
-    let arrow = pos2(rect.right() - 23.0, rect.center().y);
+    let arrow = pos2(
+        rect.right() - 23.0,
+        if detail.is_some() {
+            rect.center().y
+        } else {
+            icon.center().y
+        },
+    );
     ui.painter().line(
         vec![
             arrow + vec2(-3.0, -5.0),
