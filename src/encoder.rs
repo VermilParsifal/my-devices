@@ -355,7 +355,11 @@ pub fn init(h: HWND) {
 }
 pub fn update(h: HWND) {
     STATE.with_borrow_mut(|s| {
-        let requested = (enabled(), mic_enabled(), Action::ShowDevices.enabled());
+        let requested = if crate::session::remote() {
+            (false, false, false)
+        } else {
+            (enabled(), mic_enabled(), Action::ShowDevices.enabled())
+        };
         if s.requested == requested {
             return;
         }

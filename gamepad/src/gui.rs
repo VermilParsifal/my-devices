@@ -101,9 +101,13 @@ impl Drop for Gamepad {
 
 impl Gamepad {
     pub fn new() -> Self {
+        Self::with_remote(false)
+    }
+    pub fn with_remote(remote: bool) -> Self {
         let local_cfg = config::load_or_create();
         let shared = SharedState::new(local_cfg);
-        let session = Session::start(shared.clone());
+        shared.paused.store(remote, Ordering::Release);
+        let session = (!remote).then(|| Session::start(shared.clone())).flatten();
         Self::from_session(shared, session)
     }
     fn from_session(shared: Arc<SharedState>, session: Option<Session>) -> Self {
@@ -133,6 +137,9 @@ impl Gamepad {
             driver_recheck_at: None,
             nvidia: nvidia_bindings(),
         }
+    }
+    pub fn set_remote(&self, remote: bool) {
+        self.shared.paused.store(remote || self.paused, Ordering::Release);
     }
     pub fn tick(&mut self) {
         if self.session.is_none() && Instant::now() >= self.retry_at {

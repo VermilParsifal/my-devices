@@ -548,6 +548,15 @@ impl Client {
             let mut trend = ChargeTrend::default();
             let mut receiver = None;
             'worker: loop {
+                if crate::session::remote() {
+                    receiver = None;
+                    colors.pending = None;
+                    match cmd.recv_timeout(Duration::from_millis(500)) {
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        _ => action = Action::Refresh,
+                    }
+                    continue;
+                }
                 if let Action::Bindings(layout, expected, reply) = &action {
                     let _ = reply.send(bindings::apply(layout, *expected));
                 }
@@ -638,6 +647,7 @@ impl Client {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break 'worker,
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                     }
+                    if crate::session::remote() { break Action::Refresh; }
                     if quick && let (Some(r), Some(snapshot)) = (&receiver, &mut current) {
                         let Ok(reply) = r.read_once::<8>(0x90) else {
                             continue;

@@ -97,11 +97,20 @@ impl Client {
                         Request::Shutdown => return,
                         // Initialize Windows counters on their owning thread while
                         // the editor decodes assets. No HID writes before Apply.
-                        Request::Prepare(keys) if hid::path().is_ok() => {
+                        Request::Prepare(keys) if !session::remote() && hid::path().is_ok() => {
                             initial = Some(stats::Stats::new(&keys));
                         }
                         Request::Refresh => initial = None,
                         _ => w.apply(r),
+                    }
+                    continue;
+                }
+                if session::remote() {
+                    tv_lock.suspend();
+                    match rx.recv_timeout(Duration::from_millis(350)) {
+                        Ok(Request::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                        Ok(r) => w.apply(r),
+                        _ => {}
                     }
                     continue;
                 }
@@ -379,6 +388,9 @@ impl Runtime {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
+            }
+            if session::remote() {
+                return Err(io::Error::other("RDP"));
             }
             let epoch = session::generation();
             let locked = session::locked(epoch);

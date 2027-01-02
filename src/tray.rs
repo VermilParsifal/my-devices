@@ -35,6 +35,7 @@ const DEVICE_TIMER: usize = 2;
 const RECT_TIMER: usize = 1;
 const FEEDBACK_TIMER: usize = 3;
 const SESSION_TIMER: usize = 4;
+const TRANSPORT_TIMER: usize = 5;
 const MENU_SHOW: u32 = 1;
 const MENU_EXIT: u32 = 2;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
@@ -280,6 +281,7 @@ fn create_window(
             crate::session::refresh();
             crate::encoder::init(window);
             SetTimer(window, RECT_TIMER, 350, None);
+            SetTimer(window, TRANSPORT_TIMER, 2000, None);
             with_state(|state| {
                 state.owner = window;
                 state.install(window)
@@ -339,7 +341,18 @@ impl State {
             self.next_install = std::time::Instant::now() + std::time::Duration::from_secs(5);
             self.add_icon(window);
         }
-        if self.added || icons.any_panel() {
+        if crate::session::remote() {
+            self.panel.remove();
+            if !self.hook.is_null() {
+                unsafe {
+                    UnhookWindowsHookEx(self.hook);
+                }
+                self.hook = null_mut();
+            }
+            self.rect = None;
+            self.remainder = 0;
+            self.target = None;
+        } else if self.added || icons.any_panel() {
             if self.hook.is_null() {
                 unsafe {
                     self.hook = SetWindowsHookExW(
@@ -469,12 +482,107 @@ fn icon_data(window: HWND) -> NOTIFYICONDATAW {
     }
 }
 
+fn sync_session(window: HWND) {
+    crate::encoder::update(window);
+    with_state(|state| {
+        state.install(window);
+        state.context.request_repaint();
+    });
+}
+
+fn repair_remote_window() {
+    use windows_sys::Win32::{Graphics::Gdi::*, UI::HiDpi::GetDpiForWindow};
+    unsafe {
+        let h = FindWindowW(null(), w!("my-devices"));
+        let mut pid = 0;
+        if h.is_null()
+            || GetWindowThreadProcessId(h, &mut pid) == 0
+            || pid != std::process::id()
+            || IsWindowVisible(h) == 0
+            || IsIconic(h) != 0
+            || IsZoomed(h) != 0
+        {
+            return;
+        }
+        let mut rect: RECT = zeroed();
+        let mut m: MONITORINFO = zeroed();
+        m.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetWindowRect(h, &mut rect) == 0
+            || GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut m) == 0
+        {
+            return;
+        }
+        let r = m.rcWork;
+        let dpi = GetDpiForWindow(h).max(96) as i32;
+        if let Some([x, y, w, height]) = remote_bounds(
+            [rect.left, rect.top, rect.right, rect.bottom],
+            [r.left, r.top, r.right, r.bottom],
+            dpi,
+        ) {
+            SetWindowPos(
+                h,
+                null_mut(),
+                x,
+                y,
+                w,
+                height,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS,
+            );
+        }
+    }
+}
+
+fn remote_bounds(
+    [x, y, right, bottom]: [i32; 4],
+    [l, t, r, b]: [i32; 4],
+    dpi: i32,
+) -> Option<[i32; 4]> {
+    let (width, height) = (r - l, b - t);
+    if width < 600 * dpi / 96 || height < 490 * dpi / 96 {
+        return None;
+    }
+    if right - x >= 500 * dpi / 96
+        && bottom - y >= 360 * dpi / 96
+        && right - x <= width + 24
+        && bottom - y <= height + 24
+        && right > l + 80
+        && x < r - 80
+        && y >= t - 16
+        && y < b - 50
+    {
+        return None;
+    }
+    let w = (1120 * dpi / 96).min(width);
+    let h = (820 * dpi / 96).min(height);
+    Some([l + (width - w) / 2, t + (height - h) / 2, w, h])
+}
+
+#[test]
+fn restores_collapsed_rdp_window_once() {
+    let work = [0, 0, 1920, 1008];
+    assert_eq!(
+        remote_bounds([103, 0, 118, 37], work, 144),
+        Some([120, 0, 1680, 1008])
+    );
+    assert_eq!(remote_bounds([120, 0, 1800, 1008], work, 144), None);
+    assert_eq!(remote_bounds([200, 90, 1170, 910], work, 144), None);
+    assert!(remote_bounds([2560, 0, 3400, 750], work, 96).is_some());
+}
+
 unsafe extern "system" fn window_proc(
     window: HWND,
     message: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    if crate::session::remote()
+        && matches!(
+            message,
+            MIC_TOGGLE | SOUND_TOGGLE | REDMI_TOGGLE | LIGHT_TOGGLE | MOUSE_SYNC
+        )
+    {
+        return 0;
+    }
     match message {
         WM_INPUT => {
             if let Some(action) = crate::encoder::input(lparam) {
@@ -530,6 +638,13 @@ unsafe extern "system" fn window_proc(
         SHOW_WINDOW => {
             with_state(|state| state.notify(Event::Show));
         }
+        WM_TIMER if wparam == TRANSPORT_TIMER => {
+            // WTS can announce a handoff before the new console ID is readable.
+            if crate::session::local_console() == crate::session::remote() {
+                crate::session::refresh();
+                sync_session(window);
+            }
+        }
         WM_TIMER if wparam == SESSION_TIMER => {
             unsafe {
                 if WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) != 0 {
@@ -537,6 +652,7 @@ unsafe extern "system" fn window_proc(
                 }
             }
             crate::session::refresh();
+            sync_session(window);
         }
         WM_TIMER if wparam == FEEDBACK_TIMER => {
             unsafe {
@@ -550,6 +666,18 @@ unsafe extern "system" fn window_proc(
             });
         }
         WM_TIMER if wparam == RECT_TIMER => {
+            if crate::session::remote() {
+                repair_remote_window();
+                with_state(|s| {
+                    if !s.added
+                        && s.panel.icons.has(Item::Tray)
+                        && std::time::Instant::now() >= s.next_install
+                    {
+                        s.install(window);
+                    }
+                });
+                return 0;
+            }
             crate::encoder::update(window);
             with_state(|state| {
                 state
@@ -638,6 +766,7 @@ unsafe extern "system" fn window_proc(
             } else if wparam as u32 != PBT_APMSUSPEND {
                 crate::session::refresh();
             }
+            sync_session(window);
             with_state(|state| {
                 let _ = state.mic.tx.send(Action::StopCheck);
                 let _ = state.mic.tx.send(Action::Reconnect);
@@ -683,29 +812,33 @@ fn popup(window: HWND) {
             MENU_SHOW as usize,
             w!("Открыть устройства"),
         );
-        AppendMenuW(menu, MF_STRING, MENU_GAMEPAD, w!("Настройки геймпада"));
-        let submenu = CreatePopupMenu();
-        if !submenu.is_null() {
-            for (i, (label, cmd)) in PAD_COMMANDS.iter().enumerate() {
-                let checked = with_state(|s| {
-                    s.shared.as_ref().is_some_and(|pad| match cmd {
-                        Shortcut::Pause => pad.paused.load(std::sync::atomic::Ordering::Relaxed),
-                        Shortcut::Autostart => {
-                            pad.autostart.load(std::sync::atomic::Ordering::Relaxed)
-                        }
-                        _ => false,
+        if !crate::session::remote() {
+            AppendMenuW(menu, MF_STRING, MENU_GAMEPAD, w!("Настройки геймпада"));
+            let submenu = CreatePopupMenu();
+            if !submenu.is_null() {
+                for (i, (label, cmd)) in PAD_COMMANDS.iter().enumerate() {
+                    let checked = with_state(|s| {
+                        s.shared.as_ref().is_some_and(|pad| match cmd {
+                            Shortcut::Pause => {
+                                pad.paused.load(std::sync::atomic::Ordering::Relaxed)
+                            }
+                            Shortcut::Autostart => {
+                                pad.autostart.load(std::sync::atomic::Ordering::Relaxed)
+                            }
+                            _ => false,
+                        })
                     })
-                })
-                .unwrap_or(false);
-                let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
-                AppendMenuW(
-                    submenu,
-                    if checked { MF_CHECKED } else { MF_STRING },
-                    PAD_BASE + i,
-                    wide.as_ptr(),
-                );
+                    .unwrap_or(false);
+                    let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
+                    AppendMenuW(
+                        submenu,
+                        if checked { MF_CHECKED } else { MF_STRING },
+                        PAD_BASE + i,
+                        wide.as_ptr(),
+                    );
+                }
+                AppendMenuW(menu, MF_POPUP, submenu as usize, w!("Действия геймпада"));
             }
-            AppendMenuW(menu, MF_POPUP, submenu as usize, w!("Действия геймпада"));
         }
         AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Выход"));
         let mut point: POINT = zeroed();

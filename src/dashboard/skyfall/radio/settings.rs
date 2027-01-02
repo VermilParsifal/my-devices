@@ -297,6 +297,10 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
             if !matches!(stop.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                 return Ok(Output::Saved);
             }
+            if crate::session::remote() {
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
             let link = {
                 let _guard = BUS.lock().unwrap_or_else(|e| e.into_inner());
                 checked_link()

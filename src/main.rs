@@ -34,6 +34,7 @@ fn dashboard() -> eframe::Result {
         unsafe { CloseHandle(instance) };
         return Ok(());
     }
+    session::refresh();
     let result = eframe::run_native(
         "my-devices",
         eframe::NativeOptions {

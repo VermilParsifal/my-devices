@@ -83,6 +83,7 @@ pub struct Dashboard {
     headphones: headphones::SettingsPage,
     redmi: crate::redmi::Watch,
     gamepad: gamepad::Gamepad,
+    remote: bool,
     minimize_on_start: bool,
     battery: Option<crate::battery::Battery>,
     page: Page,
@@ -111,7 +112,8 @@ impl Dashboard {
             .and_then(|path| std::fs::read_to_string(path).ok())
             .map(|value| Icons::decode(&value))
             .unwrap_or_default();
-        let gamepad = gamepad::Gamepad::new();
+        let remote = crate::session::remote();
+        let gamepad = gamepad::Gamepad::with_remote(remote);
         let mic = microphone::Client::start(context.clone());
         let mic_tray = crate::mic_tray::MicTray::start(context.clone());
         let mouse = pulsar::Editor::new(context.clone());
@@ -138,9 +140,10 @@ impl Dashboard {
             transfer: Default::default(),
             camera: kiyo::CameraPage::watching(context),
             gamepad,
+            remote,
             minimize_on_start: std::env::args().any(|arg| arg == "--minimized"),
             battery: None,
-            page: if std::env::args().any(|arg| arg == "--keyboard") {
+            page: if !remote && std::env::args().any(|arg| arg == "--keyboard") {
                 Page::Keyboard
             } else {
                 Page::Devices
@@ -161,7 +164,7 @@ impl Dashboard {
             quitting: false,
             preference_error: false,
         };
-        if std::env::args().any(|arg| arg == "--gamepad" || arg == "--settings") {
+        if !remote && std::env::args().any(|arg| arg == "--gamepad" || arg == "--settings") {
             app.open_gamepad();
         }
         app
@@ -199,7 +202,11 @@ impl Dashboard {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.refresh_button(ui);
                 self.transfer.buttons(ui);
-                if !self.loaded {
+                if self.remote {
+                    ui.add_space(8.);
+                    ui.label(RichText::new("RDP").strong().size(16.).color(SUN))
+                        .on_hover_text("Управление периферией доступно за локальным ПК");
+                } else if !self.loaded {
                     ui.label(RichText::new("Определяем устройства…").color(MUTED));
                 }
             });
@@ -211,7 +218,7 @@ impl Dashboard {
             .add(egui::Button::new("Обновить").min_size(vec2(100.0, 32.0)))
             .clicked()
         {
-            if self.page == Page::Devices {
+            if self.page == Page::Devices && !self.remote {
                 self.keyboard.refresh();
                 if self.headset.is_some() {
                     self.headphones.refresh(ui.ctx());
@@ -277,6 +284,10 @@ impl Dashboard {
         if section == Computer::Pc {
             self.device_section(ui, 7..DEVICES.len(), "Комплектующие", false);
         } else if section == Computer::Other {
+            if self.remote {
+                ui.colored_label(MUTED, "Управление периферией недоступно по RDP");
+                return;
+            }
             redmi::card(ui, self.redmi.read());
             ui.add_space(GUTTER);
             msi::card(ui);
@@ -543,12 +554,23 @@ impl Dashboard {
 
 impl eframe::App for Dashboard {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
-        self.camera.poll_port();
-        self.gamepad.tick();
-        self.mouse.poll();
+        let remote = crate::session::remote();
+        if remote != self.remote {
+            self.remote = remote;
+            self.gamepad.set_remote(remote);
+            self.mouse.pause();
+            self.back_to_devices();
+            self.refresh();
+        }
+        if !remote {
+            self.camera.poll_port();
+            self.gamepad.tick();
+            self.mouse.poll();
+        }
         let was_hidden = self.hidden;
         while let Ok(event) = self.events.try_recv() {
             match event {
+                Event::MouseSync | Event::Gamepad | Event::Shortcut(_) if remote => continue,
                 Event::MouseSync => self.mouse.sync_default(),
                 Event::ShowDevices => {
                     self.back_to_devices();
@@ -617,12 +639,13 @@ impl eframe::App for Dashboard {
         {
             self.camera.close();
         }
-        if !self.quitting {
+        if !self.quitting && !remote {
             self.keyboard.poll(context);
         }
         if !self.hidden && !self.quitting {
-            self.headphones
-                .poll(context, self.page == Page::Devices, self.headset.is_some());
+            if !remote {
+                self.headphones.poll(context, self.page == Page::Devices, self.headset.is_some());
+            }
             if Instant::now() >= self.next_refresh {
                 if self.page != Page::Displays {
                     let _ = self.monitor_tx.send(Command::Devices);
@@ -694,7 +717,10 @@ impl eframe::App for Dashboard {
                                 Page::Devices => {
                                     self.header(ui);
                                     ui.add_space(22.0);
-                                    self.device_section(ui, 0..7, "Периферия", true);
+                                    ui.add_enabled_ui(!self.remote, |ui| {
+                                        let title = if self.remote { "Периферия · недоступна по RDP" } else { "Периферия" };
+                                        self.device_section(ui, 0..7, title, true);
+                                    });
                                     ui.add_space(8.0);
                                     if let Some(section) = Self::computer_menu(ui) {
                                         self.page = Page::Computer(section);
