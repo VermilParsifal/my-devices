@@ -27,6 +27,7 @@ pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
 pub(crate) const MOUSE_SYNC: u32 = WM_APP + 7;
 use crate::headset::audio::Change;
 
+pub(crate) const PANEL_MENU: u32 = WM_APP + 11;
 pub(crate) const CALLBACK: u32 = WM_APP + 1;
 const SET_ICONS: u32 = WM_APP + 2;
 const SHOW_WINDOW: u32 = WM_APP + 3;
@@ -38,6 +39,7 @@ const SESSION_TIMER: usize = 4;
 const TRANSPORT_TIMER: usize = 5;
 const MENU_SHOW: u32 = 1;
 const MENU_EXIT: u32 = 2;
+const MENU_RESTART: u32 = 4;
 const KEY_SELECT: u32 = NIN_SELECT | 1;
 const CLASS_NAME: *const u16 = w!("MyDevicesTrayWindow");
 
@@ -65,6 +67,7 @@ pub enum Event {
     Headset(Option<crate::battery::Battery>),
     Show,
     Exit,
+    Restart,
     TaskbarCreated,
     Status { visible: bool, wheel: bool },
 }
@@ -620,13 +623,14 @@ unsafe extern "system" fn window_proc(
             WM_LBUTTONUP | NIN_SELECT | KEY_SELECT => {
                 with_state(|state| state.notify(Event::Show));
             }
-            WM_CONTEXTMENU | WM_RBUTTONUP => popup(window),
+            WM_CONTEXTMENU | WM_RBUTTONUP => popup(window, false),
             _ => {}
         },
+        PANEL_MENU => popup(window, true),
         SET_ICONS => {
             with_state(|state| {
                 let icons = Icons::from_bits(wparam);
-                if (state.added && !icons.has(Item::Tray)) || icons.bits() == 0 {
+                if (state.added && !icons.has(Item::Tray)) || !icons.any_icons() {
                     state.remove(window);
                 }
                 state.panel.icons = icons;
@@ -800,19 +804,17 @@ unsafe extern "system" fn window_proc(
     0
 }
 
-fn popup(window: HWND) {
+fn popup(window: HWND, panel: bool) {
     unsafe {
         let menu = CreatePopupMenu();
         if menu.is_null() {
             return;
         }
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            MENU_SHOW as usize,
-            w!("Открыть устройства"),
-        );
-        if !crate::session::remote() {
+        AppendMenuW(menu, MF_STRING, MENU_SHOW as usize,
+            if panel { w!("Открыть") } else { w!("Открыть устройства") });
+        if panel {
+            AppendMenuW(menu, MF_STRING, MENU_RESTART as usize, w!("Перезапустить"));
+        } else if !crate::session::remote() {
             AppendMenuW(menu, MF_STRING, MENU_GAMEPAD, w!("Настройки геймпада"));
             let submenu = CreatePopupMenu();
             if !submenu.is_null() {
@@ -840,7 +842,7 @@ fn popup(window: HWND) {
                 AppendMenuW(menu, MF_POPUP, submenu as usize, w!("Действия геймпада"));
             }
         }
-        AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, w!("Выход"));
+        AppendMenuW(menu, MF_STRING, MENU_EXIT as usize, if panel { w!("Выйти") } else { w!("Выход") });
         let mut point: POINT = zeroed();
         GetCursorPos(&mut point);
         SetForegroundWindow(window);
@@ -866,6 +868,9 @@ fn popup(window: HWND) {
                 if let Some((_, cmd)) = PAD_COMMANDS.get(id as usize - PAD_BASE) {
                     with_state(|s| s.notify(Event::Shortcut(*cmd)));
                 }
+            }
+            MENU_RESTART => {
+                with_state(|state| state.notify(Event::Restart));
             }
             MENU_EXIT => {
                 with_state(|state| state.notify(Event::Exit));

@@ -3,6 +3,7 @@
 use std::io::{self, Write};
 use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, GetFileInformationByHandle};
 use windows_sys::Win32::System::EventLog::{
@@ -15,11 +16,19 @@ const UI: &str = "--dashboard";
 // Private statuses distinguish an orderly return from a driver calling ExitProcess(0).
 const FINISHED: u8 = 73;
 const GRAPHICS_ERROR: u8 = 74;
+const RESTART: u8 = 75;
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn request_restart() {
+    RESTART_REQUESTED.store(true, Ordering::Release);
+}
+
 const RETRIES: [u64; 3] = [4, 10, 20];
 
 pub fn run(dashboard: fn() -> eframe::Result) -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(UI.as_ref()) {
         return match dashboard() {
+            Ok(()) if RESTART_REQUESTED.load(Ordering::Acquire) => ExitCode::from(RESTART),
             Ok(()) => ExitCode::from(FINISHED),
             Err(err) => {
                 log(&format!("dashboard: {err}"));
@@ -76,6 +85,12 @@ fn supervise() -> io::Result<ExitCode> {
         let code = child.wait()?.code().unwrap_or(-1);
         if code == FINISHED as i32 || shutting_down() {
             return Ok(ExitCode::SUCCESS);
+        }
+        // The old UI has released its mutex and devices. Reuse the same
+        // launcher and executable identity check for an explicit restart.
+        if code == RESTART as i32 {
+            failures = 0;
+            continue;
         }
         // Only query the event log after an unexpected exit. Restrict PID reuse
         // to this instance's lifetime and to the last 90 seconds.

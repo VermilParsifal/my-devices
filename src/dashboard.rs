@@ -453,7 +453,7 @@ impl Dashboard {
             }
             if self.icons.has(Item::Tray) && !self.tray_visible {
                 ui.colored_label(SUN, "Значок в трее пока недоступен");
-            } else if self.icons.bits() != 0 && !self.tray_wheel {
+            } else if self.icons.any_icons() && !self.tray_wheel {
                 ui.colored_label(SUN, "Колесо недоступно в этой сессии");
             }
             if self.preference_error {
@@ -604,7 +604,10 @@ impl eframe::App for Dashboard {
                 Event::Headset(sample) => self.headset = sample,
                 Event::Show => self.show(context),
                 Event::TaskbarCreated => self.mic_tray.taskbar_recreated(),
-                Event::Exit => {
+                Event::Exit | Event::Restart => {
+                    if matches!(event, Event::Restart) {
+                        crate::recovery::request_restart();
+                    }
                     self.quitting = true;
                     context.send_viewport_cmd(ViewportCommand::Close);
                 }
@@ -1596,6 +1599,10 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         });
     }
     ui.separator();
+    let mut dividers = icons.dividers();
+    if ui.checkbox(&mut dividers, "Разделители между значками").changed() {
+        icons.toggle_dividers();
+    }
     let mut tray = icons.has(Item::Tray);
     if ui.checkbox(&mut tray, "Значок приложения в трее").changed() {
         icons.toggle(Item::Tray);

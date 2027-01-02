@@ -45,6 +45,17 @@ impl Default for Icons {
 
 impl Icons {
     const ALL: Self = Self(0x3ff);
+    const DIVIDERS: u16 = 1 << 10;
+
+    pub fn dividers(self) -> bool {
+        self.0 & Self::DIVIDERS != 0
+    }
+    pub fn toggle_dividers(&mut self) {
+        self.0 ^= Self::DIVIDERS;
+    }
+    pub fn any_icons(self) -> bool {
+        self.0 & Self::ALL.0 != 0
+    }
     pub fn decode(value: &str) -> Self {
         match value.trim() {
             "0" => Self(0),
@@ -89,7 +100,7 @@ impl Icons {
         format!("icons4={}\n", self.0)
     }
     pub fn from_bits(bits: usize) -> Self {
-        Self(bits as u16 & Self::ALL.0)
+        Self(bits as u16 & (Self::ALL.0 | Self::DIVIDERS))
     }
     pub fn bits(self) -> usize {
         self.0.into()
@@ -101,7 +112,7 @@ impl Icons {
         self.0 ^= 1 << item as u8;
     }
     pub fn panel_count(self) -> u32 {
-        (self.0 & !(1 << Item::Tray as u8)).count_ones()
+        (self.0 & Self::ALL.0 & !(1 << Item::Tray as u8)).count_ones()
     }
     pub fn any_panel(self) -> bool {
         self.panel_count() > 0
@@ -713,16 +724,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 }
             }
             WM_RBUTTONUP => {
-                let mut rect = zeroed();
-                GetClientRect(hwnd, &mut rect);
-                let x = lp as i16 as i32;
-                let strip = Strip::current();
-                if strip.read_only(x, rect.right) {
-                    return 0;
-                }
                 let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
                 if !owner.is_null() {
-                    PostMessageW(owner, crate::tray::CALLBACK, 0, msg as isize);
+                    PostMessageW(owner, crate::tray::PANEL_MENU, 0, 0);
                 }
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -1329,29 +1333,31 @@ fn draw_panel(dc: HDC, r: RECT, matte: u32) {
             let radius = px(2).max(2);
             Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
         }
-        SetDCBrushColor(dc, 0x594837);
-        for x in (strip.pad != PadState::Absent)
-            .then_some(strip.pad_left)
-            .into_iter()
-            .chain(strip.mouse)
-            .chain(strip.keyboard)
-            .chain(strip.headset)
-            .chain(strip.redmi)
-            .chain(strip.mic)
-            .chain(strip.camera)
-            .chain(strip.sun)
-            .filter(|x| *x > 0)
-        {
-            FillRect(
-                dc,
-                &RECT {
-                    left: px(x),
-                    right: px(x + 1),
-                    top: px(7),
-                    bottom: r.bottom - px(7),
-                },
-                brush,
-            );
+        if ICONS.get().dividers() {
+            SetDCBrushColor(dc, 0x594837);
+            for x in (strip.pad != PadState::Absent)
+                .then_some(strip.pad_left)
+                .into_iter()
+                .chain(strip.mouse)
+                .chain(strip.keyboard)
+                .chain(strip.headset)
+                .chain(strip.redmi)
+                .chain(strip.mic)
+                .chain(strip.camera)
+                .chain(strip.sun)
+                .filter(|x| *x > 0)
+            {
+                FillRect(
+                    dc,
+                    &RECT {
+                        left: px(x),
+                        right: px(x + 1),
+                        top: px(7),
+                        bottom: r.bottom - px(7),
+                    },
+                    brush,
+                );
+            }
         }
         if let Some(left) = strip.sun {
             if let Some((v, _)) = brightness {
@@ -1635,14 +1641,21 @@ fn taskbar_hit_test() {
         SetWindowLongPtrW(panel.hwnd, GWLP_USERDATA, panel.hwnd as isize);
         for left in [0, strip.pad_left, strip.keyboard.unwrap()] {
             let x = strip.scaled(left + 16, rect.right - rect.left);
-            for click in [WM_LBUTTONUP, WM_RBUTTONUP] {
-                SendMessageW(panel.hwnd, click, 0, x as isize);
-                let mut msg = zeroed();
-                assert_eq!(
-                    PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE),
-                    0
-                );
-            }
+            SendMessageW(panel.hwnd, WM_LBUTTONUP, 0, x as isize);
+            let mut msg = zeroed();
+            assert_eq!(
+                PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE),
+                0
+            );
+        }
+        for x in 0..rect.right - rect.left {
+            SendMessageW(panel.hwnd, WM_RBUTTONUP, 0, x as isize);
+            let mut msg = zeroed();
+            assert_ne!(
+                PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE),
+                0
+            );
+            assert_eq!(msg.message, crate::tray::PANEL_MENU);
         }
     }
     panel.update_msi(false);
@@ -1793,7 +1806,15 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
     assert_eq!(Icons::decode("icons2=255"), Icons::default());
     assert_eq!(Icons::decode("icons3=64").bits(), 64);
     assert_eq!(Icons::decode("icons3=511"), Icons::default());
+    assert!(!Icons::decode("icons4=1023").dividers());
     for bits in 0..=1023 {
+        let mut saved = Icons::from_bits(bits);
+        let count = saved.panel_count();
+        saved.toggle_dividers();
+        assert!(saved.dividers());
+        assert_eq!(saved.any_icons(), bits != 0);
+        assert_eq!(saved.panel_count(), count);
+        assert_eq!(Icons::decode(&saved.encode()), saved);
         MSI.set(true);
         let icons = Icons::from_bits(bits);
         assert_eq!(Icons::decode(&icons.encode()), icons);
