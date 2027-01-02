@@ -78,6 +78,7 @@ pub struct Tray {
 impl Tray {
     pub fn start(
         context: Context,
+        redmi: crate::redmi::Watch,
         mic: Client,
         mouse: crate::mouse::Shared,
         monitor_tx: Sender<Command>,
@@ -89,8 +90,9 @@ impl Tray {
         let worker = thread::Builder::new()
             .name("notification-icon".into())
             .spawn(move || {
-                let window =
-                    create_window(context, event_tx, monitor_tx, icons, shared, mic, mouse);
+                let window = create_window(
+                    context, event_tx, monitor_tx, icons, shared, mic, mouse, redmi,
+                );
                 let _ = window_tx.send(window as usize);
                 if window.is_null() {
                     return;
@@ -159,6 +161,7 @@ struct State {
     shared: Option<std::sync::Arc<gamepad::SharedState>>,
     watch: Option<crate::battery::Watch>,
     headset: Option<crate::headset::Watch>,
+    redmi: Option<crate::redmi::Watch>,
     panel: crate::panel::Panel,
     remainder: i32,
     target: Option<WheelTarget>,
@@ -180,6 +183,7 @@ fn create_window(
     shared: std::sync::Arc<gamepad::SharedState>,
     mic: Client,
     mouse: crate::mouse::Shared,
+    redmi: crate::redmi::Watch,
 ) -> HWND {
     unsafe {
         let instance = GetModuleHandleW(null());
@@ -228,6 +232,7 @@ fn create_window(
                 rect: None,
                 watch: crate::battery::Watch::start(shared.clone()),
                 headset: Some(crate::headset::Watch::new()),
+                redmi: Some(redmi),
                 shared: Some(shared),
                 panel,
                 remainder: 0,
@@ -520,6 +525,9 @@ unsafe extern "system" fn window_proc(
             crate::encoder::update(window);
             with_state(|state| {
                 state.panel.update_mouse(state.mouse.power());
+                if let Some(redmi) = &state.redmi {
+                    state.panel.update_audio(redmi.read());
+                }
                 if let Ok(keyboard) = crate::panel::SKYFALL.try_lock() {
                     state.panel.update_keyboard(*keyboard);
                 }
@@ -729,6 +737,7 @@ mod tests {
             audio_poll: std::time::Instant::now(),
             watch: None,
             headset: None,
+            redmi: None,
             shared: None,
             context: Context::default(),
             event_tx,

@@ -114,8 +114,10 @@ impl Dashboard {
         let mic = microphone::Client::start(context.clone());
         let mic_tray = crate::mic_tray::MicTray::start(context.clone());
         let mouse = pulsar::Editor::new(context.clone());
+        let redmi = crate::redmi::Watch::new(context.clone());
         let (tray, events) = Tray::start(
             context.clone(),
+            redmi.clone(),
             mic.clone(),
             mouse.client.shared.clone(),
             monitor_tx.clone(),
@@ -131,7 +133,7 @@ impl Dashboard {
             meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
-            redmi: crate::redmi::Watch::new(context.clone()),
+            redmi,
             transfer: Default::default(),
             camera: kiyo::CameraPage::watching(context),
             gamepad,
@@ -1416,7 +1418,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
     let note = if count == 0 {
         "Все значки на плашке скрыты".into()
     } else {
-        format!("Выбрано значков на плашке · {count} из 7")
+        format!("Выбрано значков на плашке · {count} из 8")
     };
     p.text(
         r.min + vec2(36., 21.),
@@ -1466,13 +1468,13 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         ),
         (
             Item::Headset,
-            "Наушники",
-            "Заряд HATOR. Колесо меняет громкость, клик переключает звук.",
+            "HATOR",
+            "Заряд HATOR. Точка отмечает основной выход Windows. Колесо меняет громкость, клик переключает звук.",
         ),
         (
-            Item::Brightness,
-            "Яркость",
-            "Колесо меняет яркость мониторов, клик переключает 0% и 100%.",
+            Item::Redmi,
+            "Redmi Buds",
+            "Заряд левого и правого наушников при подключении. Точка отмечает основной выход Windows.",
         ),
         (
             Item::Mic,
@@ -1484,9 +1486,14 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
             "Камера",
             "Появляется, когда приложение использует Virtual Kiyo. Клик переключает заставку.",
         ),
+        (
+            Item::Brightness,
+            "Яркость",
+            "Колесо меняет яркость мониторов, клик переключает 0% и 100%.",
+        ),
     ];
-    let columns = if ui.available_width() >= 875. {
-        7
+    let columns = if ui.available_width() >= 960. {
+        8
     } else if ui.available_width() >= 500. {
         4
     } else {

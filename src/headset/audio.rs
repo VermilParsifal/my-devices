@@ -73,6 +73,67 @@ unsafe fn endpoint(flow: EDataFlow, parent: &str, change: Change) -> Result<Stat
     }
 }
 pub(crate) const HATOR: &str = r"USB\VID_379A&PID_6300&MI_00\";
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Output {
+    #[default]
+    Other,
+    Hator,
+    Redmi,
+}
+
+fn classify(id: &str, address: Option<u64>) -> Output {
+    let id = id.to_ascii_uppercase();
+    if id.starts_with(HATOR) {
+        Output::Hator
+    } else if id.starts_with(r"BTHENUM\{0000110B-")
+        && address.is_some_and(|a| id.contains(&format!("&{a:012X}_")))
+    {
+        Output::Redmi
+    } else {
+        Output::Other
+    }
+}
+
+// Only the stereo A2DP parent of this pair qualifies. Ignore Hands-Free.
+pub(crate) fn default_output(address: Option<u64>) -> Result<Output> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    unsafe {
+        let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        let id = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?;
+        let name = id.to_string();
+        CoTaskMemFree(Some(id.0.cast()));
+        let path: Vec<_> = format!(r"SWD\MMDEVAPI\{}", name?)
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let mut node = 0;
+        if CM_Locate_DevNodeW(&mut node, path.as_ptr(), 0) != CR_SUCCESS {
+            return Ok(Output::Other);
+        }
+        let mut parent = 0;
+        let mut buf = [0; 256];
+        if CM_Get_Parent(&mut parent, node, 0) == CR_SUCCESS
+            && CM_Get_Device_IDW(parent, buf.as_mut_ptr(), buf.len() as u32, 0) == CR_SUCCESS
+        {
+            return Ok(classify(&String::from_utf16_lossy(&buf), address));
+        }
+        Ok(Output::Other)
+    }
+}
+
+#[test]
+fn output_identity() {
+    let a = Some(0x123456abcdef);
+    assert_eq!(classify(HATOR, a), Output::Hator);
+    for (service, expected) in [("110b", Output::Redmi), ("111e", Output::Other)] {
+        let id = format!(r"BTHENUM\{{0000{service}-0000}}\A&0&123456ABCDEF_C00000000");
+        assert_eq!(classify(&id, a), expected);
+        assert_eq!(classify(&id, None), Output::Other);
+        assert_eq!(classify(&id, Some(1)), Output::Other);
+    }
+    assert_eq!(classify(r"HDAUDIO\HDMI", a), Output::Other);
+}
 pub fn update(mic: bool, change: Change) -> Result<State> {
     update_device(if mic { eCapture } else { eRender }, HATOR, change)
 }

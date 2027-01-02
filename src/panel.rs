@@ -1,4 +1,5 @@
 use crate::battery::{Battery, PadState, Power};
+use crate::headset::audio::Output;
 use crate::mouse::Link;
 use std::cell::Cell;
 use std::mem::zeroed;
@@ -30,10 +31,11 @@ pub enum Item {
     Camera = 5,
     Tray = 6,
     Keyboard = 7,
+    Redmi = 8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Icons(u8);
+pub struct Icons(u16);
 
 impl Default for Icons {
     fn default() -> Self {
@@ -42,31 +44,41 @@ impl Default for Icons {
 }
 
 impl Icons {
-    const ALL: Self = Self(u8::MAX);
+    const ALL: Self = Self(0x1ff);
     pub fn decode(value: &str) -> Self {
         match value.trim() {
             "0" => Self(0),
             "1" => Self::ALL,
-            s => s
-                .strip_prefix("icons2=")
-                .and_then(|s| s.parse::<u8>().ok())
-                .map(Self)
-                .or_else(|| {
-                    // Add Skyfall to existing panels without turning on a disabled strip.
-                    let mut icons = Self(s.strip_prefix("icons=")?.parse::<u8>().ok()? & 0x7f);
-                    if icons.any_panel() {
-                        icons.toggle(Item::Keyboard);
+            s => {
+                if let Some(bits) = s.strip_prefix("icons3=").and_then(|v| v.parse().ok()) {
+                    return Self::from_bits(bits);
+                }
+                let mut icons = if let Some(v) =
+                    s.strip_prefix("icons2=").and_then(|v| v.parse::<u8>().ok())
+                {
+                    Self(v.into())
+                } else if let Some(v) = s.strip_prefix("icons=").and_then(|v| v.parse::<u8>().ok())
+                {
+                    let mut old = Self(u16::from(v & 0x7f));
+                    if old.any_panel() {
+                        old.toggle(Item::Keyboard);
                     }
-                    Some(icons)
-                })
-                .unwrap_or_default(),
+                    old
+                } else {
+                    return Self::default();
+                };
+                if icons.any_panel() {
+                    icons.toggle(Item::Redmi);
+                }
+                icons
+            }
         }
     }
     pub fn encode(self) -> String {
-        format!("icons2={}\n", self.0)
+        format!("icons3={}\n", self.0)
     }
     pub fn from_bits(bits: usize) -> Self {
-        Self(bits as u8)
+        Self(bits as u16 & Self::ALL.0)
     }
     pub fn bits(self) -> usize {
         self.0.into()
@@ -96,6 +108,49 @@ unsafe extern "C" {
     fn kiyo_camera_status() -> i32;
     fn kiyo_toggle_cover() -> i32;
 }
+const BUD_WIDTH: i32 = 70;
+const BUD_PAIR_WIDTH: i32 = 84;
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct Audio {
+    output: Output,
+    buds: [Option<Battery>; 2],
+    connected: bool,
+}
+impl From<crate::redmi::State> for Audio {
+    fn from(state: crate::redmi::State) -> Self {
+        let [left, right, _] = state.levels;
+        let mut buds = [left, right];
+        if buds.iter().flatten().any(|b| !b.charging) {
+            buds = buds.map(|v| v.filter(|b| !b.charging));
+        }
+        Self {
+            output: state.output,
+            buds,
+            connected: state.connected,
+        }
+    }
+}
+impl Audio {
+    fn width(self) -> i32 {
+        if !self.connected {
+            return 0;
+        }
+        if self.single().is_some() {
+            BUD_WIDTH
+        } else {
+            BUD_PAIR_WIDTH
+        }
+    }
+    fn single(self) -> Option<(PanelIcon, Battery)> {
+        match self.buds {
+            [Some(b), None] => Some((PanelIcon::Left, b)),
+            [None, Some(b)] => Some((PanelIcon::Right, b)),
+            _ => None,
+        }
+    }
+}
+
 struct Strip {
     pad: PadState,
     mouse: Option<i32>,
@@ -103,6 +158,7 @@ struct Strip {
     keyboard: Option<i32>,
     keyboard_width: i32,
     headset: Option<i32>,
+    redmi: Option<i32>,
     sun: Option<i32>,
     mic: Option<i32>,
     camera: Option<i32>,
@@ -146,7 +202,13 @@ impl Strip {
             Link::Active(Power::Level(_)) => BATTERY_WIDTH,
         };
         let start = keyboard_left + keyboard_width;
-        let mut width = start + i32::from(headset) * BATTERY_WIDTH;
+        let redmi_left = start + i32::from(headset) * BATTERY_WIDTH;
+        let redmi_width = if icons.has(Item::Redmi) {
+            AUDIO.get().width()
+        } else {
+            0
+        };
+        let mut width = redmi_left + redmi_width;
         let mut control = |visible: bool| {
             visible.then(|| {
                 let left = width;
@@ -161,9 +223,10 @@ impl Strip {
             keyboard: (keyboard_width > 0).then_some(keyboard_left),
             keyboard_width,
             headset: headset.then_some(start),
-            sun: control(icons.has(Item::Brightness)),
+            redmi: (redmi_width > 0).then_some(redmi_left),
             mic: control(icons.has(Item::Mic)),
             camera: control(camera != 0 && icons.has(Item::Camera)),
+            sun: control(icons.has(Item::Brightness)),
             width,
         }
     }
@@ -180,7 +243,9 @@ impl Strip {
     }
     fn camera_hit(&self, x: i32, width: i32) -> bool {
         self.camera.is_some_and(|left| {
-            (self.scaled(left + i32::from(left > 0), width)..width).contains(&x)
+            (self.scaled(left + i32::from(left > 0), width)
+                ..self.scaled(left + CONTROL_WIDTH, width))
+                .contains(&x)
         })
     }
     fn current() -> Self {
@@ -243,6 +308,7 @@ thread_local! {
     static LEVELS: Cell<[Option<(u32,Instant)>;2]> = const {Cell::new([None;2])};
     static PHASE:Cell<gamepad::BridgePhase>=const{Cell::new(gamepad::BridgePhase::WaitingController)};
     static PAD: Cell<PadState> = const { Cell::new(PadState::Absent) };
+    static AUDIO: Cell<Audio> = Default::default();
     static HEADSET: Cell<Option<Battery>> = const { Cell::new(None) };
 }
 
@@ -455,6 +521,12 @@ impl Panel {
         }
     }
 
+    pub fn update_audio(&mut self, state: crate::redmi::State) {
+        let audio = Audio::from(state);
+        if AUDIO.replace(audio) != audio {
+            self.update(self.sample);
+        }
+    }
     pub fn update_headset(&mut self, sample: Option<Battery>) -> bool {
         if self.headset == sample {
             return false;
@@ -500,14 +572,24 @@ impl Panel {
             if strip.headset.is_some() {
                 parts.push(format!("HATOR {}", label(self.headset)));
             }
-            if strip.sun.is_some() {
-                parts.push("Яркость".into());
+            if strip.redmi.is_some() {
+                if AUDIO.get().buds == [None; 2] {
+                    parts.push("Redmi · ожидание заряда".into());
+                }
+                for (side, b) in ["Л", "П"].into_iter().zip(AUDIO.get().buds) {
+                    if b.is_some() {
+                        parts.push(format!("Redmi {side} {}", label(b)));
+                    }
+                }
             }
             if strip.mic.is_some() {
                 parts.push("Fifine Q6T".into());
             }
             if strip.camera.is_some() {
                 parts.push("Virtual Kiyo".into());
+            }
+            if strip.sun.is_some() {
+                parts.push("Яркость".into());
             }
             let title = parts.join(" · ");
             let wide: Vec<_> = title.encode_utf16().chain([0]).collect();
@@ -662,6 +744,30 @@ enum PanelIcon {
     Kiyo,
     Covered,
     Sun,
+    Left,
+    Right,
+}
+
+fn bud_pixels(size: u32, right: bool) -> image::RgbaImage {
+    // Mirrored upright stems with a cutout for the speaker grille.
+    let pixels = image::RgbaImage::from_fn(160, 160, |x, y| {
+        let mut x = (x as f32 + 0.5) / 8.;
+        if right {
+            x = 20. - x;
+        }
+        let y = (y as f32 + 0.5) / 8.;
+        let head = ((x - 10.) / 5.8).powi(2) + ((y - 6.) / 5.).powi(2) <= 1.;
+        let grille = ((x - 13.1) / 1.25).powi(2) + ((y - 5.7) / 2.7).powi(2) <= 1.;
+        let stem = (x - 6.7).hypot(y - y.clamp(6., 16.6)) < 2.3;
+        let [r, g, b, _] = if (head || stem) && !grille {
+            ICON
+        } else {
+            PANEL_BG
+        }
+        .to_le_bytes();
+        image::Rgba([b, g, r, 255])
+    });
+    image::imageops::resize(&pixels, size, size, image::imageops::FilterType::Lanczos3)
 }
 
 fn sun_pixels(size: u32, level: u32) -> image::RgbaImage {
@@ -689,7 +795,7 @@ fn sun_pixels(size: u32, level: u32) -> image::RgbaImage {
 
 fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size: i32) {
     thread_local! {
-        static CACHE: std::cell::RefCell<[image::RgbaImage;4]> = Default::default();
+        static CACHE: std::cell::RefCell<[image::RgbaImage;6]> = Default::default();
         static CACHED_SUN: Cell<u32> = const { Cell::new(101) };
     }
     let size = size.min(width).min(height);
@@ -702,6 +808,9 @@ fn draw_icon(dc: HDC, kind: PanelIcon, left: i32, width: i32, height: i32, size:
         let changed = matches!(kind, PanelIcon::Sun) && CACHED_SUN.replace(level) != level;
         if changed || icon.width() != size as u32 {
             *icon = match kind {
+                PanelIcon::Left | PanelIcon::Right => {
+                    bud_pixels(size as u32, matches!(kind, PanelIcon::Right))
+                }
                 PanelIcon::Sun => sun_pixels(size as u32, level),
                 PanelIcon::Dock => dock_pixels(size as u32),
                 PanelIcon::Kiyo => kiyo_pixels(size as u32, false),
@@ -785,7 +894,7 @@ fn paint(hwnd: HWND) {
         SetDCBrushColor(dc, PANEL_BG);
         RoundRect(dc, 0, 0, r.right + 1, r.bottom + 1, px(14), px(14));
         SetBkMode(dc, TRANSPARENT as i32);
-        let draw = |left, right, size, face, color, label: &str| {
+        let draw_line = |left, right, size, face, color, label: &str, row: RECT| {
             // DrawTextW can dereference the UTF-16 pointer even for a zero count.
             // A charging Skyfall has only the keyboard glyph and bolt.
             if label.is_empty() {
@@ -813,7 +922,7 @@ fn paint(hwnd: HWND) {
             let mut box_rect = RECT {
                 left: px(left),
                 right: px(right),
-                ..r
+                ..row
             };
             DrawTextW(
                 dc,
@@ -824,6 +933,9 @@ fn paint(hwnd: HWND) {
             );
             SelectObject(dc, old);
             DeleteObject(font);
+        };
+        let draw = |left, right, size, face, color, label: &str| {
+            draw_line(left, right, size, face, color, label, r)
         };
         let device = |left: i32, icon: &str, tint, charging: bool, color, text: &str| {
             let offset = if charging { 4 } else { 0 };
@@ -944,15 +1056,92 @@ fn paint(hwnd: HWND) {
                 &text,
             );
         }
+        let audio = AUDIO.get();
+        if let Some(left) = strip.redmi {
+            if let Some((icon, b)) = audio.single() {
+                draw_icon(dc, icon, px(left + 2), px(25), r.bottom, px(21));
+                draw(
+                    left + 26,
+                    left + BUD_WIDTH,
+                    14,
+                    w!("Segoe UI Semibold"),
+                    battery_color(Some(b)),
+                    &label(Some(b)),
+                );
+            } else {
+                draw_icon(dc, PanelIcon::Left, px(left + 4), px(16), r.bottom, px(16));
+                draw_icon(
+                    dc,
+                    PanelIcon::Right,
+                    px(left + 19),
+                    px(16),
+                    r.bottom,
+                    px(16),
+                );
+                for (i, side) in ["L", "R"].into_iter().enumerate() {
+                    let mid = r.bottom / 2;
+                    let row = if i == 0 {
+                        RECT {
+                            top: px(1),
+                            bottom: mid,
+                            ..r
+                        }
+                    } else {
+                        RECT {
+                            top: mid,
+                            bottom: r.bottom - px(1),
+                            ..r
+                        }
+                    };
+                    let b = audio.buds[i];
+                    draw_line(
+                        left + 38,
+                        left + 48,
+                        12,
+                        w!("Segoe UI Semibold"),
+                        ICON,
+                        side,
+                        row,
+                    );
+                    draw_line(
+                        left + 48,
+                        left + BUD_PAIR_WIDTH,
+                        12,
+                        w!("Segoe UI Semibold"),
+                        battery_color(b),
+                        &label(b),
+                        row,
+                    );
+                }
+            }
+        }
+        let marked = match audio.output {
+            Output::Hator => strip.headset,
+            Output::Redmi => strip.redmi,
+            Output::Other => None,
+        };
+        if let Some(left) = marked {
+            SetDCBrushColor(dc, 0xd1c1b2);
+            let x = px(left
+                + if Some(left) == strip.redmi && audio.single().is_none() {
+                    35
+                } else {
+                    26
+                });
+            let y = r.bottom / 2 - px(7);
+            let radius = px(2).max(2);
+            Ellipse(dc, x - radius, y - radius, x + radius + 1, y + radius + 1);
+        }
         SetDCBrushColor(dc, 0x594837);
         for x in strip
             .mouse
             .into_iter()
             .chain(strip.keyboard)
             .chain(strip.headset)
-            .chain(strip.sun)
+            .chain(strip.redmi)
             .chain(strip.mic)
             .chain(strip.camera)
+            .chain(strip.sun)
             .filter(|x| *x > 0)
         {
             FillRect(
@@ -993,7 +1182,14 @@ fn paint(hwnd: HWND) {
             } else {
                 PanelIcon::Kiyo
             };
-            draw_icon(dc, kind, px(left), r.right - px(left), r.bottom, px(20));
+            draw_icon(
+                dc,
+                kind,
+                px(left),
+                px(left + CONTROL_WIDTH) - px(left),
+                r.bottom,
+                px(20),
+            );
         }
         if let Some(left) = strip.mic {
             let color = match MIC.get() {
@@ -1199,8 +1395,8 @@ fn taskbar_hit_test() {
             for (index, command) in [
                 (0, crate::tray::PAD_SETTINGS),
                 (1, crate::tray::SOUND_TOGGLE),
-                (2, crate::tray::LIGHT_TOGGLE),
-                (3, crate::tray::MIC_TOGGLE),
+                (2, crate::tray::MIC_TOGGLE),
+                (3, crate::tray::LIGHT_TOGGLE),
             ] {
                 assert_eq!(
                     PeekMessageW(&mut msg, panel.hwnd, command, command, PM_REMOVE) != 0,
@@ -1236,8 +1432,8 @@ fn taskbar_hit_test() {
         [
             None,
             Some(WheelTarget::Volume),
-            Some(WheelTarget::Brightness),
-            Some(WheelTarget::Microphone)
+            Some(WheelTarget::Microphone),
+            Some(WheelTarget::Brightness)
         ]
     );
     assert_eq!(panel.wheel_target(points[1]), None);
@@ -1350,8 +1546,10 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
     assert_eq!(Icons::decode("1\n"), Icons::default());
     assert_eq!(Icons::decode("icons=127"), Icons::default());
     assert_eq!(Icons::decode("icons=64").bits(), 64);
-    assert_eq!(Icons::decode("icons=2").bits(), 130);
-    for bits in 0..=255 {
+    assert_eq!(Icons::decode("icons=2").bits(), 386);
+    assert_eq!(Icons::decode("icons2=64").bits(), 64);
+    assert_eq!(Icons::decode("icons2=255"), Icons::default());
+    for bits in 0..=511 {
         let icons = Icons::from_bits(bits);
         assert_eq!(Icons::decode(&icons.encode()), icons);
         let strip = Strip::layout(
@@ -1373,13 +1571,13 @@ fn all_icon_choices_keep_hit_targets_and_separators_aligned() {
                 (Item::Mouse, BATTERY_WIDTH, None),
                 (Item::Keyboard, BATTERY_WIDTH, None),
                 (Item::Headset, BATTERY_WIDTH, Some(WheelTarget::Volume)),
+                (Item::Mic, CONTROL_WIDTH, Some(WheelTarget::Microphone)),
+                (Item::Camera, CONTROL_WIDTH, None),
                 (
                     Item::Brightness,
                     CONTROL_WIDTH,
                     Some(WheelTarget::Brightness),
                 ),
-                (Item::Mic, CONTROL_WIDTH, Some(WheelTarget::Microphone)),
-                (Item::Camera, CONTROL_WIDTH, None),
             ] {
                 if !icons.has(item) {
                     continue;
@@ -1435,11 +1633,11 @@ fn compact_zones() {
         assert!(!s.mouse_hit(30, s.width));
         assert_eq!(
             bigger.zone(bigger.width - 22, bigger.width),
-            Some(Microphone)
+            Some(Brightness)
         );
         assert_eq!(s.width, width);
-        assert_eq!(s.zone(width - 22, width), Some(Microphone));
-        assert_eq!(s.zone(width - 66, width), Some(Brightness));
+        assert_eq!(s.zone(width - 22, width), Some(Brightness));
+        assert_eq!(s.zone(width - 66, width), Some(Microphone));
         assert_eq!(
             s.zone(20, width),
             if pad {
@@ -1447,7 +1645,7 @@ fn compact_zones() {
             } else if headset {
                 Some(Volume)
             } else {
-                Some(Brightness)
+                Some(Microphone)
             }
         );
     }
@@ -1466,9 +1664,9 @@ fn wheel_zones_follow_dividers() {
                 Some(Volume),
                 Some(Volume),
                 None,
-                Some(Brightness),
-                None,
                 Some(Microphone),
+                None,
+                Some(Brightness),
                 None
             ]
         );
@@ -1514,9 +1712,53 @@ fn camera_is_click_only_and_does_not_steal_mic_wheel() {
         Icons::default(),
     );
     for width in [strip.width, strip.width * 2] {
-        assert!(strip.camera_hit(width - 1, width));
-        assert_eq!(strip.zone(width - 1, width), None);
-        assert_eq!(strip.zone(width / 2, width), Some(WheelTarget::Microphone));
-        assert!(!strip.camera_hit(width / 2, width));
+        assert!(!strip.camera_hit(width - 1, width));
+        assert_eq!(strip.zone(width - 1, width), Some(WheelTarget::Brightness));
+        assert_eq!(strip.zone(width / 6, width), Some(WheelTarget::Microphone));
+        assert!(strip.camera_hit(width / 2, width));
+        assert_eq!(strip.zone(width / 2, width), None);
     }
+}
+
+#[test]
+fn redmi_moves_controls_without_stealing_audio() {
+    let b = Some(Battery {
+        percent: 75,
+        charging: false,
+    });
+    let docked = Some(Battery {
+        percent: 100,
+        charging: true,
+    });
+    for (connected, left, right, shown) in [
+        (false, b, b, 0),
+        (true, None, None, 2),
+        (true, b, b, 2),
+        (true, docked, b, 1),
+        (true, b, docked, 1),
+        (true, b, None, 1),
+        (true, None, b, 1),
+    ] {
+        let mut panel = Panel::default();
+        panel.update_audio(crate::redmi::State {
+            connected,
+            levels: [left, right, None],
+            ..Default::default()
+        });
+        let strip = Strip::new(PadState::Absent, true, Link::Absent);
+        assert_eq!(strip.redmi, (shown > 0).then_some(BATTERY_WIDTH));
+        assert_eq!(
+            strip.mic,
+            Some(BATTERY_WIDTH + [0, BUD_WIDTH, BUD_PAIR_WIDTH][shown])
+        );
+        assert_eq!(strip.sun, Some(strip.width - CONTROL_WIDTH));
+        assert_eq!(strip.zone(30, strip.width), Some(WheelTarget::Volume));
+        if shown > 0 {
+            assert_eq!(strip.zone(90, strip.width), None);
+        }
+        if left == docked {
+            assert_eq!(AUDIO.get().buds, [None, b]);
+        }
+    }
+    AUDIO.set(Audio::default());
 }

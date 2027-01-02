@@ -91,6 +91,7 @@ fn paired() -> Option<Pair> {
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct State {
+    pub output: crate::headset::audio::Output,
     pub connected: bool,
     pub levels: Levels,
     pub saved_case: Option<u8>,
@@ -183,6 +184,7 @@ fn listen(
     Ok((w, token))
 }
 
+#[derive(Clone)]
 pub(crate) struct Watch {
     state: Arc<Mutex<State>>,
     _stop: mpsc::Sender<()>,
@@ -240,6 +242,12 @@ fn run(ctx: &eframe::egui::Context, out: &Mutex<State>, quit: mpsc::Receiver<()>
                 watcher = listen(tx.clone(), target.clone()).ok();
             }
             monitor.state.scan_error = pair.is_some() && watcher.is_none();
+        }
+        if tick.is_multiple_of(2) {
+            monitor.state.output = crate::headset::audio::default_output(
+                monitor.pair.filter(|p| p.connected).map(|p| p.address),
+            )
+            .unwrap_or_default();
         }
         for (address, levels) in rx.try_iter() {
             if let Some(p) = monitor.pair
