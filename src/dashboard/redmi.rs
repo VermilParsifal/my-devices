@@ -222,6 +222,7 @@ fn card_fits() {
                     ui,
                     State {
                         output: Default::default(),
+                        address: None,
                         connected: true,
                         levels: [
                             Some(Battery {

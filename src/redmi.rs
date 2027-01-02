@@ -92,6 +92,7 @@ fn paired() -> Option<Pair> {
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct State {
     pub output: crate::headset::audio::Output,
+    pub address: Option<u64>,
     pub connected: bool,
     pub levels: Levels,
     pub saved_case: Option<u8>,
@@ -127,7 +128,8 @@ impl Monitor {
             }
         }
         self.pair = pair;
-        self.state.connected = pair.is_some_and(|p| p.connected);
+        self.state.address = pair.filter(|p| p.connected).map(|p| p.address);
+        self.state.connected = self.state.address.is_some();
         if let Some(levels) = sample {
             self.last = Some(now);
             self.state.levels = levels;
@@ -244,10 +246,8 @@ fn run(ctx: &eframe::egui::Context, out: &Mutex<State>, quit: mpsc::Receiver<()>
             monitor.state.scan_error = pair.is_some() && watcher.is_none();
         }
         if tick.is_multiple_of(2) {
-            monitor.state.output = crate::headset::audio::default_output(
-                monitor.pair.filter(|p| p.connected).map(|p| p.address),
-            )
-            .unwrap_or_default();
+            monitor.state.output =
+                crate::headset::audio::default_output(monitor.state.address).unwrap_or_default();
         }
         for (address, levels) in rx.try_iter() {
             if let Some(p) = monitor.pair
@@ -311,6 +311,16 @@ mod tests {
         m.update(Some(pair), None, t + TTL + Duration::from_secs(1));
         assert_eq!(m.state.levels, [None; 3]);
         assert_eq!(m.state.saved_case, Some(66));
+    }
+
+    #[test]
+    #[ignore = "requires connected REDMI stereo endpoint"]
+    fn live_audio() {
+        use crate::headset::audio::{self, Change, State};
+        let pair = paired().filter(|p| p.connected).unwrap();
+        let buds = audio::redmi(pair.address, Change::Read).unwrap();
+        println!("Redmi {buds:?}, HATOR {:?}", audio::update(false, Change::Read));
+        assert!(matches!(buds, State::Active { .. }));
     }
 
     #[test]

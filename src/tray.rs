@@ -21,6 +21,7 @@ unsafe extern "C" {
     fn kiyo_watch(start: i32);
 }
 pub(crate) const MIC_TOGGLE: u32 = WM_APP + 4;
+pub(crate) const REDMI_TOGGLE: u32 = WM_APP + 10;
 pub(crate) const SOUND_TOGGLE: u32 = WM_APP + 5;
 pub(crate) const LIGHT_TOGGLE: u32 = WM_APP + 6;
 pub(crate) const MOUSE_SYNC: u32 = WM_APP + 7;
@@ -144,6 +145,12 @@ pub fn show_running_instance() {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Speaker {
+    Hator,
+    Redmi(u64),
+}
+
 struct State {
     mouse: crate::mouse::Shared,
     mic: Client,
@@ -165,10 +172,11 @@ struct State {
     panel: crate::panel::Panel,
     remainder: i32,
     target: Option<WheelTarget>,
-    volume_tx: Sender<Change>,
+    volume_tx: Sender<(Speaker, Change)>,
+    last_redmi: Option<u64>,
     brightness_tx: Sender<u32>,
     brightness_rx: Receiver<u32>,
-    volume_rx: Receiver<(Option<u32>, bool)>,
+    volume_rx: Receiver<(Speaker, Option<u32>, bool)>,
 }
 
 thread_local! {
@@ -203,13 +211,17 @@ fn create_window(
         let (brightness_tx, brightness_rx) = mpsc::channel();
         thread::spawn(move || {
             use crate::headset::audio::{State, update};
-            while let Ok(change) = volume_rx.recv() {
-                if let Ok(State::Active { volume, mute, .. }) = update(false, change) {
+            while let Ok((speaker, change)) = volume_rx.recv() {
+                let result = match speaker {
+                    Speaker::Hator => update(false, change),
+                    Speaker::Redmi(addr) => crate::headset::audio::redmi(addr, change),
+                };
+                if let Ok(State::Active { volume, mute, .. }) = result {
                     let preview =
                         (!matches!(change, Change::Read)).then_some((volume * 100.).round() as u32);
-                    let _ = level_tx.send((preview, mute));
+                    let _ = level_tx.send((speaker, preview, mute));
                 } else {
-                    let _ = level_tx.send((None, false));
+                    let _ = level_tx.send((speaker, None, false));
                 }
             }
         });
@@ -237,6 +249,7 @@ fn create_window(
                 panel,
                 remainder: 0,
                 target: None,
+                last_redmi: None,
                 volume_tx,
                 volume_rx: level_rx,
                 brightness_tx,
@@ -285,12 +298,21 @@ fn with_state<R>(action: impl FnOnce(&mut State) -> R) -> Option<R> {
 
 impl State {
     fn update_levels(&self) {
-        let audio = self
-            .volume_rx
-            .try_iter()
-            .reduce(|(previous, _), (preview, mute)| (preview.or(previous), mute));
+        let mut audio = [None; 2];
+        for (speaker, preview, mute) in self.volume_rx.try_iter() {
+            let i = match speaker {
+                Speaker::Hator => 0,
+                Speaker::Redmi(address) if Some(address) == self.last_redmi => 1,
+                _ => continue,
+            };
+            audio[i] = Some((preview.or_else(|| audio[i].and_then(|(v, _)| v)), mute));
+        }
         self.panel
             .feedback(audio, self.brightness_rx.try_iter().last());
+    }
+    fn redmi_change(&self, change: Change) -> bool {
+        self.last_redmi
+            .is_some_and(|addr| self.volume_tx.send((Speaker::Redmi(addr), change)).is_ok())
     }
     fn notify(&self, event: Event) {
         let _ = self.event_tx.send(event);
@@ -418,7 +440,11 @@ impl State {
                         Some(self.brightness_tx.clone()),
                     ))
                     .is_ok(),
-                WheelTarget::Volume => self.volume_tx.send(Change::Step(detents)).is_ok(),
+                WheelTarget::Volume => self
+                    .volume_tx
+                    .send((Speaker::Hator, Change::Step(detents)))
+                    .is_ok(),
+                WheelTarget::Redmi => self.redmi_change(Change::Step(detents)),
                 WheelTarget::Microphone => {
                     self.preview_mic = true;
                     self.mic.tx.send(Action::Step(detents)).is_ok()
@@ -461,15 +487,18 @@ unsafe extern "system" fn window_proc(
         KEYBOARD_SETTINGS => {
             with_state(|state| state.notify(Event::KeyboardSettings));
         }
-        MIC_TOGGLE | SOUND_TOGGLE | LIGHT_TOGGLE => {
+        MIC_TOGGLE | SOUND_TOGGLE | REDMI_TOGGLE | LIGHT_TOGGLE => {
             with_state(|state| match message {
                 LIGHT_TOGGLE => {
                     let _ = state
                         .monitor_tx
                         .send(Command::Toggle(state.brightness_tx.clone()));
                 }
+                REDMI_TOGGLE => {
+                    state.redmi_change(Change::ToggleMute);
+                }
                 SOUND_TOGGLE => {
-                    let _ = state.volume_tx.send(Change::ToggleMute);
+                    let _ = state.volume_tx.send((Speaker::Hator, Change::ToggleMute));
                 }
                 _ => {
                     state.preview_mic = false;
@@ -525,9 +554,11 @@ unsafe extern "system" fn window_proc(
             crate::encoder::update(window);
             with_state(|state| {
                 state.panel.update_mouse(state.mouse.power());
-                if let Some(redmi) = &state.redmi {
-                    state.panel.update_audio(redmi.read());
-                }
+                let audio = state.redmi.as_ref().map(|w| w.read()).unwrap_or_default();
+                let address = audio.address.filter(|_| state.panel.icons.has(Item::Redmi));
+                let redmi_changed = state.last_redmi != address;
+                state.last_redmi = address;
+                state.panel.update_audio(audio);
                 if let Ok(keyboard) = crate::panel::SKYFALL.try_lock() {
                     state.panel.update_keyboard(*keyboard);
                 }
@@ -546,12 +577,15 @@ unsafe extern "system" fn window_proc(
                     .as_mut()
                     .and_then(crate::headset::Watch::sample);
                 let changed = state.panel.update_headset(level);
-                if state.panel.icons.has(Item::Headset)
-                    && level.is_some()
-                    && (changed || state.audio_poll.elapsed() >= std::time::Duration::from_secs(2))
+                if changed
+                    || redmi_changed
+                    || state.audio_poll.elapsed() >= std::time::Duration::from_secs(2)
                 {
                     state.audio_poll = std::time::Instant::now();
-                    let _ = state.volume_tx.send(Change::Read);
+                    if state.panel.icons.has(Item::Headset) && level.is_some() {
+                        let _ = state.volume_tx.send((Speaker::Hator, Change::Read));
+                    }
+                    state.redmi_change(Change::Read);
                 }
                 if changed {
                     state.notify(Event::Headset(level));
@@ -755,6 +789,7 @@ mod tests {
             panel: Default::default(),
             remainder: 0,
             target: None,
+            last_redmi: None,
             volume_tx,
             volume_rx: mpsc::channel().1,
             brightness_tx,
@@ -770,7 +805,10 @@ mod tests {
         assert!(state.route_wheel(Some(WheelTarget::Volume), 60));
         assert!(volume.try_recv().is_err());
         assert!(state.route_wheel(Some(WheelTarget::Volume), 180));
-        assert!(matches!(volume.try_recv(), Ok(Change::Step(2))));
+        assert!(matches!(
+            volume.try_recv(),
+            Ok((Speaker::Hator, Change::Step(2)))
+        ));
         assert!(commands.try_recv().is_err());
 
         assert!(state.wheel(icon, 60));
@@ -779,6 +817,15 @@ mod tests {
         assert!(commands.try_recv().is_err());
         assert!(state.wheel(icon, 60));
         assert!(matches!(commands.try_recv(), Ok(Command::Step(5, Some(_)))));
+        state.last_redmi = Some(42);
+        assert!(state.route_wheel(Some(WheelTarget::Redmi), -240));
+        assert!(matches!(
+            volume.try_recv(),
+            Ok((Speaker::Redmi(42), Change::Step(-2)))
+        ));
+        state.last_redmi = None;
+        assert!(!state.route_wheel(Some(WheelTarget::Redmi), 120));
+        assert!(volume.try_recv().is_err());
         assert!(state.wheel(icon, -240));
         assert!(matches!(
             commands.try_recv(),

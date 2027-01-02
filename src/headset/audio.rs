@@ -26,7 +26,12 @@ pub enum Change {
     Channel(u32, f32),
 }
 
-unsafe fn endpoint(flow: EDataFlow, parent: &str, change: Change) -> Result<State> {
+#[derive(Clone, Copy)]
+enum Target {
+    Usb(&'static str),
+    Redmi(u64),
+}
+unsafe fn endpoint(flow: EDataFlow, target: Target, change: Change) -> Result<State> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let devices = en.EnumAudioEndpoints(
@@ -36,7 +41,14 @@ unsafe fn endpoint(flow: EDataFlow, parent: &str, change: Change) -> Result<Stat
         let mut state = State::Missing;
         for i in 0..devices.GetCount()? {
             let d = devices.Item(i)?;
-            if !crate::microphone::audio_parent_matches(&d, parent)? {
+            let matches = match target {
+                Target::Usb(parent) => crate::microphone::audio_parent_matches(&d, parent)?,
+                Target::Redmi(addr) => {
+                    d.GetState()? == DEVICE_STATE_ACTIVE
+                        && identify(&d, Some(addr)).ok() == Some(Output::Redmi)
+                }
+            };
+            if !matches {
                 continue;
             }
             if d.GetState()? != DEVICE_STATE_ACTIVE {
@@ -97,10 +109,16 @@ fn classify(id: &str, address: Option<u64>) -> Output {
 
 // Only the stereo A2DP parent of this pair qualifies. Ignore Hands-Free.
 pub(crate) fn default_output(address: Option<u64>) -> Result<Output> {
-    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let id = en.GetDefaultAudioEndpoint(eRender, eMultimedia)?.GetId()?;
+        identify(&en.GetDefaultAudioEndpoint(eRender, eMultimedia)?, address)
+    }
+}
+
+fn identify(d: &IMMDevice, address: Option<u64>) -> Result<Output> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    unsafe {
+        let id = d.GetId()?;
         let name = id.to_string();
         CoTaskMemFree(Some(id.0.cast()));
         let path: Vec<_> = format!(r"SWD\MMDEVAPI\{}", name?)
@@ -135,15 +153,26 @@ fn output_identity() {
     assert_eq!(classify(r"HDAUDIO\HDMI", a), Output::Other);
 }
 pub fn update(mic: bool, change: Change) -> Result<State> {
-    update_device(if mic { eCapture } else { eRender }, HATOR, change)
+    update_device(
+        if mic { eCapture } else { eRender },
+        Target::Usb(HATOR),
+        change,
+    )
 }
 pub fn kiyo(change: Change) -> Result<State> {
-    update_device(eCapture, r"USB\VID_1532&PID_0E03&MI_02\", change)
+    update_device(
+        eCapture,
+        Target::Usb(r"USB\VID_1532&PID_0E03&MI_02\"),
+        change,
+    )
 }
-fn update_device(flow: EDataFlow, parent: &str, change: Change) -> Result<State> {
+pub(crate) fn redmi(address: u64, change: Change) -> Result<State> {
+    update_device(eRender, Target::Redmi(address), change)
+}
+fn update_device(flow: EDataFlow, target: Target, change: Change) -> Result<State> {
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
-        let result = endpoint(flow, parent, change);
+        let result = endpoint(flow, target, change);
         CoUninitialize();
         result
     }
