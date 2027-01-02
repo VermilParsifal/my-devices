@@ -138,28 +138,55 @@ impl Drop for Hook {
 
 #[derive(Default)]
 pub struct TvLock {
+    // A manual unlock lasts for this application run, even across pad reconnects.
+    manually_unlocked: bool,
+    available: bool,
     owned: Option<Hook>,
     flash: Option<(&'static str, Instant)>,
 }
 impl TvLock {
+    pub fn suspend(&mut self) {
+        self.owned = None;
+        self.flash = None;
+        self.available = false;
+    }
+    pub fn set_available(&mut self, available: bool) {
+        if available {
+            self.available = true;
+        } else {
+            self.suspend();
+        }
+    }
+    fn wanted(&self) -> bool {
+        self.available && !self.manually_unlocked
+    }
     pub fn toggle(&mut self) -> Result<()> {
+        if !self.available {
+            return Err("Блокировка ТВ недоступна");
+        }
         let state = if self.owned.take().is_some() {
+            self.manually_unlocked = true;
             "free"
         } else {
-            let screens = cursor_layout();
-            let barrier = Barrier::new(&screens)?;
-            if let Some(edge) = barrier.redirect(position()?) {
-                let primary = center_of(&screens)?;
-                move_to(if contains(barrier.tv, primary) {
-                    edge
-                } else {
-                    primary
-                })?;
-            }
-            self.owned = Some(Hook::start(barrier)?);
+            self.enable()?;
+            self.manually_unlocked = false;
             "locked"
         };
         self.flash = Some((state, Instant::now() + Duration::from_secs(1)));
+        Ok(())
+    }
+    fn enable(&mut self) -> Result<()> {
+        let screens = cursor_layout();
+        let barrier = Barrier::new(&screens)?;
+        if let Some(edge) = barrier.redirect(position()?) {
+            let primary = center_of(&screens)?;
+            move_to(if contains(barrier.tv, primary) {
+                edge
+            } else {
+                primary
+            })?;
+        }
+        self.owned = Some(Hook::start(barrier)?);
         Ok(())
     }
     pub fn expire(&mut self, now: Instant) -> bool {
@@ -169,6 +196,9 @@ impl TvLock {
         self.flash.map_or("", |v| v.0)
     }
     pub fn check_layout(&mut self) {
+        if !self.wanted() {
+            return;
+        }
         if let Some(hook) = &self.owned {
             if hook.thread.is_finished()
                 || Barrier::new(&cursor_layout()).as_ref() != Ok(&hook.barrier)
@@ -177,12 +207,34 @@ impl TvLock {
                 self.flash = None;
             }
         }
+        // The TV may enumerate later than the USB pad during Windows startup.
+        if self.owned.is_none() && self.enable().is_ok() {
+            self.flash = Some(("locked", Instant::now() + Duration::from_secs(1)));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn auto_lock_is_per_app_run() {
+        let mut lock = TvLock::default();
+        assert!(!lock.wanted());
+        lock.set_available(true);
+        assert!(lock.wanted());
+        lock.suspend();
+        assert!(!lock.wanted());
+        lock.set_available(true);
+        assert!(lock.wanted());
+        lock.manually_unlocked = true;
+        lock.suspend();
+        lock.set_available(true);
+        assert!(!lock.wanted());
+        let mut next_run = TvLock::default();
+        next_run.set_available(true);
+        assert!(next_run.wanted());
+    }
     #[test]
     fn haier_only() {
         let mut d = [

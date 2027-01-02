@@ -89,6 +89,7 @@ impl Client {
                 light: 70,
             };
             let mut initial = None;
+            let mut tv_lock = crate::functions::cursor::TvLock::default();
             loop {
                 if w.book.is_none() {
                     let Ok(r) = rx.recv() else { return };
@@ -104,10 +105,11 @@ impl Client {
                     }
                     continue;
                 }
-                let err = match w.connected(&rx, initial.take()) {
+                let err = match w.connected(&rx, initial.take(), &mut tv_lock) {
                     Ok(()) => return,
                     Err(e) => e,
                 };
+                tv_lock.suspend();
                 w.out.lock().unwrap().holding = None;
                 w.out.lock().unwrap().info = format!("Ожидание AKP153R · {err}");
                 match rx.recv_timeout(Duration::from_secs(2)) {
@@ -301,6 +303,7 @@ impl Runtime {
         &mut self,
         rx: &Receiver<Request>,
         initial: Option<stats::Stats>,
+        tv_lock: &mut crate::functions::cursor::TvLock,
     ) -> io::Result<()> {
         let mut pad = hid::Pad::connect()?;
         let custom = pad.osd.is_some();
@@ -332,7 +335,6 @@ impl Runtime {
         let mut alive = Instant::now();
         let mut tick = Instant::now();
         let mut picker = audio_picker::Picker::default();
-        let mut tv_lock = crate::functions::cursor::TvLock::default();
         let mut check_barrier = Instant::now();
         let mut pending = None;
         let mut hold: Option<actions::Hold> = None;
@@ -381,7 +383,7 @@ impl Runtime {
             let epoch = session::generation();
             let locked = session::locked(epoch);
             if input.transition(epoch) {
-                tv_lock = Default::default();
+                tv_lock.suspend();
                 // Release push-to-talk and discard any unfinished visual work.
                 hold = None;
                 buttons.clear();
@@ -402,18 +404,17 @@ impl Runtime {
             }
             self.out.lock().unwrap().holding = hold.as_ref().map(|v| v.index);
             if dirty {
-                if self.test
-                    || !self
+                let available = !locked
+                    && !self.test
+                    && self
                         .book
                         .as_ref()
                         .unwrap()
                         .pages
                         .values()
                         .flatten()
-                        .any(|k| k.action == "cursor_tv")
-                {
-                    tv_lock = Default::default();
-                }
+                        .any(|k| k.action == "cursor_tv");
+                tv_lock.set_available(available);
                 picker = Default::default();
             }
             let source = self.book.as_deref().unwrap();
@@ -435,7 +436,7 @@ impl Runtime {
                 let animated = !test && book.animated(self.pos);
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
-                if check_barrier.elapsed() >= Duration::from_secs(1) {
+                if dirty || check_barrier.elapsed() >= Duration::from_secs(1) {
                     tv_lock.check_layout();
                     check_barrier = Instant::now();
                 }
