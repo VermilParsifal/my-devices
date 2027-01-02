@@ -47,6 +47,7 @@ mod tests {
 use super::super::studio::{Config, Job, Light, Output, Sequence, Timers, keyboard::safe_binding};
 use super::*;
 mod live;
+mod encoder;
 mod reactive;
 type Packet = [u8; 64];
 type Res<T> = Result<T, &'static str>;
@@ -363,6 +364,7 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         return Ok(Output::Saved);
     }
     match job {
+        Job::Encoder(on) => return encoder::apply(&l,on),
         Job::Read => {}
         Job::Reset => {
             l.write(packet(&[1], &[]))?;

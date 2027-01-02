@@ -263,6 +263,7 @@ fn create_window(
                 SetTimer(window, SESSION_TIMER, 1000, None);
             }
             crate::session::refresh();
+            crate::encoder::init(window);
             SetTimer(window, RECT_TIMER, 350, None);
             with_state(|state| {
                 state.owner = window;
@@ -437,6 +438,10 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
+        WM_INPUT => {
+            crate::encoder::input(lparam);
+            return unsafe { DefWindowProcW(window, message, wparam, lparam) };
+        }
         PAD_SETTINGS => {
             with_state(|state| state.notify(Event::GamepadSettings));
         }
@@ -507,6 +512,7 @@ unsafe extern "system" fn window_proc(
             });
         }
         WM_TIMER if wparam == RECT_TIMER => {
+            crate::encoder::update(window);
             with_state(|state| {
                 state.panel.update_mouse(state.mouse.power());
                 if let Ok(keyboard) = crate::panel::SKYFALL.try_lock() {
@@ -590,6 +596,7 @@ unsafe extern "system" fn window_proc(
             return 1;
         }
         WM_DESTROY => {
+            crate::encoder::stop(window);
             unsafe {
                 WTSUnRegisterSessionNotification(window);
             }

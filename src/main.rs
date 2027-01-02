@@ -4,6 +4,8 @@ mod activity;
 mod battery;
 mod dashboard;
 mod devices;
+mod encoder;
+mod functions;
 mod headset;
 mod icon;
 mod mic_tray;

@@ -862,6 +862,16 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
             if ui.button("Прочитать слой").clicked() {
                 self.run(ui, Job::ReadKeys(self.layer))
             }
+            if self.layer == 0 && self.sub == 0 {
+                let on = crate::encoder::enabled();
+                if on {
+                    ui.label(crate::encoder::status());
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                }
+                if ui.button(if on { "Вернуть громкость и мьют" } else { "Энкодер · Discord / Масштаб" }).clicked() {
+                    self.confirm = Some(Job::Encoder(!on));
+                }
+            }
         });
         ui.add_space(12.);
         self.split(
