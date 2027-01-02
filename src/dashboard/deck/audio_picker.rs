@@ -40,7 +40,7 @@ fn available(list: &[Output]) -> Vec<(usize, &str)> {
 #[derive(Default)]
 pub struct Picker {
     current: String,
-    pending: Option<String>,
+    pending: Option<(String, Instant)>,
     flash: Option<(String, Instant)>,
 }
 impl Picker {
@@ -53,25 +53,25 @@ impl Picker {
         if self
             .pending
             .as_ref()
-            .is_some_and(|id| !list.iter().any(|v| v.1 == id))
+            .is_some_and(|(id, _)| !list.iter().any(|v| v.1 == id))
         {
             self.pending = None;
         }
     }
-    fn step(&mut self, choices: &[(usize, &str)], next: bool) -> Result<(), String> {
+    fn step(&mut self, choices: &[(usize, &str)], next: bool, now: Instant) -> Result<(), String> {
         self.flash = None;
         let n = choices.len();
         if n == 0 {
             return Err("Нет доступных аудиовыходов".into());
         }
-        let selected = self.pending.as_ref().unwrap_or(&self.current);
+        let selected = self.selected();
         let i = match choices.iter().position(|v| v.1 == selected) {
             Some(i) if next => (i + 1) % n,
             Some(i) => (i + n - 1) % n,
             None if next => 0,
             None => n - 1,
         };
-        self.pending = Some(choices[i].1.into());
+        self.pending = Some((choices[i].1.into(), now + Duration::from_secs(5)));
         Ok(())
     }
     fn confirm(&mut self, id: String, now: Instant) {
@@ -79,21 +79,35 @@ impl Picker {
         self.current = id.clone();
         self.flash = Some((id, now + Duration::from_secs(1)));
     }
-    pub fn expires(&self) -> bool {
-        self.flash.as_ref().is_some_and(|v| Instant::now() >= v.1)
+    fn selected(&self) -> &String {
+        self.pending.as_ref().map_or(&self.current, |(id, _)| id)
+    }
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let expired = |v: &(String, Instant)| now >= v.1;
+        if self.pending.as_ref().is_some_and(expired) {
+            self.pending = None;
+            return true;
+        }
+        if self.flash.as_ref().is_some_and(expired) {
+            self.flash = None;
+            return true;
+        }
+        false
     }
     pub fn press(&mut self, action: &str) -> Result<(), String> {
+        let now = Instant::now();
+        self.expire(now);
         let (current, list) = audio::snapshot(false, false);
         let choices = available(&list);
         let candidate = self.pending.clone();
         self.sync(&current, &choices);
         if action != "output_apply" {
-            return self.step(&choices, action == "output_next");
+            return self.step(&choices, action == "output_next", now);
         }
         if candidate != self.pending {
             return Err("Выход изменился. Выбери устройство заново.".into());
         }
-        let target = self.pending.as_ref().unwrap_or(&self.current).clone();
+        let target = self.selected().clone();
         if !choices.iter().any(|v| v.1 == target) {
             return Err("Сначала выбери доступный выход стрелками".into());
         }
@@ -119,8 +133,9 @@ impl Picker {
         now: Instant,
     ) -> String {
         let choices = available(&snapshot.1);
+        self.expire(now);
         self.sync(&snapshot.0, &choices);
-        let id = self.pending.as_ref().unwrap_or(&self.current);
+        let id = self.selected();
         let icon = match choices.iter().find(|v| v.1 == id).map(|v| v.0) {
             Some(0) => "tabler:headphones",
             Some(1) => "tabler:device-speaker",
@@ -132,9 +147,6 @@ impl Picker {
             Some(3) => "tabler:device-tv",
             _ => "tabler:volume",
         };
-        if self.flash.as_ref().is_some_and(|v| now >= v.1) {
-            self.flash = None;
-        }
         if self.flash.as_ref().is_some_and(|v| &v.0 == id) {
             format!("!{icon}")
         } else {
@@ -240,12 +252,12 @@ mod tests {
         assert_eq!(p.face(&snap, Default::default(), now), "tabler:headphones");
         let list = available(&snap.1);
         assert_eq!(list, [(0, "a"), (1, "b"), (2, "c"), (3, "d")]);
-        p.step(&list, false).unwrap();
+        p.step(&list, false, now).unwrap();
         assert_eq!(p.face(&snap, Default::default(), now), "tabler:device-tv");
         assert_eq!(p.current, "a");
         snap.1.remove(3);
         assert_eq!(p.face(&snap, Default::default(), now), "tabler:headphones");
-        p.step(&available(&snap.1), false).unwrap();
+        p.step(&available(&snap.1), false, now).unwrap();
         let b = crate::battery::Battery {
             percent: 75,
             charging: false,
@@ -271,7 +283,32 @@ mod tests {
             p.face(&snap, state, now + Duration::from_secs(1)),
             "tabler:device-speaker"
         );
-        assert!(p.step(&[], true).is_err());
+        assert!(p.step(&[], true, now).is_err());
+    }
+    #[test]
+    fn five_seconds_from_last_arrow_then_follow_windows() {
+        let snap = snapshot();
+        let list = available(&snap.1);
+        let mut p = Picker::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        p.face(&snap, Default::default(), start);
+        p.step(&list, true, start).unwrap();
+        p.step(&list, true, at(4000)).unwrap();
+        assert_eq!(p.face(&snap, Default::default(), at(8999)), "buds-pair");
+        assert!(p.expire(at(9000)));
+        assert_eq!(p.selected(), "a");
+        assert_eq!(
+            p.face(&snap, Default::default(), at(9000)),
+            "tabler:headphones"
+        );
+        assert!(!p.expire(at(9001)));
+        p.step(&list, false, at(9100)).unwrap();
+        p.confirm("d".into(), at(9400));
+        assert!(!p.expire(at(10399)));
+        assert!(p.expire(at(10400)));
+        assert_eq!(p.selected(), "d");
+        assert!(!p.expire(at(14100)));
     }
     #[test]
     fn tiles_preserve_background_and_show_confirmation() {

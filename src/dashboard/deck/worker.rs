@@ -420,7 +420,10 @@ impl Runtime {
                 let animated = !test && book.animated(self.pos);
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
-                let sample = dirty || picker.expires() || tick.elapsed() >= Duration::from_secs(1);
+                if picker.expire(Instant::now()) {
+                    tick = Instant::now() - Duration::from_secs(1);
+                }
+                let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
                 // Each upload ends with CANVAS 0. Navigation can safely discard the rest.
                 if dirty && vram.pending() {
                     vram.cancel();

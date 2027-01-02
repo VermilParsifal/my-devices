@@ -702,7 +702,7 @@ impl Editor {
         ui.label("Подпись");
         ui.text_edit_singleline(&mut k.title);
         if audio_picker::handles(&k.action) {
-            ui.weak("HATOR → Realtek → Redmi Buds → HAIER TV. Стрелки пропускают недоступные выходы. Нажми по центру для переключения.");
+            ui.weak("HATOR → Realtek → Redmi Buds → HAIER TV. Стрелки пропускают недоступные выходы. Нажми по центру для переключения. Через 5 секунд без подтверждения вернётся значок текущего выхода.");
         }
         let hint = match k.action.as_str() {
             "hotkey" => "Например, Ctrl+F12, Insert",
