@@ -348,8 +348,16 @@ impl Workspace {
         v.valid().then_some(v)
     }
 }
+pub(super) fn remember_keys(map:&[Binding]){
+    if map.len()==128{
+        let keys=[150,151,152,153,154].map(|h|map[index(h)]);
+        let _=crate::encoder::save(&Workspace::path().join("profile1-controls.json"),&serde_json::json!(keys));
+    }
+}
 pub(super) enum Job {
     Encoder(bool),
+    MKeys(bool),
+    Function(u8,u8,crate::functions::Action),
     Read,
     Reset,
     Switch(u8),
@@ -406,6 +414,7 @@ pub(super) struct Studio {
     modifier: u8,
     threshold: u8,
     media: usize,
+    controls: Option<[Binding;5]>,
     seq: usize,
     read_slot: u8,
     preset_name: String,
@@ -518,6 +527,7 @@ impl Studio {
         }
         if !self.loaded {
             self.loaded = true;
+            self.controls=fs::read(Workspace::path().join("profile1-controls.json")).ok().and_then(|b|serde_json::from_slice(&b).ok());
             self.selected = 4;
             self.target = 4;
             self.delay = 50;
@@ -572,6 +582,10 @@ impl Studio {
                         self.maps = Default::default()
                     }
                     Output::Keys(l, k) => {
+                        if l==0 && k.len()==128 {
+                            remember_keys(&k);
+                            self.controls=Some([150,151,152,153,154].map(|h|k[index(h)]));
+                        }
                         self.maps[l as usize] = k;
                     }
                     Output::Picture(i, p) => self.data.pics[i as usize] = p,
@@ -781,6 +795,9 @@ Job::Pair(_,a,b,_)=>format!("Изменить пару {} и {}? Обе клав
 Job::Restore(l,_)=>format!("Перезаписать назначения «{}»? Макросы и рисунки в памяти сохранятся. При обрыве часть клавиш может измениться.",LAYERS[*l as usize]),
 Job::ReadMacro(i)=>format!("Прочитать слот №{} и заменить его локальную копию? Данные будут сохранены на этом ПК.",i+1),
 Job::Reset=>"Сбросить клавиатуру? Прежние назначения, макросы и цвета могут быть потеряны.".to_owned(),
+Job::MKeys(false)=>"Вернуть штатные функции M1 и M2 в профиле 1? Обработка F21 в My Devices отключится.".to_owned(),
+Job::MKeys(true)=>"Назначить M1 на мьют Fifine и M2 на обычную F22 в профиле 1?".to_owned(),
+Job::Function(l,i,_)=>format!("Назначить «Мьют Fifine Q6T» через F21 в «{}», позиция {}? Все F21 с этой клавиатуры будут переключать микрофон.",LAYERS[*l as usize],i+1),
 Job::Encoder(true)=>"Назначить энкодеру F18–F20 в профиле 1? Режимы Discord и масштаб работают, пока открыт My Devices.".to_owned(),
 Job::Encoder(false)=>"Вернуть громкость системы и отключение звука на энкодере профиля 1?".to_owned(),
 Job::Macro(i,_)=>format!("Перезаписать макрос №{} в памяти клавиатуры?",i+1),

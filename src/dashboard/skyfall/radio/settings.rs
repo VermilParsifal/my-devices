@@ -364,6 +364,18 @@ pub(in crate::dashboard::skyfall) fn execute(job: Job) -> Res<Output> {
         return Ok(Output::Saved);
     }
     match job {
+        Job::MKeys(on) => return encoder::m_keys(&l,on),
+        Job::Function(layer,pos,crate::functions::Action::ToggleFifine) if layer<5 && pos<128=>{
+            crate::encoder::check_mic_key()?;
+            let prev=l.layer(layer)?;
+            let value=[0,0,112,0];
+            l.bind(layer,pos,value)?;
+            if let Err(e)=crate::encoder::enable_mic(true){
+                l.bind(layer,pos,prev[pos as usize])?;
+                return Err(e)
+            }
+            return Ok(Output::Keys(layer,l.layer(layer)?))
+        }
         Job::Encoder(on) => return encoder::apply(&l,on),
         Job::Read => {}
         Job::Reset => {

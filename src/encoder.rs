@@ -1,3 +1,5 @@
+//! Single Raw Input listener for the Skyfall encoder and My Devices assignments.
+use crate::functions::Action;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -27,6 +29,25 @@ pub fn enable(on: bool) -> Result<(), &'static str> {
 }
 pub fn enabled() -> bool {
     ENABLED.load(Ordering::Acquire)
+}
+static MIC: AtomicBool = AtomicBool::new(false);
+pub fn mic_enabled() -> bool {
+    MIC.load(Ordering::Acquire)
+}
+pub fn enable_mic(on: bool) -> Result<(), &'static str> {
+    save(&dir().join("fifine-action.json"), &on.into())?;
+    MIC.store(on, Ordering::Release);
+    Ok(())
+}
+// Probe without taking a shortcut away from another keyboard. F22 is never registered.
+pub fn check_mic_key() -> Result<(), &'static str> {
+    unsafe {
+        if RegisterHotKey(null_mut(), 0x4921, MOD_NOREPEAT, VK_F21 as u32) == 0 {
+            return Err("F21 занята другой программой.");
+        }
+        UnregisterHotKey(null_mut(), 0x4921);
+    }
+    Ok(())
 }
 fn reserve(h: HWND) -> Result<(), &'static str> {
     for k in 0..3 {
@@ -66,7 +87,10 @@ fn report(text: impl Into<String>) {
 thread_local! {static STATE:RefCell<Listener>=RefCell::new(Listener::default());}
 #[derive(Default)]
 struct Listener {
-    requested: bool,
+    requested: (bool, bool),
+    listening: bool,
+    mic_down: Option<usize>,
+    mic_ready: bool,
     old: Option<RAWINPUTDEVICE>,
     volume: Option<mpsc::Sender<(usize, i32)>>,
 }
@@ -108,7 +132,11 @@ fn register(d: &RAWINPUTDEVICE) -> bool {
 impl Listener {
     fn start(&mut self, h: HWND) -> Result<(), &'static str> {
         let err = "Энкодер · ошибка Raw Input";
-        reserve(h)?;
+        let encoder = enabled() && reserve(h).is_ok();
+        self.mic_ready = mic_enabled() && check_mic_key().is_ok();
+        if !encoder && !self.mic_ready {
+            return Err("Skyfall · конфликт горячих клавиш.");
+        }
         let mut devices: [RAWINPUTDEVICE; 32] = unsafe { std::mem::zeroed() };
         let mut len = devices.len() as u32;
         let n = unsafe {
@@ -119,7 +147,9 @@ impl Listener {
             )
         } as usize;
         if n > devices.len() {
-            release(h);
+            if encoder {
+                release(h);
+            }
             return Err(err);
         }
         self.old = devices[..n]
@@ -132,8 +162,14 @@ impl Listener {
             dwFlags: RIDEV_INPUTSINK,
             hwndTarget: h,
         }) {
-            release(h);
+            if encoder {
+                release(h);
+            }
             return Err(err);
+        }
+        self.listening = true;
+        if !encoder {
+            return Ok(());
         }
         let (tx, rx) = mpsc::channel();
         self.volume = Some(tx);
@@ -156,6 +192,10 @@ impl Listener {
     fn stop(&mut self, h: HWND) {
         if BOUND.swap(false, Ordering::AcqRel) {
             release(h);
+        }
+        self.mic_ready = false;
+        self.mic_down = None;
+        if std::mem::take(&mut self.listening) {
             register(&self.old.take().unwrap_or(RAWINPUTDEVICE {
                 usUsagePage: 1,
                 usUsage: 6,
@@ -165,9 +205,9 @@ impl Listener {
         }
         self.volume = None;
     }
-    fn input(&mut self, l: LPARAM) {
-        if !enabled() || !BOUND.load(Ordering::Acquire) {
-            return;
+    fn input(&mut self, l: LPARAM) -> Option<Action> {
+        if !self.listening {
+            return None;
         }
         let mut input: RAWINPUT = unsafe { std::mem::zeroed() };
         let mut len = size_of::<RAWINPUT>() as u32;
@@ -181,26 +221,33 @@ impl Listener {
             )
         };
         if n == u32::MAX || input.header.dwType != RIM_TYPEKEYBOARD {
-            return;
+            return None;
         }
         let key = unsafe { input.data.keyboard };
-        if !(VK_F18..=VK_F20).contains(&key.VKey) {
-            return;
+        if !(VK_F18..=VK_F21).contains(&key.VKey) {
+            return None;
         }
         let i = (key.VKey - VK_F18) as usize;
         let dev = input.header.hDevice;
         if dev.is_null() || !from_skyfall(dev) {
-            return;
+            return None;
         }
         let epoch = crate::session::generation();
-        if crate::session::locked(epoch) || !trigger(key.Flags) {
-            return;
+        if key.VKey == VK_F21 {
+            if !self.mic_ready || !mic_enabled() {
+                return None;
+            }
+            return mic_press(&mut self.mic_down, dev as usize, key.Flags)
+                .filter(|_| !crate::session::locked(epoch));
+        }
+        if !valid(epoch) || !trigger(key.Flags) {
+            return None;
         }
         if i == 1 {
             let next = !ZOOM.load(Ordering::Acquire);
             if save(&dir().join("encoder-zoom.json"), &next.into()).is_err() {
                 report("Не удалось сохранить режим");
-                return;
+                return None;
             }
             ZOOM.store(next, Ordering::Release);
             report(if next {
@@ -215,7 +262,17 @@ impl Listener {
         } else if let Some(tx) = &self.volume {
             let _ = tx.send((epoch, if i == 2 { 1 } else { -1 }));
         }
+        None
     }
+}
+fn mic_press(held: &mut Option<usize>, dev: usize, flags: u16) -> Option<Action> {
+    if flags & 1 != 0 {
+        if *held == Some(dev) {
+            *held = None;
+        }
+        return None;
+    }
+    (held.replace(dev) != Some(dev)).then_some(Action::ToggleFifine)
 }
 fn valid(epoch: usize) -> bool {
     enabled()
@@ -235,26 +292,27 @@ fn read(name: &str) -> bool {
         .unwrap_or(false)
 }
 pub fn init(h: HWND) {
+    MIC.store(read("fifine-action.json"), Ordering::Release);
     ZOOM.store(read("encoder-zoom.json"), Ordering::Release);
     ENABLED.store(read("encoder-enabled.json"), Ordering::Release);
     update(h)
 }
 pub fn update(h: HWND) {
     STATE.with_borrow_mut(|s| {
-        if s.requested == enabled() {
+        let requested = (enabled(), mic_enabled());
+        if s.requested == requested {
             return;
         }
-        s.requested = enabled();
-        if s.requested {
+        s.stop(h);
+        s.requested = requested;
+        if requested.0 || requested.1 {
             if let Err(msg) = s.start(h) {
                 report(msg);
             }
-        } else {
-            s.stop(h)
         }
     })
 }
-pub fn input(l: LPARAM) {
+pub fn input(l: LPARAM) -> Option<Action> {
     STATE.with_borrow_mut(|s| s.input(l))
 }
 pub fn stop(h: HWND) {
@@ -266,4 +324,15 @@ fn filters_devices_and_repeats() {
     assert!(!device(r"\\?\HID#VID_379A&PID_6300&MI_00#test"));
     assert_eq!([0, 0, 0, 1].into_iter().filter(|f| trigger(*f)).count(), 1);
     assert_eq!([1; 100].into_iter().filter(|f| trigger(*f)).count(), 100);
+}
+
+#[test]
+fn mic_no_typematic_or_break_toggle() {
+    let mut held = None;
+    for _ in 0..10 {
+        assert_eq!(mic_press(&mut held, 5, 0), Some(Action::ToggleFifine));
+        assert_eq!(mic_press(&mut held, 5, 0), None);
+        assert_eq!(mic_press(&mut held, 5, 1), None);
+        assert_eq!(mic_press(&mut held, 5, 1), None);
+    }
 }

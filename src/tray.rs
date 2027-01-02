@@ -439,7 +439,12 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     match message {
         WM_INPUT => {
-            crate::encoder::input(lparam);
+            if let Some(action) = crate::encoder::input(lparam) {
+                with_state(|state| {
+                    state.preview_mic = false;
+                    action.run(&state.mic.tx);
+                });
+            }
             return unsafe { DefWindowProcW(window, message, wparam, lparam) };
         }
         PAD_SETTINGS => {
@@ -463,7 +468,7 @@ unsafe extern "system" fn window_proc(
                 }
                 _ => {
                     state.preview_mic = false;
-                    let _ = state.mic.tx.send(Action::Toggle);
+                    crate::functions::Action::ToggleFifine.run(&state.mic.tx);
                 }
             });
             unsafe {

@@ -43,9 +43,74 @@ pub(super) fn apply(l: &Link, install: bool) -> Res<Output> {
             }
         }
     }
-    let path = encoder::dir().join("encoder-original-v104.json");
+    write_group(
+        l,
+        before,
+        &pos,
+        &defaults,
+        &target,
+        "encoder-original-v104.json",
+        install,
+        encoder::enable,
+    )
+}
+
+const M_KEYS: [Bind; 2] = [[0, 0, 112, 0], [0, 0, 113, 0]];
+pub(super) fn m_keys(l: &Link, install: bool) -> Res<Output> {
+    active(l)?;
+    let pos = [index(150), index(151)];
+    let defaults = pos.map(|i| standard(0, i));
+    let before = l.layer(0)?;
+    let target = if install { M_KEYS } else { defaults };
+    for (k, i) in pos.iter().copied().enumerate() {
+        if before[i] != defaults[k] && before[i] != M_KEYS[k] {
+            return Err("На M1 или M2 уже есть другое назначение. Запись отменена.");
+        }
+    }
+    if install {
+        encoder::check_mic_key()?;
+        for layer in 0..5 {
+            let map = if layer == 0 {
+                before.clone()
+            } else {
+                l.layer(layer)?
+            };
+            for (i, v) in map.iter().enumerate() {
+                if layer == 0 && pos.contains(&i) {
+                    continue;
+                }
+                if matches!(v[0], 0 | 24) && v[1..].iter().any(|b| matches!(b, 112 | 113)) {
+                    return Err("F21 или F22 уже назначена в другом месте.");
+                }
+            }
+        }
+    }
+    write_group(
+        l,
+        before,
+        &pos,
+        &defaults,
+        &target,
+        "m1-m2-original-v104.json",
+        install,
+        encoder::enable_mic,
+    )
+}
+
+// Only verified factory assignments are accepted as the initial backup.
+fn write_group(
+    l: &Link,
+    before: Vec<Bind>,
+    pos: &[usize],
+    defaults: &[Bind],
+    target: &[Bind],
+    filename: &str,
+    install: bool,
+    enable: fn(bool) -> Res<()>,
+) -> Res<Output> {
+    let path = encoder::dir().join(filename);
     let original = serde_json::json!({"model":3057,"version":104,"profile":0,"positions":pos,"bindings":defaults});
-    if !path.exists() && install && pos.map(|i| before[i]) == defaults {
+    if !path.exists() && install && pos.iter().map(|&i| before[i]).eq(defaults.iter().copied()) {
         encoder::save(&path, &original)?;
     }
     if std::fs::read(&path)
@@ -53,11 +118,11 @@ pub(super) fn apply(l: &Link, install: bool) -> Res<Output> {
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         != Some(original)
     {
-        return Err("Нет проверенной копии исходных назначений энкодера.");
+        return Err("Нет проверенной копии исходных назначений.");
     }
     let mut expected = before.clone();
     let result = (|| {
-        for (k, i) in pos.into_iter().enumerate() {
+        for (k, i) in pos.iter().copied().enumerate() {
             if before[i] == target[k] {
                 continue;
             }
@@ -74,11 +139,11 @@ pub(super) fn apply(l: &Link, install: bool) -> Res<Output> {
         if l.layer(0)? != expected {
             return Err("Не совпала проверка профиля 1.");
         }
-        encoder::enable(install)?;
+        enable(install)?;
         Ok(())
     })();
     if let Err(e) = result {
-        for (k, i) in pos.into_iter().enumerate().rev() {
+        for (k, i) in pos.iter().copied().enumerate().rev() {
             if before[i] == target[k] {
                 continue;
             }
@@ -90,7 +155,7 @@ pub(super) fn apply(l: &Link, install: bool) -> Res<Output> {
             }
         }
         if l.layer(0)? != before {
-            return Err("Проверь профиль 1 и восстанови энкодер из копии.");
+            return Err("Проверь профиль 1 и восстанови назначения из копии.");
         }
         return Err(e);
     }
@@ -135,6 +200,35 @@ fn physical_encoder() {
         assert_eq!(other, [snapshot(1), snapshot(2)]);
         println!(
             "verified {:?}, other keys and profiles unchanged",
+            pos.map(|i| new[i])
+        );
+    }
+}
+
+#[test]
+#[ignore = "physical Skyfall, explicit M1/M2 operation required"]
+fn physical_m_keys() {
+    let op = std::env::var("SKYFALL_M_KEYS").unwrap();
+    let l = checked_link().unwrap();
+    active(&l).unwrap();
+    let pos = [index(150), index(151)];
+    let orig = l.layer(0).unwrap();
+    let other = [l.layer(1).unwrap(), l.layer(2).unwrap()];
+    println!(
+        "3057 v104 profile 0 positions {pos:?}, before {:?}, encoder {:?}",
+        pos.map(|i| orig[i]),
+        positions().map(|i| orig[i])
+    );
+    if op == "install" {
+        m_keys(&l, true).unwrap();
+        let new = l.layer(0).unwrap();
+        assert_eq!(pos.map(|i| new[i]), M_KEYS);
+        assert!((0..128).all(|i| pos.contains(&i) || orig[i] == new[i]));
+        assert_eq!(other, [l.layer(1).unwrap(), l.layer(2).unwrap()]);
+        active(&l).unwrap();
+        super::super::super::studio::remember_keys(&new);
+        println!(
+            "verified {:?}, all 126 other keys and profiles 2/3 unchanged",
             pos.map(|i| new[i])
         );
     }

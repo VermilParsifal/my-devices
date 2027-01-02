@@ -27,6 +27,7 @@ pub(in crate::dashboard::skyfall) fn safe_binding(v: Binding, base: Binding) -> 
         || matches!(v,[0,0,0,0]|[0,0|224..=227,4..=115|224..=231,0|4..=115|224..=231]|[1,0,240..=244,0]|[9,0..=2,0..=15,0])
 }
 fn display(v: Binding) -> String {
+    if v==[0,0,112,0] && crate::encoder::mic_enabled(){return "Мьют Fifine Q6T · F21".into()}
     if let Some((t, _)) = MEDIA.iter().find(|(_, a)| *a == v) {
         return t.to_string();
     }
@@ -212,6 +213,11 @@ impl Studio {
             && (self.sub == 4
                 || (self.data.resume_effect && self.stream.is_some() && !matches!(self.sub, 1 | 3)))
     }
+    fn assignment(&self,h:u8)->Option<Binding>{
+        self.maps[self.layer as usize].get(index(h)).copied().or_else(|| {
+            if self.layer==0 && (150..=154).contains(&h){self.controls.map(|v|v[(h-150) as usize])}else{None}
+        })
+    }
     pub(super) fn board(&mut self, ui: &mut Ui) {
         let paint = self.tab == 0 && matches!(self.sub, 1 | 3);
         let light = self.data.config.lights[0];
@@ -306,6 +312,10 @@ impl Studio {
             self.data.waves.render(&centers(), now, &self.hits)
         });
         geometry(|h, x, y, size, height| {
+            // Leave room for full F-key labels without changing LED coordinates.
+            let (x,size) = if self.tab==1 && (150..=154).contains(&h) {
+                (18.75 + f32::from(h-150)*0.84, 0.84)
+            } else {(x,size)};
             let rect = Rect::from_min_size(origin + vec2(x, y) * unit, vec2(size, height) * unit)
                 .shrink((unit * 0.05).max(1.));
             let idx = index(h);
@@ -353,7 +363,7 @@ impl Studio {
                 }
             }
             let chosen = self.tab == 1 && self.selected == h;
-            let v = self.maps[self.layer as usize].get(idx).copied();
+            let v = self.assignment(h);
             let changed = self.tab == 1 && v.is_some_and(|v| v != standard(self.layer, idx));
             let disabled = self.tab == 1 && v == Some([0; 4]) && changed;
             let fill = if let Some(frame) = &colors {
@@ -400,7 +410,9 @@ impl Studio {
                 Stroke::new(0.8, if changed { SUN } else { OUTLINE }),
                 StrokeKind::Inside,
             );
-            let name = if disabled {
+            let name = if changed && let Some([0, 0, f @ 104..=115, 0]) = v {
+                label(f)
+            } else if disabled {
                 format!("×{}", label(h))
             } else {
                 label(h)
@@ -417,7 +429,7 @@ impl Studio {
                 fg,
             );
             if let Some(v) = v.filter(|_| self.tab == 1) {
-                resp.on_hover_text(display(v));
+                resp.on_hover_text(format!("{} · {}\nШтатно · {}",label(h),display(v),display(standard(self.layer,idx))));
             }
         });
     }
@@ -938,6 +950,12 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
                 if matches!(s.selected, 150 | 151 | 156) && s.layer < 3 {
                     ui.label("Можно переназначить. «Стандартная» вернёт штатную функцию.");
                 }
+                if s.layer==0 && matches!(s.selected,150|151) {
+                    let on=crate::encoder::mic_enabled();
+                    if ui.small_button(if on{"Вернуть M1 и M2"}else{"M1 · Fifine / M2 · F22"}).clicked(){
+                        s.confirm=Some(Job::MKeys(!on));
+                    }
+                }
                 if let Some(v) = s.data.snapshots[s.layer as usize].get(pos).copied() {
                     ui.label(format!("Копия · {}", display(v)));
                     if safe_binding(v, base) && ui.small_button("Вернуть из копии").clicked()
@@ -1007,12 +1025,25 @@ ui.label("По умолчанию M1 / M2 переключают рисунки.
                     }
                     3 => {
                         egui::ComboBox::from_id_salt("sys")
-                            .selected_text(MEDIA[s.media].0)
+                            .selected_text(if s.media<MEDIA.len(){MEDIA[s.media].0}else{crate::functions::MICROPHONE[s.media-MEDIA.len()].1})
                             .show_ui(ui, |ui| {
+                                ui.label("My Devices · Микрофон");
+                                for (i,(_,title)) in crate::functions::MICROPHONE.iter().enumerate(){
+                                    ui.selectable_value(&mut s.media,MEDIA.len()+i,*title);
+                                }
+                                ui.separator();
                                 for (i, (t, _)) in MEDIA.iter().enumerate() {
                                     ui.selectable_value(&mut s.media, i, *t);
                                 }
                             });
+                        if s.media>=MEDIA.len(){
+                            let (action,_)=crate::functions::MICROPHONE[s.media-MEDIA.len()];
+                            ui.label("F21 · Работает и в трее My Devices.");
+                            if ui.button("Записать назначение").clicked(){
+                                s.confirm=Some(Job::Function(s.layer,pos as u8,action));
+                            }
+                            return;
+                        }
                         MEDIA[s.media].1
                     }
                     4 => {

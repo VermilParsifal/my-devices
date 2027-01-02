@@ -3,6 +3,24 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 mod discord;
 pub use discord::Mixer;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    ToggleFifine,
+}
+
+pub const MICROPHONE: &[(Action, &str)] = &[(Action::ToggleFifine, "Мьют Fifine Q6T")];
+
+impl Action {
+    pub fn run(self, mic: &crate::microphone::Commands) {
+        match self {
+            Self::ToggleFifine => {
+                // The Q6T worker validates the endpoint generation and reads GetMute.
+                let _ = mic.send(crate::microphone::Action::Toggle);
+            }
+        }
+    }
+}
+
 fn zoom_events(up: bool, held: bool) -> [INPUT; 3] {
     let mut v: [INPUT; 3] = unsafe { std::mem::zeroed() };
     for i in [0, 2] {
