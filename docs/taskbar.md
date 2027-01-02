@@ -45,16 +45,16 @@
 
 ## Что проверено на Windows 11 26H2 (build 26300.10253) и ограничения
 
-- Проверено вживую (подключение `InitializeXamlDiagnosticsEx` + `STYLE` + `DETACH`):
-  - `StartMenuExperienceHost.exe`: `hr=0x00000000`, `tracked=2 active=2` (`Border#AcrylicBorder`, `Border#AcrylicOverlay`). Ложное совпадение `Border#BackgroundBorder` на плитках закреплённых приложений исключено.
-  - `SearchHost.exe`: `hr=0x00000000`, `tracked=4 active=4` (`Border#AppBorder`, `Border#AccentAppBorder`, `Border#LayerBorder`, `Border#AccentLayerBorder`). Внутренняя область результатов использует `HostedWebView2Control`, поэтому её собственный фон может оставаться непрозрачным.
-  - `ShellHost.exe`: `hr=0x00000000` (готов, ждёт открытия `Win + A`).
-  - `ShellExperienceHost.exe`: возвращает `0x80070490` до первого открытия уведомлений или календаря; воркер повторяет подключение каждые 2 с.
-- Требует живой проверки после запуска новой сборки (и однократного перезапуска Проводника для освобождения старого `ExplorerTAP.dll`):
-  - точные селекторы на build 26300 для `notifications`, `calendar`, `quick_settings`, `tray_overflow`, `taskbar_menu`, `start_menu_ctx`, `input_switcher` и `desktop_menu` (проверяется кнопкой «Снимок XAML» → `xaml-dump.txt` при открытых меню);
-  - различение предков `MenuFlyoutPresenter` между контекстным меню панели задач и `Win + X`;
-  - современное контекстное меню рабочего стола: `explorer.exe` загружает и `Windows.UI.Xaml.dll`, и WinUI 3 (`Microsoft.WindowsAppRuntime.CBS.2\Microsoft.UI.Xaml.dll`), которая не экспортирует `InitializeXamlDiagnosticsEx` — если меню рабочего стола целиком рендерится в WinUI 3, `Windows.UI.Xaml`-канал его не увидит;
-  - раздельное оформление панели на нескольких мониторах (сейчас применяется стиль первой панели `bars[0]`).
+- Подключение всех 5 процессов (`explorer.exe`, `StartMenuExperienceHost.exe`, `SearchHost.exe`, `ShellExperienceHost.exe`, `ShellHost.exe`) подтверждено в `state.txt` (`5/5`) и в `xaml-dump.txt`.
+- Проверена причина сплошного чёрного цвета при первом запуске: в `appearance.json` был сохранён цвет `#000000FF` (альфа `255`), который вкладка «Все» размножила на все состояния и меню. В UI добавлены сброс альфы `255 → 0` при выборе режимов `clear`/`blur`/`acrylic`, предупреждение при альфе `255` и кнопка «Сделать прозрачным». Сам эффект `BackdropBlurBrush` (`HostBackdrop` D2D1 `GaussianBlur` + `Flood` + `Composite`) проверен вживую с `fx_err=0` (`StartMenuExperienceHost`: `fx_ok=1`, `SearchHost`: `fx_ok=2`, `ShellHost`: `fx_ok=2`).
+- По `xaml-dump.txt` (88 строк в `explorer.exe`) и скриншотам исправлены селекторы:
+  - `StartMenuExperienceHost.exe`: `Border#AcrylicBorder` (`Main`), `Border#AcrylicOverlay` (`OverlayClear`). Ложное совпадение `Border#BackgroundBorder` на плитках приложений исключено.
+  - `SearchHost.exe`: `Border#AppBorder`, `Border#AccentAppBorder` (`Main`), `Border#LayerBorder`, `Border#AccentLayerBorder` (`OverlayClear`). Внутренняя область результатов использует `HostedWebView2Control`.
+  - `ShellHost.exe` (быстрые настройки `Win + A` и карточка медиа): `Border#RootGridBorder` (`ControlCenterView`) и `Grid#MediaTransportControlsRegion` переведены в `Main`, а `Grid#ControlCenterRegion` — в `OverlayClear` (без двойного размытия). Проверено в `styler_cli`: `tracked=3 active=3 fx_ok=2 fx_err=0`.
+  - `ShellExperienceHost.exe` (уведомления `Win + N`, всплывающие тосты, календарь): добавлен `Border#ToastBackgroundBorder` (`Main`); внутренние `Grid#NotificationCenterTopBanner`, `Grid#MainGrid`, `Border#CalendarHeaderMinimizedOverlay`, `CalendarView#CalendarControl`, `Border#BackgroundLayer` переведены в `OverlayClear`, чтобы избежать двойного тонирования поверх `NotificationCenterGrid` / `CalendarCenterGrid`.
+  - `explorer.exe`: `taskbar` ограничен предком `Taskbar.TaskbarFrame` (не задевает превью `HoverFlyoutBackground`); `Grid#OverlayPanel` переключателя раскладки (`Win + Space`) очищается независимо от глубины предка; `MenuFlyoutPresenter > Border` динамически выбирает `taskbar_menu` или `start_menu_ctx` по активным настройкам и положению курсора над панелью задач.
+- Ограничение пункта 10 (меню рабочего стола): в `explorer.exe` `xaml-dump.txt` (88 строк) не содержит `CommandBarFlyout` в `Windows.UI.Xaml.dll`, а модуль `Microsoft.WindowsAppRuntime.CBS.2\Microsoft.UI.Xaml.dll` (WinUI 3) не экспортирует `InitializeXamlDiagnosticsEx`. Через `Windows.UI.Xaml`-канал современное меню рабочего стола не стилизуется; DWM-подложка на `Xaml_WindowedPopupClass` не включается, поскольку захватывает прозрачные поля тени.
+- Раздельное оформление панели на нескольких мониторах пока применяет стиль первой панели `bars[0]`. Визуальный результат обновлённых селекторов на `Win + A`, `Win + Space`, тостах, `Win + N`, календаре, скрытых значках, ПКМ по панели и `Win + X` требует повторной проверки после перезапуска `my-devices.exe` и `explorer.exe`.
 
 ## Проверка первого показа собственного XAML
 

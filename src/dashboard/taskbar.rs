@@ -182,6 +182,16 @@ impl Drop for Worker {
 
 const ALL: usize = STATES.len();
 
+fn clear_opaque_alpha_for_mode(v: &mut Value, mode_id: &str) {
+    if matches!(mode_id, "clear" | "blur" | "acrylic") {
+        let mut rgba = Style::read(v).tint.to_le_bytes();
+        if rgba[3] == 255 {
+            rgba[3] = 0;
+            v["color"] = format!("#{:08X}", u32::from_be_bytes(rgba)).into();
+        }
+    }
+}
+
 fn ensure_menu_entry(config: &mut Value, id: &str) {
     if !config["shell_menus"].is_object() {
         config["shell_menus"] = json!({});
@@ -379,8 +389,11 @@ impl Editor {
         };
         if all {
             ui.small("За основу взят рабочий стол. Изменение стиля включит его во всех семи состояниях панели и во всех 10 системных меню.");
-        } else if let Some((_, name, shortcut, proc_name)) = menu_meta {
+        } else if let Some((id, name, shortcut, proc_name)) = menu_meta {
             ui.small(format!("{name} · {shortcut} · {proc_name}"));
+            if id == "desktop_menu" {
+                ui.small("На Windows 11 26H2 современное меню рабочего стола рендерится через WinUI 3 (Microsoft.UI.Xaml.dll), где нет InitializeXamlDiagnosticsEx.");
+            }
         }
         if let Some((id, _, _, _)) = menu_meta {
             if ui
@@ -406,6 +419,7 @@ impl Editor {
                 for (id, label) in MODES {
                     if ui.selectable_label(v["accent"] == id, label).clicked() {
                         v["accent"] = id.into();
+                        clear_opaque_alpha_for_mode(v, id);
                         style_changed = true
                     }
                 }
@@ -425,6 +439,14 @@ impl Editor {
                         rgba[..3].copy_from_slice(&rgb);
                         v["color"] = format!("#{:08X}", u32::from_be_bytes(rgba)).into();
                         style_changed = true
+                    }
+                    if matches!(style.mode, 2 | 3 | 4) && rgba[3] == 255 {
+                        ui.colored_label(SUN, "Непрозрачность 255 перекрывает прозрачность и размытие");
+                        if ui.small_button("Сделать прозрачным").clicked() {
+                            rgba[3] = 0;
+                            v["color"] = format!("#{:08X}", u32::from_be_bytes(rgba)).into();
+                            style_changed = true;
+                        }
                     }
                 }
                 if style.mode == 3 {
@@ -576,4 +598,17 @@ fn shared_style_preserves_rules_and_updates_all_menus() {
         assert_eq!(engine::menu_style(&c, id).radius, 17.0);
         assert_eq!(engine::menu_style(&c, id).tint, 0x78563412);
     }
+}
+
+#[test]
+fn translucent_modes_clear_opaque_alpha_from_mode_click() {
+    let mut v = json!({"accent": "opaque", "color": "#000000FF", "blur_radius": 9.0});
+    clear_opaque_alpha_for_mode(&mut v, "acrylic");
+    assert_eq!(v["color"], "#00000000");
+    let mut keep = json!({"accent": "acrylic", "color": "#11223340", "blur_radius": 9.0});
+    clear_opaque_alpha_for_mode(&mut keep, "blur");
+    assert_eq!(keep["color"], "#11223340");
+    let mut solid = json!({"accent": "opaque", "color": "#000000FF", "blur_radius": 9.0});
+    clear_opaque_alpha_for_mode(&mut solid, "opaque");
+    assert_eq!(solid["color"], "#000000FF");
 }

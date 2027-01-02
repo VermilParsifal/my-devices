@@ -64,7 +64,17 @@ static const CLSID CLSID_ShellStylerTap = {
 };
 
 static std::atomic<long> g_refs{0};
+static std::atomic<long> g_fxOk{0};
+static std::atomic<long> g_fxErr{0};
+static std::mutex g_fxErrMu;
+static std::string g_lastFxErr;
 static HMODULE g_mod = nullptr;
+
+static void RecordFxErr(std::string const& msg) {
+    g_fxErr.fetch_add(1);
+    std::lock_guard lock(g_fxErrMu);
+    g_lastFxErr = msg;
+}
 
 // ---- Minimal D2D1 Composition Effects (no Win2D dependency) ----
 
@@ -268,7 +278,16 @@ struct BackdropBlurBrush : media::XamlCompositionBrushBaseT<BackdropBlurBrush> {
             auto brush = factory.CreateBrush();
             brush.SetSourceParameter(L"Backdrop", backdrop);
             CompositionBrush(brush);
+            g_fxOk.fetch_add(1);
+        } catch (winrt::hresult_error const& e) {
+            char buf[160];
+            snprintf(buf, sizeof(buf), "hr=0x%08lX", static_cast<unsigned long>(e.code().value));
+            RecordFxErr(buf);
+            try {
+                CompositionBrush(compositor_.CreateColorBrush(tint_));
+            } catch (...) {}
         } catch (...) {
+            RecordFxErr("unknown");
             try {
                 CompositionBrush(compositor_.CreateColorBrush(tint_));
             } catch (...) {}
@@ -452,49 +471,58 @@ static std::vector<Match> Classify(
     }
 
     if (proc == "shellexperiencehost.exe" || proc == "shellhost.exe") {
-        // Notification Center (Win+N)
-        if ((n == "NotificationCenterGrid" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) ||
-            (n == "MainGrid" && HasAncestor(nodes, info.parent, "NotificationCenter", {}, 6)) ||
-            (EndsWith(t, "Border") && (n == "Background" || n == "BackgroundBorder" || n == "AcrylicBorder") &&
-             HasAncestor(nodes, info.parent, "NotificationCenter", {}, 8))) {
+        // Notification Center (Win+N) & floating toasts
+        if (n == "NotificationCenterGrid" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
+            out.push_back({"notifications", GroupRole::Main, TargetProp::Background});
+        } else if (n == "NotificationCenterTopBanner" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
+            out.push_back({"notifications", GroupRole::OverlayClear, TargetProp::Background});
+        } else if (n == "MainGrid" && HasAncestor(nodes, info.parent, "NotificationCenterView", {}, 4)) {
+            out.push_back({"notifications", GroupRole::OverlayClear, TargetProp::Background});
+        } else if (n == "ToastBackgroundBorder" && EndsWith(t, "Border")) {
             out.push_back({"notifications", GroupRole::Main, TargetProp::Background});
         }
-        if ((n == "NotificationCenterTopBanner" || n == "CalendarCenterGrid") &&
-            (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
-            if (n == "CalendarCenterGrid") {
-                out.push_back({"calendar", GroupRole::Main, TargetProp::Background});
-            } else {
-                out.push_back({"notifications", GroupRole::Main, TargetProp::Background});
-            }
-        }
-        if ((n == "CalendarControl" || n == "ClockFlyout" ||
-             (EndsWith(t, "Border") && (n == "Background" || n == "BackgroundBorder" || n == "AcrylicBorder") &&
-              (HasAncestor(nodes, info.parent, "Calendar", {}, 8) || HasAncestor(nodes, info.parent, "ClockFlyout", {}, 8))))) {
+        // Calendar (click clock/date)
+        else if (n == "CalendarCenterGrid" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
             out.push_back({"calendar", GroupRole::Main, TargetProp::Background});
+        } else if (n == "CalendarHeaderMinimizedOverlay" && EndsWith(t, "Border")) {
+            out.push_back({"calendar", GroupRole::OverlayClear, TargetProp::Background});
+        } else if (n == "CalendarControl" && Contains(t, "CalendarView")) {
+            out.push_back({"calendar", GroupRole::OverlayClear, TargetProp::Background});
+        } else if (n == "BackgroundLayer" && EndsWith(t, "Border") &&
+                   HasAncestor(nodes, info.parent, "CalendarControl", {}, 6)) {
+            out.push_back({"calendar", GroupRole::OverlayClear, TargetProp::Background});
         }
-        if (n == "ControlCenterRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
+        // Quick Settings (Win+A) + Media card (ShellHost.exe on 24H2+/26H2)
+        else if (n == "ControlCenterRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
+            // Actual visible acrylic surface is on Border#RootGridBorder inside ControlCenterView.
+            out.push_back({"quick_settings", GroupRole::OverlayClear, TargetProp::Background});
+        } else if (n == "RootGridBorder" && EndsWith(t, "Border") &&
+                   HasAncestor(nodes, info.parent, "ControlCenterView", {}, 5)) {
             out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
-        }
-        if (EndsWith(t, "Border") &&
-            (n == "Background" || n == "BackgroundBorder" || n == "AcrylicBorder" || n == "PageBackground") &&
-            (HasAncestor(nodes, info.parent, "ControlCenter", {}, 10) ||
-             HasAncestor(nodes, info.parent, "QuickSettings", {}, 10))) {
+        } else if (n == "MediaTransportControlsRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border")) &&
+                   HasAncestor(nodes, info.parent, "MediaTransportControls", {}, 4)) {
             out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
-        }
-        if (n == "ContentBorder" && EndsWith(t, "Border") &&
-            HasAncestor(nodes, info.parent, "ControlCenter", {}, 10)) {
+        } else if (EndsWith(t, "Border") &&
+                   (n == "Background" || n == "BackgroundBorder" || n == "AcrylicBorder" || n == "PageBackground") &&
+                   (HasAncestor(nodes, info.parent, "ControlCenter", {}, 10) ||
+                    HasAncestor(nodes, info.parent, "QuickSettings", {}, 10))) {
+            out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
+        } else if (n == "ContentBorder" && EndsWith(t, "Border") &&
+                   HasAncestor(nodes, info.parent, "ControlCenter", {}, 10)) {
             out.push_back({"quick_settings", GroupRole::OverlayClear, TargetProp::Background});
         }
         return out;
     }
 
     if (proc == "explorer.exe") {
-        // Taskbar background & top line
+        // Taskbar background & top line (strictly inside TaskbarFrame, skip HoverFlyout previews)
         if (n == "BackgroundFill" && EndsWith(t, "Rectangle") &&
-            HasAncestor(nodes, info.parent, "Taskbar.TaskbarBackground", {}, 6)) {
+            HasAncestor(nodes, info.parent, "Taskbar.TaskbarBackground", {}, 4) &&
+            HasAncestor(nodes, info.parent, "Taskbar.TaskbarFrame", {}, 8)) {
             out.push_back({"taskbar", GroupRole::Main, TargetProp::Fill});
         } else if (n == "BackgroundStroke" && EndsWith(t, "Rectangle") &&
-                   HasAncestor(nodes, info.parent, "Taskbar.TaskbarBackground", {}, 6)) {
+                   HasAncestor(nodes, info.parent, "Taskbar.TaskbarBackground", {}, 4) &&
+                   HasAncestor(nodes, info.parent, "Taskbar.TaskbarFrame", {}, 8)) {
             out.push_back({"taskbar", GroupRole::StrokeLine, TargetProp::Fill});
         }
         // Hidden tray icons overflow (#6)
@@ -502,15 +530,14 @@ static std::vector<Match> Classify(
             out.push_back({"tray_overflow", GroupRole::Main, TargetProp::Background});
         }
         // Input switcher Win+Space (#9)
-        else if (EndsWith(t, "Grid") && n == "OverlayPanel" &&
-                 HasAncestor(nodes, info.parent, "InputSwitcher", {}, 8)) {
+        else if (n == "OverlayPanel" && EndsWith(t, "Grid")) {
             out.push_back({"input_switcher", GroupRole::OverlayClear, TargetProp::Background});
         } else if (EndsWith(t, "Grid") && n.empty() &&
                    HasAncestor(nodes, info.parent, "ContentPresenter", {}, 2) &&
-                   HasAncestor(nodes, info.parent, "InputSwitcher", {}, 5)) {
+                   HasAncestor(nodes, info.parent, "InputSwitcher", {}, 6)) {
             out.push_back({"input_switcher", GroupRole::Main, TargetProp::Background});
         }
-        // CommandBarFlyout (modern desktop / explorer context menu #10)
+        // CommandBarFlyout (modern desktop / explorer context menu #10 if hosted in Windows.UI.Xaml)
         else if (EndsWith(t, "Border") &&
                  (HasAncestor(nodes, info.parent, "CommandBarFlyoutCommandBar", {}, 5) ||
                   HasAncestor(nodes, info.parent, "CommandBarOverflowPresenter", {}, 4))) {
@@ -519,15 +546,10 @@ static std::vector<Match> Classify(
             }
         }
         // MenuFlyoutPresenter inner Border (#7 taskbar menu, #8 Win+X menu, submenus)
-        // Styling the inner Border preserves hit testing on MenuFlyoutPresenter.
+        // Resolved dynamically to taskbar_menu / start_menu_ctx based on active config & cursor.
         else if (EndsWith(t, "Border") &&
                  HasAncestor(nodes, info.parent, "MenuFlyoutPresenter", {}, 2)) {
-            if (HasAncestor(nodes, info.parent, "Taskbar", {}, 10)) {
-                out.push_back({"taskbar_menu", GroupRole::Main, TargetProp::Background});
-            } else {
-                // Default bucket; refined once DUMP captures Win+X vs taskbar menu ancestors.
-                out.push_back({"start_menu_ctx", GroupRole::Main, TargetProp::Background});
-            }
+            out.push_back({"menu_flyout_auto", GroupRole::Main, TargetProp::Background});
         }
     }
     return out;
@@ -535,7 +557,8 @@ static std::vector<Match> Classify(
 
 static bool IsInterestingForDump(NodeInfo const& info, bool matched) {
     if (matched) return true;
-    if (info.name == "HighContrastBorder" || info.name == "DroppedFlickerWorkaroundWrapper") {
+    if (info.name == "HighContrastBorder" || info.name == "DroppedFlickerWorkaroundWrapper" ||
+        info.name == "BackgroundBorder" || info.name == "ContentBorder") {
         return false;
     }
     if (Contains(info.type, "Notification") || Contains(info.type, "Calendar") ||
@@ -775,9 +798,14 @@ public:
             std::lock_guard lock(mu_);
             size_t active = 0;
             for (auto& [k, v] : tracked_) if (v && v->appliedNonNormal) ++active;
-            char buf[160];
-            snprintf(buf, sizeof(buf), "PONG nodes=%zu tracked=%zu active=%zu\n",
-                nodes_.size(), tracked_.size(), active);
+            std::string fxErr;
+            {
+                std::lock_guard fl(g_fxErrMu);
+                fxErr = g_lastFxErr;
+            }
+            char buf[256];
+            snprintf(buf, sizeof(buf), "PONG nodes=%zu tracked=%zu active=%zu fx_ok=%ld fx_err=%ld %s\n",
+                nodes_.size(), tracked_.size(), active, g_fxOk.load(), g_fxErr.load(), fxErr.c_str());
             return buf;
         }
         if (op == "STYLE") {
@@ -806,7 +834,14 @@ public:
             if (iss >> limit) limit = std::clamp<size_t>(limit, 1, maxDump_);
             std::string out;
             std::lock_guard lock(mu_);
-            out += "PROC " + proc_ + "\n";
+            std::string fxErr;
+            {
+                std::lock_guard fl(g_fxErrMu);
+                fxErr = g_lastFxErr;
+            }
+            out += "PROC " + proc_ + " fx_ok=" + std::to_string(g_fxOk.load()) +
+                   " fx_err=" + std::to_string(g_fxErr.load()) +
+                   (fxErr.empty() ? "" : (" last_err=" + fxErr)) + "\n";
             for (auto& [k, v] : tracked_) {
                 if (v) {
                     out += "TRACKED " + v->group + " role=" + std::to_string(int(v->role)) +
@@ -986,6 +1021,25 @@ public:
                         winrt::attach_abi(insp, raw);
                         if (auto fe = insp.try_as<xaml::FrameworkElement>()) {
                             auto& m = matches[0];
+                            std::string group = m.group;
+                            if (group == "menu_flyout_auto") {
+                                StyleSpec ctxSt = CurrentStyle("start_menu_ctx");
+                                StyleSpec tbSt = CurrentStyle("taskbar_menu");
+                                if (ctxSt.mode != 0 && tbSt.mode == 0) {
+                                    group = "start_menu_ctx";
+                                } else if (tbSt.mode != 0 && ctxSt.mode == 0) {
+                                    group = "taskbar_menu";
+                                } else {
+                                    POINT pt{};
+                                    GetCursorPos(&pt);
+                                    HWND hit = WindowFromPoint(pt);
+                                    wchar_t cls[64]{};
+                                    if (hit) GetClassNameW(hit, cls, 64);
+                                    bool on_bar = wcscmp(cls, L"Shell_TrayWnd") == 0 ||
+                                                  wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
+                                    group = on_bar ? "taskbar_menu" : "start_menu_ctx";
+                                }
+                            }
                             if (IsBackgroundSupported(fe, m.prop)) {
                                 auto entry = std::make_shared<SavedElement>();
                                 entry->ref = winrt::make_weak(fe);
@@ -998,7 +1052,7 @@ public:
                                         entry->dispatcher = dInsp.try_as<core::CoreDispatcher>();
                                     }
                                 }
-                                entry->group = m.group;
+                                entry->group = group;
                                 entry->type = info.type;
                                 entry->name = info.name;
                                 entry->role = m.role;
@@ -1007,7 +1061,7 @@ public:
                                     std::lock_guard lock(mu_);
                                     tracked_[el.Handle] = entry;
                                 }
-                                auto st = CurrentStyle(m.group);
+                                auto st = CurrentStyle(group);
                                 if (st.mode != 0) {
                                     DispatchApply(entry, st);
                                 }
