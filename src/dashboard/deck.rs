@@ -6,6 +6,7 @@ mod actions;
 mod argus;
 mod assets;
 mod audio;
+pub(super) use audio::{Defaults, endpoints, render_defaults, set_render_defaults};
 mod audio_picker;
 mod colors;
 mod edit;

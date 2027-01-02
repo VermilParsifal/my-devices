@@ -19,6 +19,7 @@ mod fifine;
 mod headphones;
 mod kiyo;
 mod models;
+mod presets;
 mod msi;
 mod redmi;
 mod pulsar;
@@ -75,6 +76,7 @@ pub struct Dashboard {
     keyboard: skyfall::Panel,
     camera: kiyo::CameraPage,
     transfer: transfer::Transfer,
+    presets: presets::Controls,
     mouse: pulsar::Editor,
     mic: microphone::Client,
     mic_tray: crate::mic_tray::MicTray,
@@ -138,6 +140,7 @@ impl Dashboard {
             headphones: Default::default(),
             redmi,
             transfer: Default::default(),
+            presets: Default::default(),
             camera: kiyo::CameraPage::watching(context),
             gamepad,
             remote,
@@ -301,6 +304,8 @@ impl Dashboard {
         layout_preview(ui, &self.snapshot.layout, self.loaded);
         ui.add_space(14.0);
         self.monitor_section(ui);
+        ui.add_space(7.0);
+        self.presets.show(ui, &self.snapshot.layout);
         ui.add_space(7.0);
         self.tray_row(ui);
     }
@@ -554,6 +559,9 @@ impl Dashboard {
 
 impl eframe::App for Dashboard {
     fn logic(&mut self, context: &Context, _frame: &mut eframe::Frame) {
+        if self.presets.poll() {
+            self.refresh();
+        }
         let remote = crate::session::remote();
         if remote != self.remote {
             self.remote = remote;
@@ -1413,8 +1421,15 @@ fn save_preference(icons: Icons) -> std::io::Result<()> {
     std::fs::rename(tmp, path)
 }
 
-fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
-    let id = ui.make_persistent_id("taskbar-icons");
+fn disclosure(
+    ui: &mut Ui,
+    key: &str,
+    label: &str,
+    note: &str,
+    action: &str,
+    icon: impl FnOnce(&Painter, Pos2),
+) -> bool {
+    let id = ui.make_persistent_id(key);
     let mut open = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
     let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 38.), Sense::click());
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -1428,20 +1443,14 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         MUTED
     };
     let p = ui.painter();
-    sun(p, r.left_center() + vec2(14., 0.), 5., SUN);
+    icon(p, r.left_center() + vec2(14., 0.));
     p.text(
         r.min + vec2(36., 0.),
         Align2::LEFT_TOP,
-        "Панель задач · Устройства и яркость",
+        label,
         FontId::proportional(14.),
         TEXT,
     );
-    let count = icons.panel_count();
-    let note = if count == 0 {
-        "Все значки на плашке скрыты".into()
-    } else {
-        format!("Выбрано значков на плашке · {count} из 9")
-    };
     p.text(
         r.min + vec2(36., 21.),
         Align2::LEFT_TOP,
@@ -1456,7 +1465,7 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
         if open {
             "Свернуть"
         } else {
-            "Настроить"
+            action
         },
         FontId::proportional(13.),
         accent,
@@ -1468,6 +1477,18 @@ fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
             Stroke::new(1.5, accent),
         );
     }
+    open
+}
+
+fn icon_menu(ui: &mut Ui, icons: &mut Icons) {
+    let count = icons.panel_count();
+    let note = if count == 0 {
+        "Все значки на плашке скрыты".into()
+    } else {
+        format!("Выбрано значков на плашке · {count} из 9")
+    };
+    let open = disclosure(ui, "taskbar-icons", "Панель задач · Устройства и яркость", &note, "Настроить",
+        |p, c| sun(p, c, 5., SUN));
     if !open {
         return;
     }
