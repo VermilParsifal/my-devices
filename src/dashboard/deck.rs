@@ -6,6 +6,7 @@ mod actions;
 mod argus;
 mod assets;
 mod audio;
+mod audio_picker;
 mod colors;
 mod edit;
 mod removal;
@@ -82,8 +83,8 @@ fn blank() -> Book {
     b
 }
 impl Editor {
-    pub fn new(mic: microphone::Client) -> Self {
-        let client = worker::Client::start(mic);
+    pub fn new(mic: microphone::Client, redmi:crate::redmi::Watch) -> Self {
+        let client = worker::Client::with_buds(mic,Some(redmi));
         let mut message = String::new();
         let book = if dir().join("profiles.json").exists() {
             Book::load(|book| {
@@ -700,6 +701,9 @@ impl Editor {
         ui.add_space(6.);
         ui.label("Подпись");
         ui.text_edit_singleline(&mut k.title);
+        if audio_picker::handles(&k.action) {
+            ui.weak("HATOR → Realtek → Redmi Buds → HAIER TV. Стрелки пропускают недоступные выходы. Нажми по центру для переключения.");
+        }
         let hint = match k.action.as_str() {
             "hotkey" => "Например, Ctrl+F12, Insert",
             "website" => "https://…",

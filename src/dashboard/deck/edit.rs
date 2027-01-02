@@ -202,7 +202,7 @@ impl Editor {
                 ("Навигация", &["rotate", "next", "previous"]),
                 ("Звук", &["mic", "mute", "up", "down"]),
                 ("Плеер", &["play", "prev", "skip"]),
-                ("Audio Switcher", &["toggle", "set"]),
+                ("Audio Switcher", &["toggle", "set", "output_prev", "output_apply", "output_next"]),
                 (
                     "Soundpad",
                     &[

@@ -49,7 +49,7 @@ pub struct Identity {
     pub container: String,
 }
 pub type Output = (String, Identity);
-fn normalized(s: &str) -> String {
+pub(super) fn normalized(s: &str) -> String {
     // Windows adds "(2- ...)" when reinstalling a USB audio endpoint.
     let mut s = s.to_lowercase();
     if let Some(i) = s.find('(') {

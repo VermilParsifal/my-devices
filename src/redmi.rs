@@ -99,6 +99,18 @@ pub(crate) struct State {
     pub scan_error: bool,
 }
 
+impl State {
+    pub(crate) fn active_buds(self) -> [Option<Battery>; 2] {
+        let [left, right, _] = self.levels;
+        let buds = [left, right];
+        if buds.iter().flatten().any(|b| !b.charging) {
+            buds.map(|v| v.filter(|b| !b.charging))
+        } else {
+            buds
+        }
+    }
+}
+
 fn cache(address: u64) -> Option<PathBuf> {
     Some(
         PathBuf::from(std::env::var_os("LOCALAPPDATA")?)

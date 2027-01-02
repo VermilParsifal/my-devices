@@ -132,11 +132,7 @@ struct Audio {
 }
 impl From<crate::redmi::State> for Audio {
     fn from(state: crate::redmi::State) -> Self {
-        let [left, right, _] = state.levels;
-        let mut buds = [left, right];
-        if buds.iter().flatten().any(|b| !b.charging) {
-            buds = buds.map(|v| v.filter(|b| !b.charging));
-        }
+        let buds = state.active_buds();
         Self {
             output: state.output,
             buds,
@@ -1531,7 +1527,10 @@ fn taskbar_hit_test() {
             for click in [WM_LBUTTONUP, WM_RBUTTONUP] {
                 SendMessageW(panel.hwnd, click, 0, x as isize);
                 let mut msg = zeroed();
-                assert_eq!(PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE), 0);
+                assert_eq!(
+                    PeekMessageW(&mut msg, panel.hwnd, WM_APP, WM_APP + 32, PM_REMOVE),
+                    0
+                );
             }
         }
     }

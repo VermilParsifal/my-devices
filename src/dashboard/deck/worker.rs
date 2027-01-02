@@ -67,7 +67,11 @@ impl Drop for Client {
     }
 }
 impl Client {
+    #[cfg(test)]
     pub fn start(mic: microphone::Client) -> Self {
+        Self::with_buds(mic, None)
+    }
+    pub fn with_buds(mic: microphone::Client, redmi: Option<crate::redmi::Watch>) -> Self {
         let (tx, rx) = mpsc::channel();
         let status = Arc::new(Mutex::new(Status::default()));
         let out = status.clone();
@@ -80,6 +84,7 @@ impl Client {
                 pos: (0, 0),
                 test: false,
                 mic,
+                redmi,
                 cache: Default::default(),
                 light: 70,
             };
@@ -242,6 +247,7 @@ struct Runtime {
     pos: Pos,
     test: bool,
     mic: microphone::Client,
+    redmi: Option<crate::redmi::Watch>,
     cache: std::collections::HashMap<Pos, Tiles>,
     light: u8,
 }
@@ -325,6 +331,7 @@ impl Runtime {
         let mut previous_stats = None;
         let mut alive = Instant::now();
         let mut tick = Instant::now();
+        let mut picker = audio_picker::Picker::default();
         let mut pending = None;
         let mut hold: Option<actions::Hold> = None;
         let mut input = SessionInput::default();
@@ -391,6 +398,9 @@ impl Runtime {
                 dirty = true;
             }
             self.out.lock().unwrap().holding = hold.as_ref().map(|v| v.index);
+            if dirty {
+                picker = Default::default();
+            }
             let source = self.book.as_deref().unwrap();
             if dirty {
                 background = locked.then(|| source.background_only(self.pos));
@@ -410,7 +420,7 @@ impl Runtime {
                 let animated = !test && book.animated(self.pos);
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
-                let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
+                let sample = dirty || picker.expires() || tick.elapsed() >= Duration::from_secs(1);
                 // Each upload ends with CANVAS 0. Navigation can safely discard the rest.
                 if dirty && vram.pending() {
                     vram.cancel();
@@ -532,7 +542,7 @@ impl Runtime {
                         let dynamic = stats::dynamic(&k.action)
                             || matches!(
                                 k.action.as_str(),
-                                "toggle" | "mute" | "ptt" | "soundpadrecordptt"
+                                "output_apply" | "toggle" | "mute" | "ptt" | "soundpadrecordptt"
                             )
                             || k.options.hold;
                         if !sample {
@@ -540,6 +550,14 @@ impl Runtime {
                         } else if !test && dynamic {
                             values[i] = if hold.as_ref().is_some_and(|v| v.index == i) {
                                 "СТОП".into()
+                            } else if k.action == "output_apply" {
+                                picker.face(
+                                    outputs
+                                        .entry((false, false))
+                                        .or_insert_with(|| audio::snapshot(false, false)),
+                                    self.redmi.as_ref().map(|w| w.read()).unwrap_or_default(),
+                                    Instant::now(),
+                                )
                             } else if k.action == "toggle" {
                                 audio::state(
                                     k,
@@ -802,6 +820,11 @@ impl Runtime {
                     status.pos = pos;
                     status.navigation += 1;
                     dirty = true;
+                } else if audio_picker::handles(&k.action) {
+                    if let Err(e) = picker.press(&k.action) {
+                        self.out.lock().unwrap().notice = e;
+                    }
+                    tick = Instant::now() - Duration::from_secs(1);
                 } else if k.action == "brightness" {
                     self.light = k.value.parse::<u8>().unwrap_or(70).clamp(1, 100)
                 } else if let Err(e) = actions::run(k, &self.mic) {

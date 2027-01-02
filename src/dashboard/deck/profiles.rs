@@ -89,6 +89,9 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("mute", "Звук Windows"),
     ("brightness", "Яркость"),
     ("toggle", "Переключить аудиовыход"),
+    ("output_prev", "Предыдущий выход"),
+    ("output_apply", "Применить аудиовыход"),
+    ("output_next", "Следующий выход"),
     ("replay", "ShadowPlay · повтор"),
     ("settings", "Оверлей NVIDIA"),
     ("website", "Сайт"),
@@ -396,7 +399,9 @@ impl Book {
             if i % 6 == 5 && !bg.side.is_empty() {
                 return k;
             }
-            let plain = k.image.is_empty() && !matches!(k.action.as_str(), "toggle" | "mute");
+            let plain = k.image.is_empty()
+                && !audio_picker::handles(&k.action)
+                && !matches!(k.action.as_str(), "toggle" | "mute");
             if let Some(background) = bg.cells.get(&i).filter(|_| !bg.hide_cells) {
                 if plain {
                     k.image = background.clone()

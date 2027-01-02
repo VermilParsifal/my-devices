@@ -100,6 +100,20 @@ pub(super) fn display_on(
     continuous: bool,
     base: Option<RgbImage>,
 ) -> RgbImage {
+    if audio_picker::handles(&k.action) {
+        let mut face = k.clone();
+        face.action.clear();
+        let id = match k.action.as_str() {
+            "output_prev" => "wave-left",
+            "output_next" => "wave-right",
+            _ => value.strip_prefix('!').unwrap_or(value),
+        };
+        face.image = if id.is_empty() { "tabler:volume" } else { id }.into();
+        if value.starts_with('!') {
+            face.icon_color = Some([179, 70, 255]);
+        }
+        return display_on(book, &face, "", continuous, base);
+    }
     if matches!(k.action.as_str(), "toggle" | "mute") {
         let mute = k.action == "mute";
         let mut face = k.clone();
@@ -129,7 +143,8 @@ pub(super) fn display_on(
     let caption = |img: &mut RgbImage, label: &str, top, bottom, size| {
         caption(img, label, top, bottom, size, ink)
     };
-    let source = if k.image.starts_with("tabler:")
+    let source = if audio_picker::custom(&k.image)
+        || k.image.starts_with("tabler:")
         || k.image.starts_with("clear:")
         || book
             .images

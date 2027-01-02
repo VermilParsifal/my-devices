@@ -126,7 +126,7 @@ impl Dashboard {
             gamepad.shared.clone(),
         );
         let mut app = Self {
-            deck: deck::Editor::new(mic.clone()),
+            deck: deck::Editor::new(mic.clone(), redmi.clone()),
             keyboard: Default::default(),
             mouse,
             mic,
