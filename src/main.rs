@@ -7,6 +7,7 @@ mod devices;
 mod encoder;
 mod functions;
 mod headset;
+mod redmi;
 mod icon;
 mod mic_tray;
 mod microphone;

@@ -22,6 +22,7 @@ windows = { version = "0.62.2", features = [
 gamepad = {package = "my-devices-gamepad", path = "gamepad"}
 eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "clipboard"] }
 windows-sys = { version = "0.59", features = [
+    "Win32_Devices_Bluetooth",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_Display",
     "Win32_Devices_HumanInterfaceDevice",

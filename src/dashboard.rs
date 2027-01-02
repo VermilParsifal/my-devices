@@ -19,6 +19,7 @@ mod fifine;
 mod headphones;
 mod kiyo;
 mod models;
+mod redmi;
 mod pulsar;
 mod skyfall;
 mod transfer;
@@ -79,6 +80,7 @@ pub struct Dashboard {
     meter_at: Instant,
     headset: Option<crate::battery::Battery>,
     headphones: headphones::SettingsPage,
+    redmi: crate::redmi::Watch,
     gamepad: gamepad::Gamepad,
     minimize_on_start: bool,
     battery: Option<crate::battery::Battery>,
@@ -129,6 +131,7 @@ impl Dashboard {
             meter_at: Instant::now(),
             headset: None,
             headphones: Default::default(),
+            redmi: crate::redmi::Watch::new(context.clone()),
             transfer: Default::default(),
             camera: kiyo::CameraPage::watching(context),
             gamepad,
@@ -270,6 +273,8 @@ impl Dashboard {
         self.section_header(ui, section.name(), section == Computer::Pc);
         if section == Computer::Pc {
             self.device_section(ui, 7..DEVICES.len(), "Комплектующие", false);
+        } else if section == Computer::Other {
+            redmi::card(ui, self.redmi.read());
         } else {
             ui.colored_label(MUTED, "Раздел в разработке");
         }
