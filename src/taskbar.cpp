@@ -29,6 +29,30 @@ extern "C" BOOL taskbar_saving() {
     return GetSystemPowerStatus(&power) && (power.SystemStatusFlag & 1);
 }
 
+extern "C" BOOL taskbar_set_wca(HWND hwnd, int state, int flags, UINT color) {
+    if (!hwnd) return FALSE;
+    struct AccentPolicy {
+        int AccentState;
+        int AccentFlags;
+        UINT GradientColor;
+        int AnimationId;
+    };
+    struct WindowCompositionAttributeData {
+        int Attribute;
+        PVOID Data;
+        SIZE_T SizeOfData;
+    };
+    using SetWcaFn = BOOL(WINAPI *)(HWND, WindowCompositionAttributeData *);
+    static HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    static auto set_wca = user32
+        ? reinterpret_cast<SetWcaFn>(GetProcAddress(user32, "SetWindowCompositionAttribute"))
+        : nullptr;
+    if (!set_wca) return FALSE;
+    AccentPolicy pol{state, flags, color, 0};
+    WindowCompositionAttributeData data{19 /* WCA_ACCENT_POLICY */, &pol, sizeof(pol)};
+    return set_wca(hwnd, &data);
+}
+
 // {6F2A74E8-9D1C-4B5A-8E02-5C31B9D4A1F7}
 static const CLSID CLSID_ShellStylerTap = {
     0x6f2a74e8, 0x9d1c, 0x4b5a, {0x8e, 0x02, 0x5c, 0x31, 0xb9, 0xd4, 0xa1, 0xf7}

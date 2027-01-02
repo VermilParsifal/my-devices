@@ -180,9 +180,8 @@ struct FloodEffect : winrt::implements<FloodEffect, wge::IGraphicsEffect, wge::I
     }
     HRESULT STDMETHODCALLTYPE GetProperty(UINT index, AbiPropValue** value) noexcept override try {
         if (!value || index != 0) return E_INVALIDARG;
-        // Premultiplied straight->premultiplied for D2D Flood + SourceOver composite.
-        float a = color.A / 255.f;
-        auto pv = MakeFloat4((color.R / 255.f) * a, (color.G / 255.f) * a, (color.B / 255.f) * a, a);
+        // Windows.UI.Composition applies premultiplication for SourceOver; pass straight RGBA.
+        auto pv = MakeFloat4(color.R / 255.f, color.G / 255.f, color.B / 255.f, color.A / 255.f);
         *value = reinterpret_cast<AbiPropValue*>(winrt::detach_abi(pv));
         return S_OK;
     } catch (...) { return E_FAIL; }
@@ -439,32 +438,64 @@ static std::string BuildPath(
     return out;
 }
 
+static bool HasLiveAncestor(
+    xaml::DependencyObject const& start,
+    std::string_view typeSub,
+    std::string_view nameEq = {},
+    int maxDepth = 12) {
+    try {
+        auto cur = media::VisualTreeHelper::GetParent(start);
+        for (int i = 0; i < maxDepth && cur; ++i) {
+            std::string t = Narrow(winrt::get_class_name(cur).c_str());
+            std::string n;
+            if (auto fe = cur.try_as<xaml::FrameworkElement>()) {
+                n = Narrow(fe.Name().c_str());
+            }
+            if (Contains(t, typeSub) && (nameEq.empty() || n == nameEq)) {
+                return true;
+            }
+            cur = media::VisualTreeHelper::GetParent(cur);
+        }
+    } catch (...) {}
+    return false;
+}
+
+static bool HasAncestorEither(
+    const std::unordered_map<InstanceHandle, NodeInfo>& nodes,
+    InstanceHandle parentHandle,
+    xaml::DependencyObject const* liveObj,
+    std::string_view typeSub,
+    std::string_view nameEq = {},
+    int maxDepth = 12) {
+    if (HasAncestor(nodes, parentHandle, typeSub, nameEq, maxDepth)) return true;
+    if (liveObj && *liveObj) return HasLiveAncestor(*liveObj, typeSub, nameEq, maxDepth);
+    return false;
+}
+
 static std::vector<Match> Classify(
     std::string const& proc,
     const std::unordered_map<InstanceHandle, NodeInfo>& nodes,
     InstanceHandle h,
-    NodeInfo const& info) {
+    NodeInfo const& info,
+    xaml::DependencyObject const* liveObj = nullptr) {
     std::vector<Match> out;
     const std::string& t = info.type;
     const std::string& n = info.name;
 
     if (proc == "startmenuexperiencehost.exe") {
-        if (n == "AcrylicBorder" && EndsWith(t, "Border") &&
-            HasAncestor(nodes, info.parent, "Grid", "MainMenu", 4)) {
+        // On AdviseVisualTreeChange rel.Parent may be 0; these names are unique in StartMenu.
+        if (n == "AcrylicBorder" && EndsWith(t, "Border")) {
             out.push_back({"start", GroupRole::Main, TargetProp::Background});
-        } else if (n == "AcrylicOverlay" && EndsWith(t, "Border") &&
-                   HasAncestor(nodes, info.parent, "Grid", "MainContent", 6)) {
+        } else if (n == "AcrylicOverlay" && EndsWith(t, "Border")) {
             out.push_back({"start", GroupRole::OverlayClear, TargetProp::Background});
         }
         return out;
     }
 
     if (proc == "searchhost.exe") {
-        if ((n == "AppBorder" || n == "AccentAppBorder") && EndsWith(t, "Border") &&
-            HasAncestor(nodes, info.parent, "Grid", "BorderGrid", 4)) {
+        if ((n == "AppBorder" || n == "AccentAppBorder") && EndsWith(t, "Border")) {
             out.push_back({"search", GroupRole::Main, TargetProp::Background});
-        } else if ((n == "LayerBorder" || n == "AccentLayerBorder") && EndsWith(t, "Border") &&
-                   HasAncestor(nodes, info.parent, "Grid", "BorderGrid", 4)) {
+        } else if ((n == "LayerBorder" || n == "AccentLayerBorder") && EndsWith(t, "Border")) {
             out.push_back({"search", GroupRole::OverlayClear, TargetProp::Background});
         }
         return out;
@@ -476,7 +507,7 @@ static std::vector<Match> Classify(
             out.push_back({"notifications", GroupRole::Main, TargetProp::Background});
         } else if (n == "NotificationCenterTopBanner" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
             out.push_back({"notifications", GroupRole::OverlayClear, TargetProp::Background});
-        } else if (n == "MainGrid" && HasAncestor(nodes, info.parent, "NotificationCenterView", {}, 4)) {
+        } else if (n == "MainGrid" && HasAncestorEither(nodes, info.parent, liveObj, "NotificationCenterView", {}, 4)) {
             out.push_back({"notifications", GroupRole::OverlayClear, TargetProp::Background});
         } else if (n == "ToastBackgroundBorder" && EndsWith(t, "Border")) {
             out.push_back({"notifications", GroupRole::Main, TargetProp::Background});
@@ -489,27 +520,20 @@ static std::vector<Match> Classify(
         } else if (n == "CalendarControl" && Contains(t, "CalendarView")) {
             out.push_back({"calendar", GroupRole::OverlayClear, TargetProp::Background});
         } else if (n == "BackgroundLayer" && EndsWith(t, "Border") &&
-                   HasAncestor(nodes, info.parent, "CalendarControl", {}, 6)) {
+                   HasAncestorEither(nodes, info.parent, liveObj, "CalendarControl", {}, 6)) {
             out.push_back({"calendar", GroupRole::OverlayClear, TargetProp::Background});
         }
         // Quick Settings (Win+A) + Media card (ShellHost.exe on 24H2+/26H2)
         else if (n == "ControlCenterRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
-            // Actual visible acrylic surface is on Border#RootGridBorder inside ControlCenterView.
             out.push_back({"quick_settings", GroupRole::OverlayClear, TargetProp::Background});
-        } else if (n == "RootGridBorder" && EndsWith(t, "Border") &&
-                   HasAncestor(nodes, info.parent, "ControlCenterView", {}, 5)) {
+        } else if (n == "RootGridBorder" && EndsWith(t, "Border")) {
+            // Unique to ControlCenterView in ShellHost.exe / ShellExperienceHost.exe
+            if (proc == "shellhost.exe" ||
+                HasAncestorEither(nodes, info.parent, liveObj, "ControlCenterView", {}, 6)) {
+                out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
+            }
+        } else if (n == "MediaTransportControlsRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
             out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
-        } else if (n == "MediaTransportControlsRegion" && (EndsWith(t, "Grid") || EndsWith(t, "Border")) &&
-                   HasAncestor(nodes, info.parent, "MediaTransportControls", {}, 4)) {
-            out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
-        } else if (EndsWith(t, "Border") &&
-                   (n == "Background" || n == "BackgroundBorder" || n == "AcrylicBorder" || n == "PageBackground") &&
-                   (HasAncestor(nodes, info.parent, "ControlCenter", {}, 10) ||
-                    HasAncestor(nodes, info.parent, "QuickSettings", {}, 10))) {
-            out.push_back({"quick_settings", GroupRole::Main, TargetProp::Background});
-        } else if (n == "ContentBorder" && EndsWith(t, "Border") &&
-                   HasAncestor(nodes, info.parent, "ControlCenter", {}, 10)) {
-            out.push_back({"quick_settings", GroupRole::OverlayClear, TargetProp::Background});
         }
         return out;
     }
@@ -517,12 +541,12 @@ static std::vector<Match> Classify(
     if (proc == "explorer.exe") {
         // Taskbar background & top line (strictly inside TaskbarFrame, skip HoverFlyout previews)
         if (n == "BackgroundFill" && EndsWith(t, "Rectangle") &&
-            HasAncestor(nodes, info.parent, "Taskbar.TaskbarBackground", {}, 4) &&
-            HasAncestor(nodes, info.parent, "Taskbar.TaskbarFrame", {}, 8)) {
+            HasAncestorEither(nodes, info.parent, liveObj, "Taskbar.TaskbarBackground", {}, 4) &&
+            HasAncestorEither(nodes, info.parent, liveObj, "Taskbar.TaskbarFrame", {}, 8)) {
             out.push_back({"taskbar", GroupRole::Main, TargetProp::Fill});
         } else if (n == "BackgroundStroke" && EndsWith(t, "Rectangle") &&
-                   HasAncestor(nodes, info.parent, "Taskbar.TaskbarBackground", {}, 4) &&
-                   HasAncestor(nodes, info.parent, "Taskbar.TaskbarFrame", {}, 8)) {
+                   HasAncestorEither(nodes, info.parent, liveObj, "Taskbar.TaskbarBackground", {}, 4) &&
+                   HasAncestorEither(nodes, info.parent, liveObj, "Taskbar.TaskbarFrame", {}, 8)) {
             out.push_back({"taskbar", GroupRole::StrokeLine, TargetProp::Fill});
         }
         // Hidden tray icons overflow (#6)
@@ -533,22 +557,21 @@ static std::vector<Match> Classify(
         else if (n == "OverlayPanel" && EndsWith(t, "Grid")) {
             out.push_back({"input_switcher", GroupRole::OverlayClear, TargetProp::Background});
         } else if (EndsWith(t, "Grid") && n.empty() &&
-                   HasAncestor(nodes, info.parent, "ContentPresenter", {}, 2) &&
-                   HasAncestor(nodes, info.parent, "InputSwitcher", {}, 6)) {
+                   HasAncestorEither(nodes, info.parent, liveObj, "ContentPresenter", {}, 2) &&
+                   HasAncestorEither(nodes, info.parent, liveObj, "InputSwitcher", {}, 6)) {
             out.push_back({"input_switcher", GroupRole::Main, TargetProp::Background});
         }
         // CommandBarFlyout (modern desktop / explorer context menu #10 if hosted in Windows.UI.Xaml)
         else if (EndsWith(t, "Border") &&
-                 (HasAncestor(nodes, info.parent, "CommandBarFlyoutCommandBar", {}, 5) ||
-                  HasAncestor(nodes, info.parent, "CommandBarOverflowPresenter", {}, 4))) {
+                 (HasAncestorEither(nodes, info.parent, liveObj, "CommandBarFlyoutCommandBar", {}, 5) ||
+                  HasAncestorEither(nodes, info.parent, liveObj, "CommandBarOverflowPresenter", {}, 4))) {
             if (n == "LayoutRoot" || n == "BackgroundBorder" || n == "ContentBorder" || n.empty()) {
                 out.push_back({"desktop_menu", GroupRole::Main, TargetProp::Background});
             }
         }
         // MenuFlyoutPresenter inner Border (#7 taskbar menu, #8 Win+X menu, submenus)
-        // Resolved dynamically to taskbar_menu / start_menu_ctx based on active config & cursor.
         else if (EndsWith(t, "Border") &&
-                 HasAncestor(nodes, info.parent, "MenuFlyoutPresenter", {}, 2)) {
+                 HasAncestorEither(nodes, info.parent, liveObj, "MenuFlyoutPresenter", {}, 2)) {
             out.push_back({"menu_flyout_auto", GroupRole::Main, TargetProp::Background});
         }
     }
@@ -598,8 +621,19 @@ static xaml::DependencyProperty GetTargetProperty(xaml::FrameworkElement const& 
     return nullptr;
 }
 
-static media::Brush MakeBrush(xaml::FrameworkElement const& fe, StyleSpec const& st) {
+static media::Brush MakeBrush(xaml::FrameworkElement const& fe, std::string const& group, StyleSpec const& st) {
     wui::Color col = st.color();
+    // On Shell_TrayWnd, HostBackdrop returns black inside Rectangle#BackgroundFill;
+    // engine.rs drives WCA blur/acrylic on the HWND while XAML provides the tint layer.
+    if (group == "taskbar") {
+        switch (st.mode) {
+            case 1: return media::SolidColorBrush(wui::Color{255, col.R, col.G, col.B});
+            case 2:
+            case 3:
+            case 4: return media::SolidColorBrush(col);
+            default: return nullptr;
+        }
+    }
     switch (st.mode) {
         case 1: // opaque
             return media::SolidColorBrush(wui::Color{255, col.R, col.G, col.B});
@@ -615,23 +649,19 @@ static media::Brush MakeBrush(xaml::FrameworkElement const& fe, StyleSpec const&
                 ac.BackgroundSource(media::AcrylicBackgroundSource::HostBackdrop);
                 ac.TintColor(wui::Color{255, col.R, col.G, col.B});
                 ac.TintOpacity(col.A / 255.0);
-                ac.FallbackColor(wui::Color{255, col.R, col.G, col.B});
+                ac.TintLuminosityOpacity(col.A / 255.0);
+                ac.FallbackColor(col);
                 return ac;
             }
-        case 4: // acrylic (HostBackdrop composition blur preserves translucency when unfocused)
-            try {
-                auto visual = hosting::ElementCompositionPreview::GetElementVisual(fe);
-                auto compositor = visual.Compositor();
-                // Acrylic uses standard frosted blur radius (~30 DIP) + tint.
-                return winrt::make<fx::BackdropBlurBrush>(compositor, col, 28.f);
-            } catch (...) {
-                media::AcrylicBrush ac;
-                ac.BackgroundSource(media::AcrylicBackgroundSource::HostBackdrop);
-                ac.TintColor(wui::Color{255, col.R, col.G, col.B});
-                ac.TintOpacity(col.A / 255.0);
-                ac.FallbackColor(wui::Color{255, col.R, col.G, col.B});
-                return ac;
-            }
+        case 4: { // acrylic — native XAML AcrylicBrush for rounded shell flyouts
+            media::AcrylicBrush ac;
+            ac.BackgroundSource(media::AcrylicBackgroundSource::HostBackdrop);
+            ac.TintColor(wui::Color{255, col.R, col.G, col.B});
+            ac.TintOpacity(col.A / 255.0);
+            ac.TintLuminosityOpacity(col.A / 255.0);
+            ac.FallbackColor(col);
+            return ac;
+        }
         default:
             return nullptr;
     }
@@ -671,7 +701,7 @@ static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec
             fe.SetValue(dp, media::SolidColorBrush(wui::Color{0, 0, 0, 0}));
             entry->appliedNonNormal = true;
         } else {
-            auto brush = MakeBrush(fe, st);
+            auto brush = MakeBrush(fe, entry->group, st);
             if (brush) {
                 fe.SetValue(dp, brush);
                 entry->appliedNonNormal = true;
@@ -1006,20 +1036,31 @@ public:
                 info.name = Narrow(el.Name);
 
                 std::vector<Match> matches;
+                wf::IInspectable liveInsp{nullptr};
+                xaml::FrameworkElement liveFe{nullptr};
                 {
                     std::lock_guard lock(mu_);
                     nodes_[el.Handle] = info;
-                    matches = Classify(proc_, nodes_, el.Handle, nodes_[el.Handle]);
+                }
+                if (diag_) {
+                    IInspectable* raw = nullptr;
+                    if (SUCCEEDED(diag_->GetIInspectableFromHandle(el.Handle, &raw)) && raw) {
+                        winrt::attach_abi(liveInsp, raw);
+                        liveFe = liveInsp.try_as<xaml::FrameworkElement>();
+                    }
+                }
+                auto liveDo = liveFe ? liveFe.try_as<xaml::DependencyObject>() : xaml::DependencyObject{nullptr};
+                {
+                    std::lock_guard lock(mu_);
+                    matches = Classify(proc_, nodes_, el.Handle, nodes_[el.Handle], liveDo ? &liveDo : nullptr);
                 }
                 if (IsInterestingForDump(info, !matches.empty())) {
                     AddDump(el.Handle, info, !matches.empty(), matches.empty() ? "" : matches[0].group);
                 }
-                if (!matches.empty() && diag_) {
-                    IInspectable* raw = nullptr;
-                    if (SUCCEEDED(diag_->GetIInspectableFromHandle(el.Handle, &raw)) && raw) {
-                        wf::IInspectable insp{nullptr};
-                        winrt::attach_abi(insp, raw);
-                        if (auto fe = insp.try_as<xaml::FrameworkElement>()) {
+                if (!matches.empty() && liveFe) {
+                    auto fe = liveFe;
+                    {
+                        {
                             auto& m = matches[0];
                             std::string group = m.group;
                             if (group == "menu_flyout_auto") {

@@ -19,6 +19,26 @@ unsafe extern "C" {
     fn xaml_styler_pipe_accept(pipe: HANDLE, timeout_ms: u32) -> i32;
     fn xaml_styler_pipe_read(pipe: HANDLE, buf: *mut u8, cap: u32, timeout_ms: u32) -> i32;
     fn xaml_styler_pipe_write(pipe: HANDLE, buf: *const u8, len: u32, timeout_ms: u32) -> i32;
+    fn taskbar_set_wca(hwnd: HWND, state: i32, flags: i32, color: u32) -> i32;
+}
+
+fn apply_taskbar_wca(bars: &[(HWND, Style)], force_clear: bool) {
+    for &(hwnd, st) in bars {
+        let (state, flags, color) = if force_clear {
+            (0, 0, 0)
+        } else {
+            match st.mode {
+                // blur (3) & acrylic (4): let WCA blur the wallpaper behind transparent BackgroundFill.
+                // Alpha 0 in WCA acrylic disables blur on Win11, so pass 0x01000000 while XAML tints.
+                3 => (3, 0, 0),
+                4 => (4, 2, 0x0100_0000),
+                _ => (0, 0, 0),
+            }
+        };
+        unsafe {
+            taskbar_set_wca(hwnd, state, flags, color);
+        }
+    }
 }
 
 pub(super) const MENUS: [(&str, &str, &str, &str); 10] = [
@@ -501,6 +521,7 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
     let mut last_status = String::new();
     let mut stamp = None;
     let mut settings = Value::Null;
+    let mut last_wca: Vec<(HWND, i32)> = Vec::new();
 
     loop {
         let modified = fs::metadata(&config).and_then(|m| m.modified()).ok();
@@ -524,6 +545,24 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             for h in &mut hosts {
                 h.restore();
             }
+            if !last_wca.is_empty() {
+                let clear: Vec<_> = last_wca
+                    .iter()
+                    .map(|&(hwnd, _)| {
+                        (
+                            hwnd,
+                            Style {
+                                mode: 0,
+                                tint: 0,
+                                radius: 0.,
+                                line: false,
+                            },
+                        )
+                    })
+                    .collect();
+                apply_taskbar_wca(&clear, true);
+                last_wca.clear();
+            }
             msg.to_owned()
         } else {
             let bridge = unsafe {
@@ -536,6 +575,11 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
             };
             let explorer_ready = !bridge.is_null();
             let bars = state::bars(&settings);
+            let wca_key: Vec<(HWND, i32)> = bars.iter().map(|&(h, s)| (h, s.mode)).collect();
+            if wca_key != last_wca {
+                apply_taskbar_wca(&bars, false);
+                last_wca = wca_key;
+            }
             let tb_style = bars
                 .first()
                 .map(|&(_, s)| s)
@@ -585,6 +629,23 @@ pub(super) fn run_engine(rx: mpsc::Receiver<()>) {
         }
     }
 
+    if !last_wca.is_empty() {
+        let clear: Vec<_> = last_wca
+            .iter()
+            .map(|&(hwnd, _)| {
+                (
+                    hwnd,
+                    Style {
+                        mode: 0,
+                        tint: 0,
+                        radius: 0.,
+                        line: false,
+                    },
+                )
+            })
+            .collect();
+        apply_taskbar_wca(&clear, true);
+    }
     for h in &mut hosts {
         h.drop_pipe(true);
     }
