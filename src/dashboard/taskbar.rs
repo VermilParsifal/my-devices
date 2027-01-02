@@ -380,6 +380,35 @@ fn imports_rgba_and_all_appearances() {
     assert_eq!(Style::read(&v[STATES[1].0]), Style::read(&v[STATES[2].0]));
 }
 
+const ALL: usize = STATES.len();
+
+// Only style fields belong to the common editor. Preserve per-state filters and peek.
+fn apply_all(config: &mut Value, style: &Value) {
+    for (i, (k, _)) in STATES.iter().enumerate() {
+        for field in ["accent", "color", "blur_radius", "show_line"] {
+            if let Some(v) = style.get(field) {
+                config[*k][field] = v.clone();
+            }
+        }
+        if i > 0 {
+            config[*k]["enabled"] = true.into();
+        }
+    }
+}
+#[test]
+fn shared_style_preserves_rules_and_exclusions() {
+    let mut c = defaults();
+    c[STATES[1].0]["rules"] = json!({"process_name":{"game.exe":{"accent":"clear"}}});
+    let before = c.clone();
+    let v = json!({"accent":"blur","color":"#12345678","blur_radius":17,"show_line":true});
+    apply_all(&mut c, &v);
+    for (i, (k, _)) in STATES.iter().enumerate() {
+        assert_eq!(Style::read(&c[*k]), Style::read(&v));
+        assert_eq!(c[*k]["rules"], before[*k]["rules"]);
+        assert_eq!(c[*k]["show_peek"], before[*k]["show_peek"]);
+        assert_eq!(c[*k]["enabled"] == true, i != 0);
+    }
+}
 pub(super) struct Editor {
     value: Value,
     tab: usize,
@@ -456,21 +485,32 @@ impl Editor {
                     self.tab = i
                 }
             }
+            if ui.selectable_label(self.tab == ALL, "Все").clicked() {
+                self.tab = ALL;
+            }
         });
         ui.separator();
-        let v = &mut self.value[STATES[self.tab].0];
-        let mut on = self.tab == 0 || v["enabled"] == true;
-        if self.tab != 0 && ui.checkbox(&mut on, "Применять отдельный стиль").changed()
+        let all = self.tab == ALL;
+        let key = STATES.get(self.tab).unwrap_or(&STATES[0]).0;
+        let mut draft = self.value[key].clone();
+        let v = &mut draft;
+        let mut on = all || self.tab == 0 || v["enabled"] == true;
+        if all {
+            ui.small("За основу взят рабочий стол. Изменение стиля включит его во всех семи состояниях панели, включая энергосбережение.");
+        }
+        if !all && self.tab != 0 && ui.checkbox(&mut on, "Применять отдельный стиль").changed()
         {
+            self.value[key]["enabled"] = on.into();
             v["enabled"] = on.into();
             changed = true
         }
+        let mut style_changed = false;
         ui.add_enabled_ui(on, |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (id, label) in MODES {
                     if ui.selectable_label(v["accent"] == id, label).clicked() {
                         v["accent"] = id.into();
-                        changed = true
+                        style_changed = true
                     }
                 }
             });
@@ -488,7 +528,7 @@ impl Editor {
                     if color || alpha {
                         rgba[..3].copy_from_slice(&rgb);
                         v["color"] = format!("#{:08X}", u32::from_be_bytes(rgba)).into();
-                        changed = true
+                        style_changed = true
                     }
                 }
                 if style.mode == 3 {
@@ -498,16 +538,24 @@ impl Editor {
                         .changed()
                     {
                         v["blur_radius"] = radius.into();
-                        changed = true
+                        style_changed = true
                     }
                 }
                 let mut line = style.line;
                 if ui.checkbox(&mut line, "Верхняя линия").changed() {
                     v["show_line"] = line.into();
-                    changed = true
+                    style_changed = true
                 }
             });
         });
+        if style_changed {
+            if all {
+                apply_all(&mut self.value, &draft)
+            } else {
+                self.value[key] = draft;
+            }
+            changed = true;
+        }
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             if ui.button("Вернуть исходные стили").clicked() {

@@ -155,12 +155,7 @@ unsafe extern "system" fn visit(h: HWND, data: isize) -> i32 {
         let focused = h == GetForegroundWindow();
         let shell = class == "Windows.UI.Core.CoreWindow" || focused;
         let mut exe = if shell { process(h) } else { String::new() };
-        if exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe") {
-            state.start = true;
-            return 1;
-        }
-        if exe.eq_ignore_ascii_case("SearchHost.exe") || exe.eq_ignore_ascii_case("SearchApp.exe") {
-            state.search = true;
+        if shell && state.note_host(&exe) {
             return 1;
         }
         let flags = GetWindowLongW(h, GWL_EXSTYLE) as u32;
@@ -212,6 +207,75 @@ unsafe extern "system" fn visit(h: HWND, data: isize) -> i32 {
         1
     }
 }
+// EnumWindows covers desktop windows only. On Windows 11 SearchHost can
+// own the foreground while Start is open, so check both visible CoreWindows.
+fn scan_shell(scan: &mut Scan<'_>) {
+    unsafe {
+        let mut h = null_mut();
+        for _ in 0..128 {
+            let next = FindWindowExW(null_mut(), h, w!("Windows.UI.Core.CoreWindow"), null());
+            if next.is_null() || next == h {
+                break;
+            }
+            h = next;
+            if IsWindowVisible(h) == 0 || IsIconic(h) != 0 || taskbar_cloaked(h) != 0 {
+                continue;
+            }
+            let mon = monitor(h);
+            if let Some((_, _, state)) = scan.bars.iter_mut().find(|(_, m, _)| *m == mon) {
+                state.note_host(&process(h));
+            }
+        }
+    }
+}
+impl State {
+    fn note_host(&mut self, exe: &str) -> bool {
+        if exe.eq_ignore_ascii_case("StartMenuExperienceHost.exe") {
+            self.start = true;
+        } else if exe.eq_ignore_ascii_case("SearchHost.exe")
+            || exe.eq_ignore_ascii_case("SearchApp.exe")
+        {
+            self.search = true;
+        } else {
+            return false;
+        }
+        true
+    }
+}
+fn required_scans(config: &Value) -> (bool, bool) {
+    let desktop = Style::read(&config[STATES[0].0]);
+    let enabled = |i: usize| config[STATES[i].0]["enabled"] == true;
+    let different = |i: usize| enabled(i) && Style::read(&config[STATES[i].0]) != desktop;
+    let rules = [1, 2].into_iter().any(|i| {
+        enabled(i)
+            && config[STATES[i].0]["rules"].as_object().is_some_and(|m| {
+                m.values()
+                    .any(|v| v.as_object().is_some_and(|r| !r.is_empty()))
+            })
+    });
+    let apps = rules || different(1) || different(2);
+    let shell = different(3) || different(4) || (apps && (enabled(3) || enabled(4)));
+    (apps || different(5) || (enabled(5) && shell), shell)
+}
+
+#[test]
+fn shell_and_desktop_costs() {
+    let mut config = defaults();
+    assert_eq!(required_scans(&config), (false, false));
+    config[STATES[4].0]["accent"] = "clear".into();
+    config[STATES[5].0]["enabled"] = false.into();
+    assert_eq!(required_scans(&config), (false, true));
+    let mut state = State::default();
+    assert!(!state.note_host("other.exe"));
+    assert!(state.note_host("SEARCHHOST.exe"));
+    assert_eq!(state.pick(&config)["accent"], "clear");
+    assert!(state.note_host("StartMenuExperienceHost.exe"));
+    assert_eq!(state.pick(&config)["accent"], "acrylic");
+    config[STATES[4].0]["accent"] = "acrylic".into();
+    config[STATES[1].0]["accent"] = "blur".into();
+    assert_eq!(required_scans(&config), (true, true));
+}
+
 pub(super) fn bars(config: &Value) -> Vec<(HWND, Style)> {
     unsafe {
         let mut scan = Scan {
@@ -236,19 +300,12 @@ pub(super) fn bars(config: &Value) -> Vec<(HWND, Style)> {
                 break;
             }
         }
-        // No need to enumerate application windows for a uniform appearance.
-        let desktop = Style::read(&config[STATES[0].0]);
-        if STATES[1..6]
-            .iter()
-            .any(|(k, _)| config[*k]["enabled"] == true && Style::read(&config[*k]) != desktop)
-            || [1, 2].iter().any(|&i| {
-                config[STATES[i].0]["rules"].as_object().is_some_and(|m| {
-                    m.values()
-                        .any(|v| v.as_object().is_some_and(|r| !r.is_empty()))
-                })
-            })
-        {
+        let (apps, shell) = required_scans(config);
+        if apps {
             EnumWindows(Some(visit), (&raw mut scan) as isize);
+        }
+        if shell {
+            scan_shell(&mut scan);
         }
         let saver = config[STATES[6].0]["enabled"] == true && taskbar_saving() != 0;
         scan.bars
