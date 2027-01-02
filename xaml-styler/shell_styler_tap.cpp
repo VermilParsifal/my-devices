@@ -370,6 +370,9 @@ struct SavedElement {
     TargetProp prop = TargetProp::Background;
     wf::IInspectable installed{nullptr};
     bool hasOriginal = false;
+    bool borderHidden = false;
+    bool borderUnset = false;
+    wf::IInspectable originalBorder{nullptr};
     bool originalUnset = false;
     wf::IInspectable originalValue{nullptr};
     std::atomic_bool appliedNonNormal{false};
@@ -513,6 +516,12 @@ static std::vector<Match> Classify(
     }
 
     if (proc == "shellexperiencehost.exe" || proc == "shellhost.exe") {
+        // Taskbar flyouts can also belong to the control/notification host.
+        if (EndsWith(t, "Border") && (n.empty() || n == "LayoutRoot" || n == "BackgroundBorder") &&
+            HasAncestorEither(nodes, info.parent, liveObj, "MenuFlyoutPresenter", {}, 2)) {
+            out.push_back({"taskbar_menu", GroupRole::Main, TargetProp::Background});
+            return out;
+        }
         // Notification Center (Win+N) & floating toasts
         if (n == "NotificationCenterGrid" && (EndsWith(t, "Grid") || EndsWith(t, "Border"))) {
             out.push_back({"notifications", GroupRole::Main, TargetProp::Background});
@@ -689,6 +698,33 @@ static media::Brush MakeBrush(xaml::FrameworkElement const& fe, std::string cons
     }
 }
 
+// Change only the outer stroke. Keeping thickness preserves layout and hit targets.
+static void SetMenuBorder(xaml::FrameworkElement const& fe, SavedElement& e, bool hide) {
+    if (e.group == "taskbar" || (!hide && !e.borderHidden)) return;
+    if (e.role != GroupRole::Main && e.name != "AcrylicOverlay" &&
+        e.name != "OverlayPanel" && e.name != "OverflowRootGrid" &&
+        e.name != "LayerBorder" && e.name != "AccentLayerBorder") return;
+    try {
+        xaml::DependencyProperty prop{nullptr};
+        if (fe.try_as<controls::Border>()) prop = controls::Border::BorderBrushProperty();
+        else if (fe.try_as<controls::Grid>()) prop = controls::Grid::BorderBrushProperty();
+        if (!prop) return;
+        if (hide) {
+            if (!e.borderHidden) {
+                auto original = fe.ReadLocalValue(prop);
+                e.borderUnset = original == xaml::DependencyProperty::UnsetValue();
+                e.originalBorder = e.borderUnset ? nullptr : original;
+            }
+            fe.SetValue(prop, media::SolidColorBrush(wui::Color{0,0,0,0}));
+        } else {
+            if (e.borderUnset) fe.ClearValue(prop);
+            else fe.SetValue(prop, e.originalBorder);
+            e.originalBorder = nullptr;
+        }
+        e.borderHidden = hide;
+    } catch (...) {}
+}
+
 static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec const& st) {
     if (!entry) return;
     auto fe = entry->ref.get();
@@ -731,6 +767,7 @@ static void ApplyToElement(std::shared_ptr<SavedElement> const& entry, StyleSpec
                 entry->appliedNonNormal = true;
             }
         }
+        SetMenuBorder(fe, *entry, !restore && !st.line);
         entry->installed = entry->appliedNonNormal ? fe.GetValue(dp) : nullptr;
         entry->lastStyle = st;
     } catch (...) {}
@@ -1076,6 +1113,9 @@ public:
                         info.name == "ContentBorder" || info.name == "Border")) ||
                      (EndsWith(info.type, "Grid") && (info.name.empty() || info.name == "OverlayPanel" || info.name == "OverflowRootGrid")) ||
                      info.name == "FlatContent" || info.name == "BackgroundFill" || info.name == "BackgroundStroke")) ||
+                    ((proc_ == "shellhost.exe" || proc_ == "shellexperiencehost.exe") &&
+                     EndsWith(info.type, "Border") && (info.name.empty() || info.name == "LayoutRoot" ||
+                     info.name == "BackgroundBorder")) ||
                     info.name == "MainGrid" || info.name == "RevealGrid" || info.name == "FocusGrid" ||
                     info.name == "BackgroundLayer" || info.name == "RootGridBorder";
                 if (diag_ && (!matches.empty() || needsParent)) {
@@ -1101,22 +1141,23 @@ public:
                             auto& m = matches[0];
                             std::string group = m.group;
                             if (group == "menu_flyout_auto") {
-                                StyleSpec ctxSt = CurrentStyle("start_menu_ctx");
-                                StyleSpec tbSt = CurrentStyle("taskbar_menu");
-                                if (ctxSt.mode != 0 && tbSt.mode == 0) {
-                                    group = "start_menu_ctx";
-                                } else if (tbSt.mode != 0 && ctxSt.mode == 0) {
-                                    group = "taskbar_menu";
-                                } else {
-                                    POINT pt{};
-                                    GetCursorPos(&pt);
-                                    HWND hit = WindowFromPoint(pt);
-                                    wchar_t cls[64]{};
-                                    if (hit) GetClassNameW(hit, cls, 64);
-                                    bool on_bar = wcscmp(cls, L"Shell_TrayWnd") == 0 ||
-                                                  wcscmp(cls, L"Shell_SecondaryTrayWnd") == 0;
-                                    group = on_bar ? "taskbar_menu" : "start_menu_ctx";
+                                POINT pt{};
+                                GetCursorPos(&pt);
+                                RECT bar{};
+                                HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
+                                // The hit window often belongs to a child XAML island or
+                                // the newly opened popup, not Shell_TrayWnd itself.
+                                bool onBar = tray && GetWindowRect(tray, &bar) && PtInRect(&bar, pt);
+                                if (!onBar) {
+                                    HWND other = nullptr;
+                                    while ((other = FindWindowExW(nullptr, other, L"Shell_SecondaryTrayWnd", nullptr))) {
+                                        if (GetWindowRect(other, &bar) && PtInRect(&bar, pt)) {
+                                            onBar = true;
+                                            break;
+                                        }
+                                    }
                                 }
+                                group = onBar ? "taskbar_menu" : "start_menu_ctx";
                             }
                             if (IsBackgroundSupported(fe, m.prop)) {
                                 auto entry = std::make_shared<SavedElement>();

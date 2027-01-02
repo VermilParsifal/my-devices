@@ -71,7 +71,7 @@ pub(super) const MENUS: [(&str, &str, &str, &str); 10] = [
     (
         "taskbar_menu",
         "Меню панели",
-        "ПКМ по панели задач",
+        "ПКМ по панели, звуку, сети и часам",
         "explorer.exe",
     ),
     ("start_menu_ctx", "Меню «Пуска»", "Win + X", "explorer.exe"),
@@ -116,12 +116,12 @@ const HOSTS: [HostDef; 5] = [
     HostDef {
         exe: "ShellExperienceHost.exe",
         label: "Уведомления/Календарь",
-        groups: &["notifications", "calendar", "quick_settings"],
+        groups: &["notifications", "calendar", "quick_settings", "taskbar_menu"],
     },
     HostDef {
         exe: "ShellHost.exe",
         label: "Быстрые настройки",
-        groups: &["quick_settings", "notifications", "calendar"],
+        groups: &["quick_settings", "notifications", "calendar", "taskbar_menu"],
     },
 ];
 
@@ -514,7 +514,7 @@ pub(super) fn menu_style(config: &Value, id: &str) -> Style {
             line: false,
         };
     }
-    Style::read(v)
+    Style { line: v["show_border"] != false, ..Style::read(v) }
 }
 
 pub(super) fn run_engine(rx: mpsc::Receiver<()>) {

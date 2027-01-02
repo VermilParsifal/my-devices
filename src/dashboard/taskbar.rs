@@ -209,6 +209,26 @@ fn clear_opaque_alpha_for_mode(v: &mut Value, mode_id: &str) {
     }
 }
 
+fn set_menu_borders(config: &mut Value, visible: bool) {
+    for (id, _, _, _) in engine::MENUS {
+        ensure_menu_entry(config, id);
+        config["shell_menus"][id]["show_border"] = visible.into();
+    }
+}
+
+#[test]
+fn independent_menu_borders_survive_shared_color_changes() {
+    let mut config = defaults();
+    set_menu_borders(&mut config, false);
+    config["shell_menus"]["start"]["show_border"] = true.into();
+    apply_all(&mut config, &json!({"accent":"acrylic","show_line":true}));
+    assert!(engine::menu_style(&config, "start").line);
+    assert!(!engine::menu_style(&config, "taskbar_menu").line);
+    assert!(Style::read(&config["desktop_appearance"]).line);
+    set_menu_borders(&mut config, true);
+    assert!(engine::menu_style(&config, "taskbar_menu").line);
+}
+
 fn ensure_menu_entry(config: &mut Value, id: &str) {
     if !config["shell_menus"].is_object() {
         config["shell_menus"] = json!({});
@@ -429,6 +449,24 @@ impl Editor {
             self.value[key]["enabled"] = on.into();
             v["enabled"] = on.into();
             changed = true
+        }
+        if all {
+            let count = engine::MENUS.iter().filter(|(id, _, _, _)|
+                self.value["shell_menus"][*id]["show_border"] != false).count();
+            let mut visible = count > 0;
+            if ui.add(egui::Checkbox::new(&mut visible, "Рамки меню")
+                .indeterminate(count > 0 && count < engine::MENUS.len())).changed() {
+                set_menu_borders(&mut self.value, visible);
+                changed = true;
+            }
+        } else if let Some((id, _, _, _)) = menu_meta {
+            let mut visible = v["show_border"] != false;
+            if ui.add_enabled(on, egui::Checkbox::new(&mut visible, "Внешняя рамка")).changed() {
+                ensure_menu_entry(&mut self.value, id);
+                self.value["shell_menus"][id]["show_border"] = visible.into();
+                v["show_border"] = visible.into();
+                changed = true;
+            }
         }
         let mut style_changed = false;
         ui.add_enabled_ui(on, |ui| {
