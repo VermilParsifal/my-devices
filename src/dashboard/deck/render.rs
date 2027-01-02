@@ -100,6 +100,22 @@ pub(super) fn display_on(
     continuous: bool,
     base: Option<RgbImage>,
 ) -> RgbImage {
+    if matches!(k.action.as_str(), "cursor_center" | "cursor_tv") {
+        let mut face = k.clone();
+        face.image = if k.action == "cursor_center" {
+            "cursor-center"
+        } else {
+            "tv-lock"
+        }
+        .into();
+        face.action.clear();
+        face.icon_color = match value {
+            "locked" => Some([255, 35, 46]),
+            "free" => Some([36, 255, 113]),
+            _ => k.icon_color,
+        };
+        return display_on(book, &face, "", continuous, base);
+    }
     if audio_picker::handles(&k.action) {
         let mut face = k.clone();
         face.action.clear();
@@ -143,7 +159,7 @@ pub(super) fn display_on(
     let caption = |img: &mut RgbImage, label: &str, top, bottom, size| {
         caption(img, label, top, bottom, size, ink)
     };
-    let source = if audio_picker::custom(&k.image)
+    let source = if glyphs::custom(&k.image)
         || k.image.starts_with("tabler:")
         || k.image.starts_with("clear:")
         || book

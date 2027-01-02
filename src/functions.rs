@@ -1,5 +1,6 @@
 //! Actions shared by device bindings. No dependency on a specific HID transport.
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+pub mod cursor;
 mod discord;
 pub use discord::Mixer;
 

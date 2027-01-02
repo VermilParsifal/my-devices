@@ -332,6 +332,8 @@ impl Runtime {
         let mut alive = Instant::now();
         let mut tick = Instant::now();
         let mut picker = audio_picker::Picker::default();
+        let mut tv_lock = crate::functions::cursor::TvLock::default();
+        let mut check_barrier = Instant::now();
         let mut pending = None;
         let mut hold: Option<actions::Hold> = None;
         let mut input = SessionInput::default();
@@ -379,6 +381,7 @@ impl Runtime {
             let epoch = session::generation();
             let locked = session::locked(epoch);
             if input.transition(epoch) {
+                tv_lock = Default::default();
                 // Release push-to-talk and discard any unfinished visual work.
                 hold = None;
                 buttons.clear();
@@ -399,6 +402,18 @@ impl Runtime {
             }
             self.out.lock().unwrap().holding = hold.as_ref().map(|v| v.index);
             if dirty {
+                if self.test
+                    || !self
+                        .book
+                        .as_ref()
+                        .unwrap()
+                        .pages
+                        .values()
+                        .flatten()
+                        .any(|k| k.action == "cursor_tv")
+                {
+                    tv_lock = Default::default();
+                }
                 picker = Default::default();
             }
             let source = self.book.as_deref().unwrap();
@@ -420,7 +435,12 @@ impl Runtime {
                 let animated = !test && book.animated(self.pos);
                 let current = book.frames(self.pos);
                 let ready = buttons.is_empty() && strip.next().is_none();
-                if picker.expire(Instant::now()) {
+                if check_barrier.elapsed() >= Duration::from_secs(1) {
+                    tv_lock.check_layout();
+                    check_barrier = Instant::now();
+                }
+                let expired = tv_lock.expire(Instant::now());
+                if picker.expire(Instant::now()) || expired {
                     tick = Instant::now() - Duration::from_secs(1);
                 }
                 let sample = dirty || tick.elapsed() >= Duration::from_secs(1);
@@ -545,7 +565,12 @@ impl Runtime {
                         let dynamic = stats::dynamic(&k.action)
                             || matches!(
                                 k.action.as_str(),
-                                "output_apply" | "toggle" | "mute" | "ptt" | "soundpadrecordptt"
+                                "cursor_tv"
+                                    | "output_apply"
+                                    | "toggle"
+                                    | "mute"
+                                    | "ptt"
+                                    | "soundpadrecordptt"
                             )
                             || k.options.hold;
                         if !sample {
@@ -553,6 +578,8 @@ impl Runtime {
                         } else if !test && dynamic {
                             values[i] = if hold.as_ref().is_some_and(|v| v.index == i) {
                                 "СТОП".into()
+                            } else if k.action == "cursor_tv" {
+                                tv_lock.feedback().into()
                             } else if k.action == "output_apply" {
                                 picker.face(
                                     outputs
@@ -823,6 +850,16 @@ impl Runtime {
                     status.pos = pos;
                     status.navigation += 1;
                     dirty = true;
+                } else if matches!(k.action.as_str(), "cursor_center" | "cursor_tv") {
+                    let result = if k.action == "cursor_center" {
+                        crate::functions::cursor::center()
+                    } else {
+                        tv_lock.toggle()
+                    };
+                    if let Err(e) = result {
+                        self.out.lock().unwrap().notice = e.into();
+                    }
+                    tick = Instant::now() - Duration::from_secs(1);
                 } else if audio_picker::handles(&k.action) {
                     if let Err(e) = picker.press(&k.action) {
                         self.out.lock().unwrap().notice = e;

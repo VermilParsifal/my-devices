@@ -155,67 +155,6 @@ impl Picker {
     }
 }
 
-const ICONS: [&str; 5] = [
-    "wave-left",
-    "wave-right",
-    "buds-left",
-    "buds-right",
-    "buds-pair",
-];
-pub fn custom(id: &str) -> bool {
-    ICONS.contains(&id)
-}
-
-fn shape(id: &str, x: f32, y: f32) -> bool {
-    if id.starts_with("wave-") {
-        let x = if id == "wave-right" { 85. - x } else { x };
-        let dy = (y - 42.5).abs();
-        return ((x - 12. - dy).abs() < 3. && dy < 14.)
-            || [8., 16., 25., 13., 6.]
-                .iter()
-                .enumerate()
-                .any(|(i, h)| (x - 35. - i as f32 * 9.).hypot((dy - h).max(0.)) < 2.35);
-    }
-    let bud = |cx: f32, right: bool, scale: f32| {
-        let x = (x - cx) / scale * if right { -1. } else { 1. };
-        let y = (y - 32.) / scale;
-        let head = (x / 14.).powi(2) + (y / 13.).powi(2) <= 1.;
-        let grille = ((x - 7.) / 3.).powi(2) + (y / 7.).powi(2) <= 1.;
-        let stem = (x + 8.).hypot(y - y.clamp(0., 26.)) < 5.;
-        (head || stem) && !grille
-    };
-    if id == "buds-pair" {
-        bud(26., false, 1.) || bud(59., true, 1.)
-    } else {
-        bud(42.5, id == "buds-right", 1.23)
-    }
-}
-
-pub fn paint(id: &str, img: &mut image::RgbImage, ink: [u8; 3]) {
-    static MASKS: std::sync::OnceLock<[image::GrayImage; 5]> = std::sync::OnceLock::new();
-    let masks = MASKS.get_or_init(|| {
-        ICONS.map(|name| {
-            let hi = image::GrayImage::from_fn(340, 340, |x, y| {
-                image::Luma([
-                    if shape(name, (x as f32 + 0.5) / 4., (y as f32 + 0.5) / 4.) {
-                        255
-                    } else {
-                        0
-                    },
-                ])
-            });
-            image::imageops::resize(&hi, 85, 85, image::imageops::FilterType::Triangle)
-        })
-    });
-    let mask = &masks[ICONS.iter().position(|v| *v == id).unwrap()];
-    for (p, m) in img.pixels_mut().zip(mask.pixels()) {
-        let a = m[0] as u16;
-        for (v, c) in p.0.iter_mut().zip(ink) {
-            *v = ((*v as u16 * (255 - a) + c as u16 * a) / 255) as u8;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

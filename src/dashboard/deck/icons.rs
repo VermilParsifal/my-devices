@@ -40,8 +40,8 @@ pub(super) fn atlas() -> &'static image::RgbaImage {
     })
 }
 pub fn paint(id: &str, img: &mut image::RgbImage, color: Option<[u8; 3]>) -> bool {
-    if audio_picker::custom(id) {
-        audio_picker::paint(id, img, color.unwrap_or([255; 3]));
+    if glyphs::custom(id) {
+        glyphs::paint(id, img, color.unwrap_or([255; 3]));
         return true;
     }
     let Some(n) = id.strip_prefix("tabler:").and_then(|s| {

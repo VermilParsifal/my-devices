@@ -318,7 +318,7 @@ struct DisplayPath {
     placement: Placement,
 }
 
-fn discover() -> ([Screen; DISPLAY_COUNT], Vec<Placement>) {
+fn display_paths() -> Vec<DisplayPath> {
     let mut paths = Vec::<DisplayPath>::new();
     unsafe {
         EnumDisplayMonitors(
@@ -328,6 +328,22 @@ fn discover() -> ([Screen; DISPLAY_COUNT], Vec<Placement>) {
             (&mut paths as *mut Vec<DisplayPath>) as LPARAM,
         );
     }
+    paths
+}
+
+// Cursor actions need current geometry only, without DDC or brightness reads.
+pub(crate) fn cursor_layout() -> Vec<([i32; 4], bool, bool)> {
+    display_paths()
+        .into_iter()
+        .map(|p| {
+            let tv = p.id.split('\\').nth(1) == Some(MODEL_NAMES[3]);
+            (p.placement.bounds, p.placement.primary, tv)
+        })
+        .collect()
+}
+
+fn discover() -> ([Screen; DISPLAY_COUNT], Vec<Placement>) {
+    let mut paths = display_paths();
     paths.sort_by(|a, b| a.id.cmp(&b.id));
     let mut screens = [(); DISPLAY_COUNT].map(|()| Screen::default());
     for path in &mut paths {

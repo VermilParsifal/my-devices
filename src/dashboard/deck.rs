@@ -13,6 +13,7 @@ mod removal;
 mod sensors;
 mod shadow;
 use edit::Drag;
+mod glyphs;
 mod hid;
 mod icons;
 mod media;

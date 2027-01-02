@@ -88,6 +88,8 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("mic", "Микрофон Fifine"),
     ("mute", "Звук Windows"),
     ("brightness", "Яркость"),
+    ("cursor_center", "Курсор в центр основного экрана"),
+    ("cursor_tv", "Блокировка курсора на ТВ"),
     ("toggle", "Переключить аудиовыход"),
     ("output_prev", "Предыдущий выход"),
     ("output_apply", "Применить аудиовыход"),
@@ -401,6 +403,7 @@ impl Book {
             }
             let plain = k.image.is_empty()
                 && !audio_picker::handles(&k.action)
+                && !matches!(k.action.as_str(),"cursor_center"|"cursor_tv")
                 && !matches!(k.action.as_str(), "toggle" | "mute");
             if let Some(background) = bg.cells.get(&i).filter(|_| !bg.hide_cells) {
                 if plain {
