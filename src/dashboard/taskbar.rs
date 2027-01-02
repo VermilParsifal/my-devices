@@ -1,34 +1,23 @@
 use super::*;
-use std::{
-    ffi::c_void,
-    fs,
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
-    ptr::null_mut,
-};
+use std::{fs, sync::mpsc, thread};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows_sys::{
     Win32::{Foundation::HWND, UI::WindowsAndMessaging::*},
     core::w,
 };
+
+mod engine;
+mod state;
+
+use serde_json::{Value, json};
 type Result<T> = std::result::Result<T, String>;
-const HASH: &str = "ee4051d9e1805dc9b940caa77816423f9cba31a9f9b5ea51db840405d365d19c";
-unsafe extern "C" {
-    fn panel_connect(path: *const u16, service: *mut *mut c_void) -> i32;
-    fn panel_appearance(
-        service: *mut c_void,
-        hwnd: HWND,
-        mode: i32,
-        color: u32,
-        radius: f32,
-        line: i32,
-    ) -> i32;
-    fn panel_disconnect(service: *mut c_void, restore: i32);
-}
+
 fn folder() -> Result<PathBuf> {
     preference_path()
         .map(|p| p.with_file_name("Taskbar"))
         .ok_or("Нет LOCALAPPDATA".into())
 }
+
 fn external() -> bool {
     unsafe {
         use windows_sys::Win32::{
@@ -44,65 +33,7 @@ fn external() -> bool {
             || !FindWindowW(w!("TrayWindow"), w!("TranslucentTB")).is_null()
     }
 }
-struct Service {
-    ptr: *mut c_void,
-    _file: fs::File,
-}
-impl Service {
-    fn connect() -> Result<Self> {
-        if external() {
-            return Err("Закрой TranslucentTB в трее".into());
-        }
-        let path = folder()?.join("ExplorerTAP.dll");
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .share_mode(1)
-            .open(&path)
-            .map_err(|_| "Не найден ExplorerTAP 2026.4")?;
-        if file.metadata().map(|m| m.len()).ok() != Some(575920)
-            || crate::mic_tray::sha256_hex(
-                &fs::read(&path).map_err(|_| "Ошибка чтения ExplorerTAP")?,
-            ) != HASH
-        {
-            return Err("Неизвестная версия ExplorerTAP".into());
-        }
-        let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let mut ptr = null_mut();
-        let hr = unsafe { panel_connect(wide.as_ptr(), &mut ptr) };
-        if hr < 0 || ptr.is_null() {
-            return Err(format!("ExplorerTAP · {hr:08X}"));
-        }
-        Ok(Self { ptr, _file: file })
-    }
-}
-impl Drop for Service {
-    fn drop(&mut self) {
-        unsafe { panel_disconnect(self.ptr, i32::from(!external())) }
-    }
-}
 
-#[test]
-#[ignore = "manual taskbar appearance check, requires ExplorerTAP and no standalone client"]
-fn live_taskbar_effect() {
-    assert_eq!(std::env::var("TASKBAR_PREVIEW").as_deref(), Ok("1"));
-    unsafe {
-        CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
-        let service = Service::connect().unwrap();
-        let bar = FindWindowW(w!("Shell_TrayWnd"), std::ptr::null());
-        for (mode, tint) in [(1, 0xff885533), (4, 0)] {
-            let hr = panel_appearance(service.ptr, bar, mode, tint, 9., 0);
-            println!("style {mode}: {hr:08X}");
-            assert!(hr >= 0);
-            std::thread::sleep(Duration::from_secs(3));
-        }
-        drop(service);
-        CoUninitialize();
-    }
-}
-
-mod state;
-use serde_json::{Value, json};
-use std::{sync::mpsc, thread};
 const STATES: [(&str, &str); 7] = [
     ("desktop_appearance", "Рабочий стол"),
     ("visible_window_appearance", "Открыто окно"),
@@ -119,16 +50,34 @@ const MODES: [(&str, &str); 5] = [
     ("blur", "Размытие"),
     ("acrylic", "Акрил"),
 ];
+
 fn defaults() -> Value {
     let mut value = json!({});
     for (i, (key, _)) in STATES.iter().enumerate() {
-        value[*key] = json!({"accent":if i==6{"opaque"}else{"acrylic"},"color":"#00000000","blur_radius":9.0,"show_line":false,"show_peek":i!=0&&i!=5});
+        value[*key] = json!({
+            "accent": if i == 6 { "opaque" } else { "acrylic" },
+            "color": "#00000000",
+            "blur_radius": 9.0,
+            "show_line": false,
+            "show_peek": i != 0 && i != 5
+        });
         if i != 0 {
             value[*key]["enabled"] = (i != 6).into()
         }
     }
+    let mut menus = json!({});
+    for (id, _, _, _) in engine::MENUS {
+        menus[id] = json!({
+            "enabled": false,
+            "accent": "normal",
+            "color": "#00000000",
+            "blur_radius": 9.0
+        });
+    }
+    value["shell_menus"] = menus;
     value
 }
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 struct Style {
     mode: i32,
@@ -136,6 +85,7 @@ struct Style {
     radius: f32,
     line: bool,
 }
+
 impl Style {
     fn read(v: &Value) -> Self {
         let mode = MODES
@@ -159,6 +109,7 @@ impl Style {
         }
     }
 }
+
 fn parse(text: &str) -> Result<Value> {
     let text = text
         .trim_start_matches('\u{feff}')
@@ -174,9 +125,11 @@ fn parse(text: &str) -> Result<Value> {
     }
     Ok(v)
 }
+
 fn load(name: &str) -> Result<Value> {
     parse(&fs::read_to_string(folder()?.join(name)).map_err(|e| e.to_string())?)
 }
+
 fn save(v: &Value) -> Result<()> {
     let dir = folder()?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -188,6 +141,7 @@ fn save(v: &Value) -> Result<()> {
     .and_then(|_| fs::rename(tmp, dir.join("appearance.json")))
     .map_err(|e| e.to_string())
 }
+
 pub(crate) struct Worker(mpsc::Sender<()>, Option<thread::JoinHandle<()>>);
 impl Worker {
     pub(crate) fn start() -> Self {
@@ -208,7 +162,7 @@ impl Worker {
             if GetLastError() != ERROR_ALREADY_EXISTS
                 && CoInitializeEx(None, COINIT_MULTITHREADED).is_ok()
             {
-                run(rx);
+                engine::run_engine(rx);
                 CoUninitialize();
             }
             CloseHandle(lock);
@@ -216,6 +170,7 @@ impl Worker {
         Self(tx, Some(worker))
     }
 }
+
 impl Drop for Worker {
     fn drop(&mut self) {
         let _ = self.0.send(());
@@ -224,163 +179,22 @@ impl Drop for Worker {
         }
     }
 }
-fn run(rx: mpsc::Receiver<()>) {
-    let Ok(dir) = folder() else { return };
-    let config = dir.join("appearance.json");
-    let status = dir.join("state.txt");
-    let mut last = String::new();
-    let mut show = |msg: &str| {
-        if last != msg {
-            let _ = fs::write(&status, msg);
-            last = msg.into()
-        }
-    };
-    let mut service = None;
-    let mut stamp = None;
-    let mut settings = Value::Null;
-    let mut previous = Vec::new();
-    let mut shell = null_mut();
-    let mut retry = Instant::now();
-    let mut ready_since: Option<Instant> = None;
-    let mut warm = 0u8;
-    let mut resets = std::collections::VecDeque::new();
-    loop {
-        let modified = fs::metadata(&config).and_then(|m| m.modified()).ok();
-        if stamp != modified {
-            stamp = modified;
-            settings = load("appearance.json").unwrap_or_default();
-            retry = Instant::now();
-            previous.clear();
-        }
-        let bar = unsafe { FindWindowW(w!("Shell_TrayWnd"), std::ptr::null()) };
-        let enabled = settings["active"] == true;
-        let pause = if !enabled {
-            Some("Системное оформление")
-        } else if external() {
-            Some("Закрой TranslucentTB в трее")
-        } else if bar.is_null() || !crate::session::local_console() {
-            Some("Ожидание локального сеанса")
-        } else {
-            None
-        };
-        if shell != bar || pause.is_some() {
-            ready_since = None;
-            if shell != bar && service.is_some() {
-                resets.push_back(Instant::now());
-            }
-            service = None;
-            previous.clear();
-            shell = bar;
-        }
-        if let Some(message) = pause {
-            show(message)
-        } else {
-            if service.is_none() && Instant::now() >= retry {
-                // Explorer publishes Shell_TrayWnd before its XAML island is initialized.
-                // Entering the synchronous service call too early can block it for 35 s.
-                let bridge = unsafe {
-                    FindWindowExW(
-                        bar,
-                        null_mut(),
-                        w!("Windows.UI.Composition.DesktopWindowContentBridge"),
-                        w!("DesktopWindowXamlSource"),
-                    )
-                };
-                if bridge.is_null() {
-                    ready_since = None;
-                }
-                if bridge.is_null()
-                    || ready_since.get_or_insert_with(Instant::now).elapsed()
-                        < Duration::from_secs(2)
-                {
-                    show("Ожидание готовности панели Windows…");
-                    if !matches!(
-                        rx.recv_timeout(Duration::from_millis(250)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    ) {
-                        break;
-                    }
-                    continue;
-                }
-                while resets
-                    .front()
-                    .is_some_and(|t: &Instant| t.elapsed() > Duration::from_secs(60))
-                {
-                    resets.pop_front();
-                }
-                if resets.len() >= 3 {
-                    show("Защита Проводника · оформление приостановлено");
-                    retry = Instant::now() + Duration::from_secs(60);
-                } else {
-                    show("Подключение к панели задач…");
-                    match Service::connect() {
-                        Ok(s) => {
-                            service = Some(s);
-                            warm = 3;
-                        }
-                        Err(e) => {
-                            show(&e);
-                            let seconds = if e.ends_with("800401E3") { 2 } else { 15 };
-                            retry = Instant::now() + Duration::from_secs(seconds)
-                        }
-                    }
-                }
-            }
-            if let Some(s) = &service {
-                let bars = state::bars(&settings);
-                if warm > 0 || previous != bars {
-                    let mut code = 0;
-                    for &(h, style) in &bars {
-                        code = unsafe {
-                            panel_appearance(
-                                s.ptr,
-                                h,
-                                style.mode,
-                                style.tint,
-                                style.radius,
-                                i32::from(style.line),
-                            )
-                        };
-                        if code < 0 {
-                            break;
-                        }
-                    }
-                    if code < 0 {
-                        show(&format!("Панель задач · ошибка {code:08X}"));
-                        service = None;
-                        previous.clear();
-                        retry = Instant::now() + Duration::from_secs(5);
-                    } else {
-                        show(&format!("Активно · панелей Windows — {}", bars.len()));
-                        warm = warm.saturating_sub(1);
-                        previous = bars;
-                    }
-                }
-            }
-        }
-        let delay = if service.is_some() { 350 } else { 1000 };
-        if !matches!(
-            rx.recv_timeout(Duration::from_millis(delay)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            break;
-        }
-    }
-    drop(service);
-    let _ = fs::remove_file(status);
-}
-
-#[test]
-fn imports_rgba_and_all_appearances() {
-    let mut c = defaults();
-    c["desktop_appearance"]["color"] = "#12345678".into();
-    let v = parse(&format!("// exported\n{c}")).unwrap();
-    assert_eq!(Style::read(&v["desktop_appearance"]).tint, 0x78563412);
-    assert!(parse("{}").is_err());
-    assert_eq!(Style::read(&v[STATES[1].0]), Style::read(&v[STATES[2].0]));
-}
 
 const ALL: usize = STATES.len();
+
+fn ensure_menu_entry(config: &mut Value, id: &str) {
+    if !config["shell_menus"].is_object() {
+        config["shell_menus"] = json!({});
+    }
+    if !config["shell_menus"][id].is_object() {
+        config["shell_menus"][id] = json!({
+            "enabled": false,
+            "accent": "normal",
+            "color": "#00000000",
+            "blur_radius": 9.0
+        });
+    }
+}
 
 // Only style fields belong to the common editor. Preserve per-state filters and peek.
 fn apply_all(config: &mut Value, style: &Value) {
@@ -394,29 +208,31 @@ fn apply_all(config: &mut Value, style: &Value) {
             config[*k]["enabled"] = true.into();
         }
     }
-}
-#[test]
-fn shared_style_preserves_rules_and_exclusions() {
-    let mut c = defaults();
-    c[STATES[1].0]["rules"] = json!({"process_name":{"game.exe":{"accent":"clear"}}});
-    let before = c.clone();
-    let v = json!({"accent":"blur","color":"#12345678","blur_radius":17,"show_line":true});
-    apply_all(&mut c, &v);
-    for (i, (k, _)) in STATES.iter().enumerate() {
-        assert_eq!(Style::read(&c[*k]), Style::read(&v));
-        assert_eq!(c[*k]["rules"], before[*k]["rules"]);
-        assert_eq!(c[*k]["show_peek"], before[*k]["show_peek"]);
-        assert_eq!(c[*k]["enabled"] == true, i != 0);
+    if !config["shell_menus"].is_object() {
+        config["shell_menus"] = json!({});
+    }
+    for (id, _, _, _) in engine::MENUS {
+        ensure_menu_entry(config, id);
+        for field in ["accent", "color", "blur_radius"] {
+            if let Some(v) = style.get(field) {
+                config["shell_menus"][id][field] = v.clone();
+            }
+        }
+        config["shell_menus"][id]["enabled"] = true.into();
     }
 }
+
 pub(super) struct Editor {
     value: Value,
     tab: usize,
+    selected_menu: Option<usize>,
     status: String,
     read_at: Instant,
     error: String,
+    notice: String,
     advanced: Option<String>,
 }
+
 impl Editor {
     pub fn new() -> Self {
         let value = load("appearance.json")
@@ -425,12 +241,15 @@ impl Editor {
         Self {
             value,
             tab: 0,
+            selected_menu: None,
             status: String::new(),
             error: String::new(),
+            notice: String::new(),
             advanced: None,
             read_at: Instant::now() - Duration::from_secs(5),
         }
     }
+
     pub fn show(&mut self, ui: &mut Ui) {
         if self.read_at.elapsed() >= Duration::from_millis(700) {
             self.status = folder()
@@ -441,16 +260,18 @@ impl Editor {
         }
         ui.ctx().request_repaint_after(Duration::from_secs(1));
         let mut enabled = self.value["active"] == true;
+        let first_line = self.status.lines().next().unwrap_or("");
         let note = if !enabled {
             "Системное оформление"
-        } else if self.status.is_empty() {
+        } else if first_line.is_empty() {
             "Ожидание панели задач"
         } else {
-            &self.status
+            first_line
         };
         let note = note.to_owned();
         panel().show(ui, |ui| self.controls(ui, &note, &mut enabled));
     }
+
     fn controls(&mut self, ui: &mut Ui, note: &str, enabled: &mut bool) {
         if !disclosure(
             ui,
@@ -473,32 +294,107 @@ impl Editor {
         }
         ui.separator();
         let mut changed = ui
-            .checkbox(enabled, "Управлять оформлением панели задач Windows")
+            .checkbox(enabled, "Управлять оформлением панели задач и меню Windows")
             .changed();
         if changed {
             self.value["active"] = (*enabled).into()
         }
+        if !self.status.is_empty() {
+            let mut lines = self.status.lines();
+            let _ = lines.next();
+            let rest: Vec<_> = lines.collect();
+            if !rest.is_empty() {
+                ui.add_space(2.);
+                ui.horizontal_wrapped(|ui| {
+                    for line in rest {
+                        ui.small(line);
+                    }
+                });
+            }
+        }
         ui.add_space(4.);
+        ui.small("Панель задач");
         ui.horizontal_wrapped(|ui| {
             for (i, (_, name)) in STATES.iter().enumerate() {
-                if ui.selectable_label(self.tab == i, *name).clicked() {
+                if ui
+                    .selectable_label(self.selected_menu.is_none() && self.tab == i, *name)
+                    .clicked()
+                {
+                    self.selected_menu = None;
                     self.tab = i
                 }
             }
-            if ui.selectable_label(self.tab == ALL, "Все").clicked() {
+            if ui
+                .selectable_label(
+                    self.selected_menu.is_none() && self.tab == ALL,
+                    "Все (панель + меню)",
+                )
+                .clicked()
+            {
+                self.selected_menu = None;
                 self.tab = ALL;
             }
         });
+        ui.add_space(4.);
+        ui.small("Меню и всплывающие окна");
+        ui.horizontal_wrapped(|ui| {
+            for (i, (id, name, shortcut, _)) in engine::MENUS.iter().enumerate() {
+                let active = self.value["shell_menus"][*id]["enabled"] == true
+                    && self.value["shell_menus"][*id]["accent"] != "normal";
+                let label = if active {
+                    format!("{name} •")
+                } else {
+                    (*name).to_owned()
+                };
+                if ui
+                    .selectable_label(self.selected_menu == Some(i), label)
+                    .on_hover_text(*shortcut)
+                    .clicked()
+                {
+                    self.selected_menu = Some(i);
+                }
+            }
+        });
         ui.separator();
-        let all = self.tab == ALL;
+
+        let is_menu = self.selected_menu.is_some();
+        let all = !is_menu && self.tab == ALL;
+        let menu_meta = self.selected_menu.map(|i| engine::MENUS[i]);
         let key = STATES.get(self.tab).unwrap_or(&STATES[0]).0;
-        let mut draft = self.value[key].clone();
+        let mut draft = if let Some((id, _, _, _)) = menu_meta {
+            let v = &self.value["shell_menus"][id];
+            if v.is_object() {
+                v.clone()
+            } else {
+                json!({"enabled": false, "accent": "normal", "color": "#00000000", "blur_radius": 9.0})
+            }
+        } else {
+            self.value[key].clone()
+        };
         let v = &mut draft;
-        let mut on = all || self.tab == 0 || v["enabled"] == true;
+        let mut on = if is_menu {
+            v["enabled"] == true
+        } else {
+            all || self.tab == 0 || v["enabled"] == true
+        };
         if all {
-            ui.small("За основу взят рабочий стол. Изменение стиля включит его во всех семи состояниях панели, включая энергосбережение.");
+            ui.small("За основу взят рабочий стол. Изменение стиля включит его во всех семи состояниях панели и во всех 10 системных меню.");
+        } else if let Some((_, name, shortcut, proc_name)) = menu_meta {
+            ui.small(format!("{name} · {shortcut} · {proc_name}"));
         }
-        if !all && self.tab != 0 && ui.checkbox(&mut on, "Применять отдельный стиль").changed()
+        if let Some((id, _, _, _)) = menu_meta {
+            if ui
+                .checkbox(&mut on, "Применять оформление к этому элементу")
+                .changed()
+            {
+                ensure_menu_entry(&mut self.value, id);
+                self.value["shell_menus"][id]["enabled"] = on.into();
+                v["enabled"] = on.into();
+                changed = true;
+            }
+        } else if !all
+            && self.tab != 0
+            && ui.checkbox(&mut on, "Применять отдельный стиль").changed()
         {
             self.value[key]["enabled"] = on.into();
             v["enabled"] = on.into();
@@ -541,15 +437,20 @@ impl Editor {
                         style_changed = true
                     }
                 }
-                let mut line = style.line;
-                if ui.checkbox(&mut line, "Верхняя линия").changed() {
-                    v["show_line"] = line.into();
-                    style_changed = true
+                if !is_menu {
+                    let mut line = style.line;
+                    if ui.checkbox(&mut line, "Верхняя линия").changed() {
+                        v["show_line"] = line.into();
+                        style_changed = true
+                    }
                 }
             });
         });
         if style_changed {
-            if all {
+            if let Some((id, _, _, _)) = menu_meta {
+                ensure_menu_entry(&mut self.value, id);
+                self.value["shell_menus"][id] = draft;
+            } else if all {
                 apply_all(&mut self.value, &draft)
             } else {
                 self.value[key] = draft;
@@ -562,6 +463,9 @@ impl Editor {
                 match load("original.json") {
                     Ok(mut v) => {
                         v["active"] = (*enabled).into();
+                        if !v["shell_menus"].is_object() {
+                            v["shell_menus"] = defaults()["shell_menus"].clone();
+                        }
                         self.value = v;
                         changed = true
                     }
@@ -575,6 +479,20 @@ impl Editor {
                 }
                 rules["ignored_windows"] = self.value["ignored_windows"].clone();
                 self.advanced = serde_json::to_string_pretty(&rules).ok();
+            }
+            if ui
+                .button("Снимок XAML")
+                .on_hover_text("Сохранить текущее дерево элементов подключённых окон в xaml-dump.txt")
+                .clicked()
+            {
+                match folder().and_then(|d| {
+                    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+                    fs::write(d.join("dump.req"), b"1").map_err(|e| e.to_string())?;
+                    Ok(d.join("xaml-dump.txt"))
+                }) {
+                    Ok(path) => self.notice = format!("Снимок запрошен: {}", path.display()),
+                    Err(e) => self.error = e,
+                }
             }
             ui.hyperlink_to("Формат правил", "https://translucenttb.github.io/config");
         });
@@ -612,7 +530,50 @@ impl Editor {
         }
         if !self.error.is_empty() {
             ui.colored_label(SUN, &self.error);
+        } else if !self.notice.is_empty() {
+            ui.small(&self.notice);
         }
-        ui.small("Windows 11 · ExplorerTAP 2026.4 · Настройки меняют фон панели, включая состояние при открытом «Пуске».");
+        ui.small("Windows 11 · Встроенный XAML-движок (ShellStylerTAP) · Управляет панелью задач и системными меню.");
+    }
+}
+
+#[test]
+fn imports_rgba_and_all_appearances() {
+    let mut c = defaults();
+    c["desktop_appearance"]["color"] = "#12345678".into();
+    let v = parse(&format!("// exported\n{c}")).unwrap();
+    assert_eq!(Style::read(&v["desktop_appearance"]).tint, 0x78563412);
+    assert!(parse("{}").is_err());
+    assert_eq!(Style::read(&v[STATES[1].0]), Style::read(&v[STATES[2].0]));
+}
+
+#[test]
+fn legacy_config_without_shell_menus_loads_cleanly() {
+    let mut c = defaults();
+    c.as_object_mut().unwrap().remove("shell_menus");
+    let v = parse(&c.to_string()).unwrap();
+    for (id, _, _, _) in engine::MENUS {
+        assert_eq!(engine::menu_style(&v, id).mode, 0);
+    }
+}
+
+#[test]
+fn shared_style_preserves_rules_and_updates_all_menus() {
+    let mut c = defaults();
+    c[STATES[1].0]["rules"] = json!({"process_name":{"game.exe":{"accent":"clear"}}});
+    let before = c.clone();
+    let v = json!({"accent":"blur","color":"#12345678","blur_radius":17,"show_line":true});
+    apply_all(&mut c, &v);
+    for (i, (k, _)) in STATES.iter().enumerate() {
+        assert_eq!(Style::read(&c[*k]), Style::read(&v));
+        assert_eq!(c[*k]["rules"], before[*k]["rules"]);
+        assert_eq!(c[*k]["show_peek"], before[*k]["show_peek"]);
+        assert_eq!(c[*k]["enabled"] == true, i != 0);
+    }
+    for (id, _, _, _) in engine::MENUS {
+        assert_eq!(c["shell_menus"][id]["enabled"], true);
+        assert_eq!(engine::menu_style(&c, id).mode, 3);
+        assert_eq!(engine::menu_style(&c, id).radius, 17.0);
+        assert_eq!(engine::menu_style(&c, id).tint, 0x78563412);
     }
 }

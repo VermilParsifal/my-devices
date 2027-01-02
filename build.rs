@@ -4,6 +4,7 @@ mod icon;
 fn main() {
     println!("cargo:rerun-if-changed=src/taskbar.cpp");
     println!("cargo:rustc-link-lib=dwmapi");
+    println!("cargo:rustc-link-lib=advapi32");
     cc::Build::new().cpp(true).file("src/taskbar.cpp").flag("/std:c++17").flag("/EHsc").compile("taskbar");
     println!("cargo:rerun-if-changed=src/kiyo.cpp");
     println!("cargo:rerun-if-changed=src/kiyo_h264.h");
@@ -57,6 +58,15 @@ fn main() {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "unknown".to_owned());
     println!("cargo:rustc-env=MIC_TRAY_VERSION={mic_tray_ver}");
+    println!("cargo:rerun-if-changed=xaml-styler/shell_styler_tap.cpp");
+    println!("cargo:rerun-if-changed=target/xaml-styler/ShellStylerTAP.dll");
+    println!("cargo:rerun-if-changed=target/xaml-styler/ShellStylerTAP.version");
+    let xaml_styler_ver = std::fs::read_to_string("target/xaml-styler/ShellStylerTAP.version")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    println!("cargo:rustc-env=XAML_STYLER_VERSION={xaml_styler_ver}");
 
     let icon_path = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("sun.ico");
     let size = 32_u32;
